@@ -11,6 +11,8 @@
 //   CorsMiddleware      - CORS response headers
 //   RateLimitMiddleware - sliding-window rate limiter keyed on the client
 //   SecurityHeadersMiddleware - browser-side defence headers in one place
+//   SessionMiddleware   - req.session, sealed into an encrypted cookie
+//   CsrfMiddleware      - refuses state-changing requests from other sites
 //
 // Usage:
 //   import { Router, Response, LoggerMiddleware, CorsMiddleware, JwtMiddleware, JwtSign }
@@ -152,6 +154,15 @@
 //       - emits RateLimit-Limit / -Remaining / -Reset, and Retry-After on 429
 //       - bounded memory: idle buckets are swept at maxKeys (default 10000)
 //       - .TrackedKeys() gauges the live set; .Reset() clears it
+//   new SessionMiddleware(secret, opts?)
+//       - req.session: a plain object, kept in an encrypted, authenticated
+//         cookie (XChaCha20-Poly1305) - no server state; nil ends it
+//       - opts: { cookie, maxAge, path, domain, sameSite, clock }; see the class
+//   new CsrfMiddleware(opts?)
+//       - 403 for a POST/PUT/PATCH/DELETE whose Sec-Fetch-Site or Origin says
+//         another site sent it; no tokens or template changes needed
+//       - opts: { trustedOrigins, skip, tokens } - tokens adds req.csrfToken,
+//         checked from the "_csrf" form field or the X-CSRF-Token header
 //   JwtSign(payload, secret, expirySecs)  →  token string
 // =============================================================================
 
@@ -162,6 +173,8 @@ import { HttpServer } from library("HttpServer", "1.0");
 fn _settled(v) { return Type.IsFiber(v) ? Fiber.Await(v) : v; }
 import { Jwt } from library("Jwt", "1.0");
 import { Logger } from library("Logger", "1.0");
+import { Envelope } from library("CryptoKit", "1.0");
+import { Util } from library("Util", "1.0");
 
 global _jwt = new Jwt();
 
@@ -1819,6 +1832,212 @@ class RateLimitMiddleware
 }
 
 // =============================================================================
+// SessionMiddleware - a session per browser, sealed into its cookie
+//
+// Usage:
+//   let sessions = new SessionMiddleware(secret, { maxAge: 86400 });
+//   app.Use(fn(req, next) { return sessions.Handle(req, next); });
+//   app.Post("/login",  fn(req) { req.session.user = "ada"; return Response.Redirect("/"); });
+//   app.Post("/logout", fn(req) { req.session = nil; return Response.Redirect("/"); });
+//
+// req.session is a plain object of JSON values. It travels in a cookie
+// encrypted and authenticated with XChaCha20-Poly1305 under a key derived
+// from the secret, so the client can neither read nor alter it and the server
+// keeps no state: sessions survive a restart and work across every instance
+// that shares the secret. A handler changes req.session in place. The cookie
+// is written again only when the session changed, or once a quarter of maxAge
+// has passed since it was sealed, which keeps an active session alive.
+// Setting req.session to nil, or emptying it, ends the session and clears
+// the cookie.
+//
+// secret: 32 characters or more - Util.BinToHex(Crypto.RandomBytes(32)) makes
+// one. An array of them rotates keys: the first seals, every one opens, so a
+// new secret can go first while cookies sealed under the old one are read
+// until they are rewritten.
+// opts: cookie (its name, default "session"), maxAge (seconds, default
+//       86400), path ("/"), domain, sameSite ("Lax"), clock (fn() -> Unix
+//       seconds; for tests). The cookie is always HttpOnly, and Secure
+//       whenever the request came over TLS.
+//
+// A sealed session must fit in a cookie: past about 2.9 KB of JSON the
+// request fails with a 500 rather than send a cookie browsers would drop -
+// keep ids in the session and what they name on the server. A copy of the
+// cookie taken before a logout stays valid until it expires: the price of
+// keeping no state, bounded by maxAge.
+// =============================================================================
+
+const _SESSION_COOKIE_MAX = 4000;
+
+class SessionMiddleware
+{
+    let _keys            = nil;
+    let _cookie:string   = "session";
+    let _maxAge:int      = 86400;
+    let _opts            = nil;
+    let _clear           = nil;
+    let _clock           = nil;
+
+    fn Constructor(secret, options?) {
+        let list = Type.IsArray(secret) ? secret : [secret];
+        _keys = [];
+        foreach (s in list) {
+            if (!Type.IsString(s) || len(s) < 32) {
+                throw(Exception.InvalidArguments, "SessionMiddleware: a secret needs 32 characters or more");
+            }
+            Array.Append(_keys, Crypto.HmacSha256(s, "flaris router session v1", true));
+        }
+        if (len(_keys) == 0) { throw(Exception.InvalidArguments, "SessionMiddleware: a secret is required"); }
+        let o = options ?? {};
+        _cookie = Object.TryGet(o, "cookie", "session");
+        _maxAge = Object.TryGet(o, "maxAge", 86400);
+        if (!Type.IsInt(_maxAge) || _maxAge < 1) { throw(Exception.InvalidArguments, "SessionMiddleware: maxAge must be a positive number of seconds"); }
+        _clear = { path: Object.TryGet(o, "path", "/") };
+        let domain = Object.TryGet(o, "domain", nil);
+        if (domain != nil) { _clear.domain = domain; }
+        _opts = { maxAge: _maxAge, path: _clear.path, httpOnly: true, sameSite: Object.TryGet(o, "sameSite", "Lax") };
+        if (domain != nil) { _opts.domain = domain; }
+        _clock = Object.TryGet(o, "clock", nil);
+    }
+
+    fn _now(): int { return (_clock != nil) ? _clock() : Time.Now(); }
+
+    // What a cookie carries - { d: data, t: sealed at } - or nil when it is
+    // absent, forged, sealed under an unknown key or expired.
+    fn _open(value) {
+        if (value == nil || !Type.IsString(value) || value == "" || len(value) > _SESSION_COOKIE_MAX) { return nil; }
+        let sealed = Util.Base64DecodeBlock(value);
+        if (sealed == nil) { return nil; }
+        foreach (key in _keys) {
+            let plain = Envelope.Open(sealed, key);
+            if (plain == nil) { continue; }
+            let s = Json.Parse(Buffer.ToString(plain));
+            if (s == nil || !Type.IsObject(s)) { return nil; }
+            let d = Object.TryGet(s, "d", nil);
+            let t = Object.TryGet(s, "t", nil);
+            if (!Type.IsObject(d) || !Type.IsInt(t)) { return nil; }
+            let now = this._now();
+            if (now >= t + _maxAge || t > now + 60) { return nil; }
+            return s;
+        }
+        return nil;
+    }
+
+    fn Handle(req, next) {
+        let raw = Object.TryGet(req.cookies ?? {}, _cookie, nil);
+        let s = this._open(raw);
+        let before = (s == nil) ? "{}" : Json.Stringify(s.d);
+        req.session = (s == nil) ? {} : s.d;
+        let resp = next(req);
+        if (resp == nil) { return resp; }
+        let after = req.session;
+        let json = (after == nil) ? "{}" : Json.Stringify(after);
+        if (after != nil && !Type.IsObject(after)) {
+            throw(Exception.InvalidState, "SessionMiddleware: req.session must be an object or nil");
+        }
+        if (json == "{}") {                                     // nothing to keep
+            if (raw != nil) { Response.ClearCookie(resp, _cookie, _clear); }
+            return resp;
+        }
+        let now = this._now();
+        if (s != nil && json == before && now - s.t < _maxAge / 4) { return resp; }
+        let value = Util.Base64UrlEncode(Envelope.Seal("{\"d\":" + json + ",\"t\":" + str(now) + "}", _keys[0]));
+        if (len(value) > _SESSION_COOKIE_MAX) {
+            throw(Exception.InvalidState, "SessionMiddleware: the sealed session is " + str(len(value))
+                  + " bytes, more than a cookie holds");
+        }
+        return Response.WithCookie(resp, _cookie, value, _opts);
+    }
+}
+
+// =============================================================================
+// CsrfMiddleware - refuse a state-changing request a page on another site made
+//
+// Usage:
+//   let csrf = new CsrfMiddleware();
+//   app.Use(fn(req, next) { return csrf.Handle(req, next); });
+//
+// Every method but GET, HEAD and OPTIONS is checked as Go's net/http
+// CrossOriginProtection checks it, from headers a browser sets and a page
+// cannot forge:
+//   - Sec-Fetch-Site, sent by every current browser, must be "same-origin",
+//     or "none" (typed into the address bar, opened from a bookmark)
+//   - without it, an Origin header must name this host, port included
+//   - with neither, the request came from no web page - curl, a server, an
+//     app - and passes: nothing a third-party page did is behind it
+// A refused request gets 403 and never reaches the handler. Safe methods are
+// never refused, so they must not change anything. Behind a proxy the Host
+// it forwards must be the one the browser used.
+//
+// opts:
+//   trustedOrigins  ["https://admin.example.com"]: other origins allowed to send
+//   skip            fn(req) -> bool: let a request through unchecked, such as a
+//                   webhook that authenticates itself
+//   tokens          true: also demand a per-session token (the synchronizer
+//                   pattern), for browsers older than Sec-Fetch-Site and as a
+//                   second line. Needs a SessionMiddleware in front of it. The
+//                   token is req.csrfToken, for the page to embed; it comes back
+//                   as the form field "_csrf" or the X-CSRF-Token header.
+// =============================================================================
+
+class CsrfMiddleware
+{
+    let _trusted     = nil;
+    let _skip        = nil;
+    let _tokens:bool = false;
+
+    fn Constructor(options?) {
+        let o = options ?? {};
+        _trusted = {};
+        foreach (t in Object.TryGet(o, "trustedOrigins", nil) ?? []) { _trusted[String.ToLower(t)] = true; }
+        _skip = Object.TryGet(o, "skip", nil);
+        _tokens = Object.TryGet(o, "tokens", false) == true;
+    }
+
+    // "" when the request may have come from this site, else why not.
+    fn _crossSite(req): string {
+        let h = req.headers ?? {};
+        let origin = Object.TryGet(h, "origin", nil);
+        let trusted = origin != nil && Object.TryGet(_trusted, String.ToLower(str(origin)), false) == true;
+        let site = Object.TryGet(h, "sec-fetch-site", nil);
+        if (site != nil && site != "") {
+            if (site == "same-origin" || site == "none" || trusted) { return ""; }
+            return "a " + str(site) + " request";
+        }
+        if (origin == nil || origin == "" || trusted) { return ""; }
+        let o = String.ToLower(str(origin));
+        let at = String.IndexOf(o, "://");
+        let host = Object.TryGet(h, "host", nil);
+        if (at > 0 && host != nil && String.Substr(o, at + 3) == String.ToLower(str(host))) { return ""; }
+        return "origin " + str(origin) + " is not this host";
+    }
+
+    fn Handle(req, next) {
+        let m = String.ToUpper(str(req.method ?? ""));
+        if (_tokens) {
+            if (!Type.IsObject(req.session)) {
+                throw(Exception.InvalidState, "CsrfMiddleware: tokens need a SessionMiddleware in front of it");
+            }
+            var token = Object.TryGet(req.session, "_csrf", nil);
+            if (!Type.IsString(token)) {
+                token = Util.Base64UrlEncode(Crypto.RandomBytes(32));
+                req.session._csrf = token;
+            }
+            req.csrfToken = token;
+        }
+        if (m == "GET" || m == "HEAD" || m == "OPTIONS" || (_skip != nil && _skip(req))) { return next(req); }
+        let why = this._crossSite(req);
+        if (why != "") { return Response.Error(403, "Cross-site request refused: " + why); }
+        if (_tokens) {
+            let sent = Object.TryGet(req.form ?? {}, "_csrf", nil) ?? Object.TryGet(req.headers ?? {}, "x-csrf-token", nil);
+            if (sent == nil || !Crypto.ConstantTimeEquals(str(sent), req.csrfToken)) {
+                return Response.Error(403, "Cross-site request refused: missing or wrong CSRF token");
+            }
+        }
+        return next(req);
+    }
+}
+
+// =============================================================================
 // JwtSign - issue a signed HS256 JWT
 // =============================================================================
 
@@ -1832,4 +2051,4 @@ fn JwtSign(payload, secret, expirySeconds) {
 }
 
 export { Router, Response, JwtMiddleware, JwtSign, LoggerMiddleware, CorsMiddleware,
-         RateLimitMiddleware, SecurityHeadersMiddleware };
+         RateLimitMiddleware, SecurityHeadersMiddleware, SessionMiddleware, CsrfMiddleware };

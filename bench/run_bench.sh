@@ -87,14 +87,14 @@ if [[ -n "$JAVAC" && -n "$JAVA" ]]; then
 fi
 
 # ── run ──────────────────────────────────────────────────────────────────────
-LANGS=(c rs go zig swift nim cs java py rb rbj php phpj lua luajit luau luauc wren janet nut duk mpy rhai js node bun fls flsj)
+LANGS=(c rs go zig swift nim cs java py pypy rb rbj php phpj lua luajit luau luauc wren janet nut duk mpy rhai js node bun fls flsj)
 
 # Tail-call elimination is a language/compiler property, not something every
 # lane here has - a smaller, deliberately curated set rather than LANGS, so a
 # language we didn't implement this for is simply never attempted (no bogus
 # "failed" warning) instead of being conflated with one that crashed for the
 # reason this benchmark exists to show.
-TAILCALL_LANGS=(c rs go zig swift nim cs java py lua luajit js node bun fls flsj)
+TAILCALL_LANGS=(c rs go zig swift nim cs java py pypy lua luajit js node bun fls flsj)
 
 run_lang() {  # run_lang <bench> <lang>
     local b="$1" l="$2" f
@@ -111,6 +111,7 @@ run_lang() {  # run_lang <bench> <lang>
       # the launcher up next to the other binaries.
       cs)     f=$(bin_path "csout_${b}/bench_${b}"); [[ -n "$f" ]] && run_one "$b" cs "$f" ;;
       py)     run_one "$b" py     "$PYTHON" "bench_${b}.py" ;;
+      pypy)   run_one "$b" pypy   "$PYPY" "bench_${b}.py" ;;
       lua)    run_one "$b" lua    "$LUA"    "bench_${b}.lua" ;;
       luajit) f="bench_${b}.lua"; [[ -f "bench_${b}_jit.lua" ]] && f="bench_${b}_jit.lua"
               run_one "$b" luajit "$LUAJIT" "$f" ;;
@@ -205,6 +206,7 @@ Interpretation of these numbers lives in [../README.md](../README.md).
 | C# | .NET SDK $(tool_version "$DOTNET" --version) | -c Release, RyuJIT (not AOT) |
 | Java | $(tool_version "$JAVA" -version) | javac, HotSpot JIT |
 | Python | $(tool_version "$PYTHON" --version) | CPython interpreted |
+| PyPy | $(tool_version "$PYPY" -c 'import sys; print("PyPy %d.%d.%d, Python %d.%d" % (sys.pypy_version_info[:3] + sys.version_info[:2]))') | tracing JIT, same sources as Python |
 | Lua | $(tool_version "$LUA" -v) | interpreted |
 | LuaJIT | $(tool_version "$LUAJIT" -v) | tracing JIT |
 | Luau | $(luau_version) | register VM, \`-O2\` |

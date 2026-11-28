@@ -22,15 +22,14 @@ The specification covers:
 
 - the `.flx` binary container: header, signature, string pool, chunks, bundles
 - the serialization of constants, functions and classes
-- the instruction encoding and the semantics of all 203 opcodes
+- the instruction encoding and the semantics of all 179 opcodes
 - the abstract machine: value system, operand stack, call frames, fibers,
   exception handling
 - the validation rules a conforming loader must apply before execution
 
 It does **not** cover: the Flaris source language (see [guide.md](guide.md) and
 [reference.md](reference.md)), the built-in function library (see
-[reference.md](reference.md)), the FFI plugin ABI (see [ffi.md](ffi.md)), or the
-optional JIT IR side-channel (a conforming VM may ignore it; see §3.7).
+[reference.md](reference.md)), or the FFI plugin ABI (see [ffi.md](ffi.md)).
 
 ### 1.2 Conformance terminology
 
@@ -44,8 +43,8 @@ optional JIT IR side-channel (a conforming VM may ignore it; see §3.7).
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
-| `SYS_VERSION` / `CHUNK_VERSION` | `0x01000700` (1.0.7.0) | version written into produced chunks |
-| `MIN_SUPPORTED_BYTECODE_VERSION` | `0x01000700` (1.0.7.0) | oldest chunk version a loader MUST accept |
+| `SYS_VERSION` / `CHUNK_VERSION` | `0x01020000` (1.2.0.0) | version written into produced chunks |
+| `MIN_SUPPORTED_BYTECODE_VERSION` | `0x01020000` (1.2.0.0) | oldest chunk version a loader MUST accept |
 | `DEFAULT_LIB_VERSION` | `0x01000000` | default module version when unspecified |
 
 Version words pack four bytes `major.minor.patch.revision`, most-significant byte
@@ -120,8 +119,10 @@ at frame switches, raises and suspension points.
 **Call-site stack layout.** Arguments are pushed left-to-right, then the
 callee on top; `OP_CALL <argc:u8>` consumes all of them and leaves the return
 value where the first argument was (where the callee was, for none).
-Method-invocation forms take the receiver from the stack, above the arguments
-(or from a local/global for fused forms). Entering a frame copies nothing: the
+The call-funnel instructions (§7.12) carry their target in their operands, so
+nothing is pushed for it: `OP_CALLXR` takes its receiver from the stack, above
+the arguments, and `OP_CALLXTHIS` / `OP_CALLXSUPER` take `this` from
+`local[0]`. Entering a frame copies nothing: the
 arguments become the callee's parameters where they lie, and the slot above
 them, the callee's or the receiver's, becomes `local[0]`.
 
@@ -146,12 +147,11 @@ reference; on return they are all released, the result takes the place of the
 first parameter (of `local[0]`, for none), and any try-contexts belonging to the
 frame are discarded.
 
-**Tail calls.** `OP_TAIL_CALL` / `OP_TAIL_SELF` replace the current frame
+**Tail calls.** `OP_TAIL_CALL` / `OP_TAIL_SELF`, and `OP_CALLX` /
+`OP_CALLXTHIS` with their tail bit (§7.12), replace the current frame
 instead of pushing (constant call depth); frame-budget overflow is therefore
 only reachable through non-tail recursion. Tail dispatch to a non-plain
-callee (builtin, bound method, class, …) degrades to call-then-return. A
-callee that has native code is entered natively from either form, and the
-native result becomes the current frame's return value.
+callee (builtin, bound method, class, …) degrades to call-then-return.
 
 **Fiber completion.** When the last frame returns, the fiber finishes; its
 return value transfers to the awaiting fiber's result slot if one exists,
@@ -192,6 +192,7 @@ continues.
 **Try contexts.** `OP_TRY_BEGIN` pushes a context recording: catch landing
 pad, finally landing pad, current frame count, current stack depth, the local
 slot the caught exception binds to, and the owning frame's live local count.
+`OP_CAPTURE` pushes the same context with no finally and no slot.
 Nesting deeper than 24 (`MAX_FL_EXCEPTION_LEVELS`) raises `RuntimeError`.
 The context carries a state (`in-try` / `in-catch` / `in-finally`) and a
 pending action (`none` / `raise` / `return` / `break` / `continue`) so that
@@ -202,7 +203,9 @@ operand stack to the recorded depth, discards frames above the recorded
 frame count, resets locals declared after `TRY_BEGIN` to `nil`, then enters
 the catch (pushing the exception object for `OP_CATCH_BEGIN` to bind) if the
 context was still in its try body and has a catch — otherwise it enters the
-finally with a pending re-raise. A raise **inside a finally** discards that
+finally with a pending re-raise. A `capture` context instead drops the
+exception, pops, and goes on at its fallback; a cancellation passes it by.
+A raise **inside a finally** discards that
 context's pending action and propagates outward (the new exception wins).
 Contexts survive their catch body and pop only at `OP_FINALLY_END`.
 
@@ -226,6 +229,7 @@ instructions; 13 is unassigned.)
 | 9 | ° memory access | | 22 | `TypeMismatch` |
 | 10 | ° array size | | 23 | ° assertion failed |
 | 11 | `GuardNull` | | 24 | `FieldUndeclared` |
+| | | | 25 | `ModuleDenied` |
 
 **Const-check caveat.** The mutability check used by `OP_SET_GLOBAL`, array
 fast-path stores, and this-field compound assigns raises `ConstAssign` softly
@@ -244,7 +248,7 @@ property protocol are specified in the Chapter 7 entries for `OP_EXPORT` and
 
 ### 3.6 Self-patching instructions
 
-Five `this.*` instruction forms rewrite themselves in place, at first
+Four `this.*` instruction forms rewrite themselves in place, at first
 execution, from hash-keyed lookups into resolved-index fast forms of the
 **same byte length**:
 
@@ -253,34 +257,44 @@ execution, from hash-keyed lookups into resolved-index fast forms of the
 | `OP_GET_THIS_PROP` | `OP_GET_THIS_SLOT` / `OP_GET_THIS_CONST` |
 | `OP_SET_THIS_PROP` | `OP_SET_THIS_SLOT` |
 | `OP_THIS_ARITH_L` / `OP_THIS_ARITH_C` | `OP_THIS_ARITH_SLOT_L` / `OP_THIS_ARITH_SLOT_C` |
-| `OP_THIS_INVOKE` | `OP_THIS_INVOKE_SLOT` |
 
-(`OP_INVOKE_INSTANCE` additionally re-writes its inline u16 cache operand;
-`OP_SUPER_INVOKE` self-patches to `OP_SUPER_INVOKE_SLOT` the same way.)
 Patching is valid because class member layouts are base-first (§4.5): a
 resolved index is correct for the defining class and every subclass. Patched
-operands are resolved indices, **not** constant-pool indices. Patches apply
-only for non-native classes and happen in the shared in-memory chunk. A
+operands are resolved indices, **not** constant-pool indices. Patches happen
+in the shared in-memory chunk, and never for an instance of a class whose
+instance state is private to the runtime (the built-in collection,
+weak-reference and random-generator types). A
 static compiler MUST emit only the hash-keyed forms. The loader rejects a
 `.flx` containing `OP_GET_THIS_SLOT`, `OP_SET_THIS_SLOT`, `OP_GET_THIS_CONST`,
-`OP_THIS_ARITH_SLOT_L` / `_C`, `OP_THIS_INVOKE_SLOT`, `OP_SUPER_INVOKE_SLOT`
-or `OP_TAIL_THIS_INVOKE_SLOT`; the three `*_ARR_SLOT_*` forms load, and their
+or `OP_THIS_ARITH_SLOT_L` / `_C`; the three `*_ARR_SLOT_*` forms load, and their
 field slot is checked on every access. An independent VM MAY treat self-patching as an optional
 optimization — executing the hash-keyed forms every time is observably
 equivalent.
 
-### 3.7 JIT IR side-channel
+**Linked call sites.** The five call-funnel instructions (§7.12) keep their
+opcode and rewrite their `owner` and `index` operands instead. A compiler
+writes the **unlinked** form, which names the target; the first execution
+resolves it and, when the target qualifies, writes the **linked** form over
+the same 10 bytes: `owner` becomes a reference to the runtime object that
+holds the callee, `index` the callee's position there. A host `OP_CALLXC` is
+linked when the chunk is loaded instead (§7.14a). The loader accepts only
+unlinked forms (§8.3), and a chunk holding linked sites, like a host-linked
+one, is never serialised. An `OP_CALLX` site **binds** when it links: from
+then on it calls what its owner holds at that position, whatever its global
+name is later rebound to (§7.12). For the other four, linking is a cache:
+executing them by their general path every time is observably equivalent.
 
-A chunk may carry a serialized JIT IR section (§5.5) and functions carry
-JIT-related flags. These are optimization hints only: a conforming VM MAY
-ignore all of them. The reference VM guards JIT entry behind exact runtime
-type checks and falls back to interpretation, so JIT presence is never
-observable in program semantics (timing aside).
-
-The IR is checked for structure at load, not proven safe, so the reference VM
-lowers it to native code only for a file signed by a trusted key (§5.3); the IR
-of an unsigned file, or of one signed by an untrusted key, is skipped and its
-functions run interpreted. A bundled dependency takes the bundle's verdict.
+Seven instructions keep their form and end in a **layout-index cache** `idx:u16`:
+`OP_GET_PROPERTY`, `OP_SET_PROPERTY`, `OP_GET_LOCAL_PROP`, `OP_SET_OBJ_L`,
+`OP_SET_OBJ_LL`, `OP_OBJ_ARITH_L` and `OP_OBJ_ARITH_S`. A compiler emits `0xFFFF`
+(none); the runtime writes the class member-layout index of the member the
+instruction last resolved, or, for a plain object, the position of the key in
+its property table. The index is trusted only when the receiver's layout (or
+table) has, at that index, a member of the instruction's key name, so one site
+shared by a base class, its subclasses, unrelated classes and plain objects
+stays correct: a foreign or stale index only costs a lookup by name. Executing
+every one of these instructions as if the cache were empty is observably
+equivalent.
 
 ---
 
@@ -536,7 +550,7 @@ A *chunk* is one function body (the top level is a chunk too). On the wire:
 | 1 | 4 | version u32 | MUST satisfy `MIN_SUPPORTED_BYTECODE_VERSION ≤ v ≤ CHUNK_VERSION` |
 | 5 | 2 | consts u16 | MUST be ≤ `MAX_CONST_COUNT` (16384) |
 | 7 | 4 | codelen u32 | MUST be ≥ 1 and ≤ `MAX_CODE_SIZE` (10 MiB) |
-| 11 | 2 | flags u16 | bit 0 `CHUNK_FLAG_DBG`, bit 1 `CHUNK_FLAG_HAS_JIT_IR`, bit 2 `CHUNK_FLAG_HAS_IMPORTS`; any other bit MUST be rejected |
+| 11 | 2 | flags u16 | bit 0 `CHUNK_FLAG_DBG`, bit 1 `CHUNK_FLAG_HAS_JIT_IR` (item 4 below), bit 2 `CHUNK_FLAG_HAS_IMPORTS`; any other bit MUST be rejected |
 
 **Chunk body**, immediately following:
 
@@ -544,11 +558,9 @@ A *chunk* is one function body (the top level is a chunk too). On the wire:
 2. `codelen` bytes of code (§6);
 3. if `CHUNK_FLAG_DBG`: `u8 localCount` (≤ 128), then `localCount ×`
    `{ u32 len; u8[len] name }` — local-variable names;
-4. if `CHUNK_FLAG_HAS_JIT_IR`: `u8 regCount`, `u32 irLen` (≤ 10 MiB),
-   `u8[irLen]` JIT IR. This section is an optional side-channel: a conforming
-   VM MAY skip it entirely. The stored `regCount` MUST NOT be trusted (the
-   reference VM recomputes it from the IR); semantically invalid IR is dropped
-   (the function runs interpreted) and is *not* a load error.
+4. if `CHUNK_FLAG_HAS_JIT_IR`: an older compiler's JIT IR section - a
+   register-count byte, a `u32` length (≤ 10 MiB), that many bytes; the
+   loader skips it. The compiler never sets this flag.
 5. if `CHUNK_FLAG_HAS_IMPORTS`: `u16 count`, then `count ×` `{ u16 len;
    u8[len] name; u16 len; u8[len] version; u16 len; u8[len] pin }` — one
    record per top-level `import ... from library(name, version[, pin])`
@@ -671,7 +683,7 @@ two instructions have variable length (`OP_FN_CAPTURE` and `OP_JUMP_TABLE`,
 | `const:u16` | 2 | index into the chunk constant pool (< `constCount` ≤ `MAX_CONST_COUNT` = 16384) |
 | `key:u16` | 2 | constant-pool index of an identifier string (resolved to its xxHash64 at run time) |
 | `slot:u8` | 1 | local-variable slot, read as a signed byte: `−arity` ≤ slot < `localCount − arity` (§3.2). Every operand naming a `local[…]` is read this way |
-| `argc:u8` | 1 | argument count (≤ `MAX_CALL_ARGUMENTS` = 16) |
+| `argc:u8` | 1 | argument count (≤ `MAX_CALL_ARGUMENTS` = 16); a call-funnel `argc` carries two flag bits above it (§7.12) |
 | `aop:u8` | 1 | arithmetic sub-operator (§6.3) |
 | `cop:u8` | 1 | comparison sub-operator (§6.4) |
 | `mask:u8` | 1 | comparison as the outcomes it holds for (§6.4) |
@@ -734,14 +746,14 @@ Every opcode appears in exactly one row, in opcode-number order within the row.
 | --- | --- |
 | 1 | `NOP`, `NIL`, `TRUE`, `FALSE`, `POP`, `DUP`, `NEGATE`, `NOT`, `BITWISE_NOT`, `ADD`, `SUBTRACT`, `MULTIPLY`, `DIVIDE`, `MODULO`, `POWER`, `BITWISE_AND`, `BITWISE_OR`, `XOR`, `SHL`, `SHR`, `USHR`, `IS_NIL`, `IS_NOT_NIL`, `EQUAL`, `NOT_EQUAL`, `LESS`, `LESS_EQUAL`, `GREATER`, `GREATER_EQUAL`, `APPROX_EQ`, `CMP_IS`, `GET_LOCAL0`, `GET_LOCAL1`, `GET_LOCAL2`, `GET_LOCAL3`, `GET_ARG1`, `GET_ARG2`, `SET_LOCAL0`, `SET_LOCAL1`, `SET_LOCAL2`, `SET_LOCAL3`, `GET_INDEX`, `SET_INDEX`, `MAKE_CONST`, `RETURN`, `RETURN_NONE`, `RETURN_NIL`, `YIELD`, `AWAIT`, `BIND_THIS`, `TRY_END`, `CATCH_BEGIN`, `CATCH_END`, `FINALLY_BEGIN`, `FINALLY_END`, `THROW`, `LEN`, `TYPE`, `HAS_KEY`, `TO_STRING`, `TO_INT`, `TO_FLOAT`, `TO_CHAR`, `TO_I8`, `TO_U8`, `TO_I16`, `TO_U16`, `TO_I32`, `TO_U32`, `SUPER`, `GUARD`, `CONCAT` |
 | 2 | `IMM8`, `GET_LOCAL`, `SET_LOCAL`, `INC_LOCAL`, `DEC_LOCAL`, `GET_ARR_LI`, `GET_INDEX_LOCAL`, `SET_INDEX_LOCAL`, `CALL`, `CALL_SELF`, `TAIL_SELF`, `TAIL_CALL`, `RETURN_L`, `NEW`, `GET_BLK_LI`, `CONCAT_N`, `NIL_LOCAL`, `CALL_WITH_THIS` |
-| 3 | `CONSTANT`, `IMM16`, `JUMP_IF_FALSE`, `JUMP_IF_TRUE`, `JUMP_IF_NIL`, `JUMP_IF_NOT_NIL`, `COALESCE`, `JUMP`, `LOOP`, `DEFINE_GLOBAL`, `GET_GLOBAL`, `SET_GLOBAL`, `ARITH_L`, `ARITH_IMM8`, `GET_PROPERTY`, `SET_PROPERTY`, `GET_ARR_LC`, `GET_ARR_LL`, `SET_ARR_LC`, `SET_ARR_LL`, `GET_THIS_PROP`, `SET_THIS_PROP`, `FN`, `PUSH_BUILTIN`, `CALL0_BUILTIN`, `CALL1_BUILTIN`, `CALL2_BUILTIN`, `CALL3_BUILTIN`, `CALL4_BUILTIN`, `CALL5_BUILTIN`, `DBG_LINE`, `DBG_FILE_NAME`, `DBG_BREAK`, `GET_BLK_LL`, `SET_BLK_LL`, `GET_THIS_SLOT`, `SET_THIS_SLOT`, `GET_THIS_CONST`, `CONSTANT_REF` |
-| 4 | `ARITH_LC`, `ARITH_LL`, `ARITH_L_IMM8`, `ARITH_LL_PUSH`, `SET_ARR_LLC`, `SET_ARR_LLL`, `SET_OBJ_L`, `LOCAL_ARR_LC`, `LOCAL_ARR_LL`, `THIS_INVOKE`, `SET_BLK_LLL`, `GET_LOCAL_PROP`, `THIS_INVOKE_SLOT`, `SUPER_INVOKE`, `TAIL_THIS_INVOKE`, `TAIL_THIS_INVOKE_SLOT`, `SUPER_INVOKE_SLOT`, `ARITH_IMM16` (aop:u8 imm:i16), `CMP_C`, `GET_MAT_LLL`, `SET_MAT_LLL`, `SET_GET` (a:u8 + its `GET_LOCAL b`) |
-| 5 | `IMM32`, `IMM_CHAR` (u32 codepoint), `ARITH_ELC`, `ARITH_ELL`, `ARITH_EIC`, `ARITH_EIL`, `SET_OBJ_LL`, `THIS_ARITH_L`, `THIS_ARITH_C`, `BUILD_OBJECT`, `BUILD_ARRAY` (count:u16 + elemType:u16), `TRY_LEAVE`, `ITER_BEGIN`, `ITER_NEXT`, `ARITH_FMA_LLL`, `THIS_ARITH_SLOT_L`, `THIS_ARITH_SLOT_C`, `OBJ_ARITH_S`, `STEP_LOOP`, `CALL_TABLE` (fn:u16 + its `CALL argc`) |
-| 6 | `CMP_JUMP_LL`, `CMP_JUMP_LC`, `TRY_BEGIN`, `INVOKE_INSTANCE` (key:u16 argc:u8 slotCache:u16 — the cache field is runtime-managed scratch), `OBJ_ARITH_L` (obj:u8 key:u16 aop:u8 src:u8), `ARITH_MLL` (m:u8 i:u8 j:u8 aop:u8 src:u8), `ARITH_MLC` (m:u8 i:u8 j:u8 aop:u8 imm:i8), `ARITH_LLL`, `ARITH_LLC` (their last two bytes are a `SET_LOCAL`) |
-| 7 | `FOREACH_BEGIN` (valueSlot:u8 keySlot:u8 iterSlot:u8 indexSlot:u8 exitAddr:u16; only keySlot may be the sentinel `0x80` = no key variable), `FOREACH_NEXT` (the same slots, back:u16), `CHECK_TYPE` (mask:u32 label:u16) |
-| 9 | `EXPORT` (aliasIdx:u16 nameIdx:u16 type:u32), `CMP_JUMP_LC32`, `PUSH_HOST`, `CALL0_HOST`, `CALL1_HOST`, `CALL2_HOST`, `CALL3_HOST`, `CALL4_HOST`, `CALL5_HOST` (host forms: modHash:u32 fnHash:u32, rewritten in place to one member pointer at load) |
-| 11 | `INVOKE_MEMBER` (key:u16 argc:u8 mode:u8 classIdGuard:u32 idx:u16 — the last three fields are runtime-managed cache, emitted as zero) |
-| 13 | `INVOKE_GLOBAL_CACHED` (globalKey:u16 methodKey:u16 argc:u8 mode:u8 classIdGuard:u32 idx:u16 — cache fields as in INVOKE_MEMBER) |
+| 3 | `CONSTANT`, `IMM16`, `JUMP_IF_FALSE`, `JUMP_IF_TRUE`, `JUMP`, `LOOP`, `DEFINE_GLOBAL`, `GET_GLOBAL`, `SET_GLOBAL`, `ARITH_L`, `ARITH_IMM8`, `GET_ARR_LC`, `GET_ARR_LL`, `SET_ARR_LC`, `SET_ARR_LL`, `GET_THIS_PROP`, `SET_THIS_PROP`, `FN`, `PUSH_BUILTIN`, `DBG_LINE`, `DBG_FILE_NAME`, `DBG_BREAK`, `GET_BLK_LL`, `SET_BLK_LL`, `GET_THIS_SLOT`, `SET_THIS_SLOT`, `GET_THIS_CONST`, `CONSTANT_REF`, `JUMP_IF_NIL`, `JUMP_IF_NOT_NIL`, `COALESCE` |
+| 4 | `ARITH_LC`, `ARITH_LL`, `ARITH_L_IMM8`, `ARITH_LL_PUSH`, `SET_ARR_LLC`, `SET_ARR_LLL`, `LOCAL_ARR_LC`, `LOCAL_ARR_LL`, `SET_BLK_LLL`, `ARITH_IMM16` (aop:u8 imm:i16), `CMP_C`, `GET_MAT_LLL`, `SET_MAT_LLL`, `SET_GET` (a:u8 + its `GET_LOCAL b`) |
+| 5 | `IMM32`, `IMM_CHAR` (u32 codepoint), `GET_PROPERTY`, `SET_PROPERTY` (key:u16 idx:u16), `ARITH_ELC`, `ARITH_ELL`, `ARITH_EIC`, `ARITH_EIL`, `THIS_ARITH_L`, `THIS_ARITH_C`, `BUILD_OBJECT`, `BUILD_ARRAY` (count:u16 + elemType:u16), `TRY_LEAVE`, `ITER_BEGIN`, `ITER_NEXT`, `ARITH_FMA_LLL`, `THIS_ARITH_SLOT_L`, `THIS_ARITH_SLOT_C`, `STEP_LOOP` |
+| 6 | `CMP_JUMP_LL`, `CMP_JUMP_LC`, `SET_OBJ_L` (obj:u8 key:u16 idx:u16), `TRY_BEGIN`, `GET_LOCAL_PROP` (slot:u8 key:u16 idx:u16), `ARITH_MLL` (m:u8 i:u8 j:u8 aop:u8 src:u8), `ARITH_MLC` (m:u8 i:u8 j:u8 aop:u8 imm:i8), `ARITH_LLL`, `ARITH_LLC` (their last two bytes are a `SET_LOCAL`) |
+| 7 | `SET_OBJ_LL` (obj:u8 key:u16 src:u8 idx:u16), `FOREACH_BEGIN` (valueSlot:u8 keySlot:u8 iterSlot:u8 indexSlot:u8 exitAddr:u16; only keySlot may be the sentinel `0x80` = no key variable), `FOREACH_NEXT` (the same slots, back:u16), `CHECK_TYPE` (mask:u32 label:u16), `OBJ_ARITH_S` (obj:u8 key:u16 aop:u8 idx:u16) |
+| 8 | `OBJ_ARITH_L` (obj:u8 key:u16 aop:u8 src:u8 idx:u16) |
+| 9 | `EXPORT` (aliasIdx:u16 nameIdx:u16 type:u32), `CMP_JUMP_LC32`, `PUSH_HOST` (modHash:u32 fnHash:u32, rewritten in place to one member pointer at load) |
+| 12 | `CALLX`, `CALLXR`, `CALLXTHIS`, `CALLXSUPER`, `CALLXC` (owner:u64 index:u16 argc:u8, §7.12) |
 | var | `JUMP_TABLE` = 12 + 2·size: `min:i32 max:i32 size:u8`, then size × `caseOff:u16`, then `defaultOff:u16` (each a distance forward from the first table entry). `FN_CAPTURE` = 4 + 3·count: `fnIdx:u16 count:u8`, then count × (`nameConstIdx:u16 parentSlot:u8`) |
 
 ### 6.6 Branch-target computation
@@ -750,7 +762,7 @@ Let `base` be the code offset immediately **after** the instruction's last
 operand byte, and `at` the offset of its opcode byte.
 
 - `OP_JUMP`, `OP_JUMP_IF_FALSE`, `OP_JUMP_IF_TRUE`, `OP_JUMP_IF_NIL`, `OP_JUMP_IF_NOT_NIL`,
-  `OP_COALESCE`, `OP_CMP_JUMP_LL/LC/LC32`: `target = base + off` (forward).
+  `OP_COALESCE`, `OP_CMP_JUMP_LL/LC/LC32`, `OP_CAPTURE`, `OP_CAPTURE_END`: `target = base + off` (forward).
 - `OP_LOOP`, `OP_ITER_NEXT`, `OP_FOREACH_NEXT`, `OP_STEP_LOOP`: `target = at − off` (backward;
   `off = 0` branches to the instruction itself).
 - `OP_JUMP_TABLE`: every table entry is `target − tableStart`, where
@@ -783,7 +795,7 @@ pushed by reference. Traps: —
 **`OP_CONSTANT_REF`** `<idx:const:u16>` — 3 bytes. Stack `→ v`.
 Pushes constant `idx` by reference, a string included. The compiler emits it
 for a string literal whose consumer only reads it: an argument of a builtin call
-(`OP_CALLn_BUILTIN`) whose builtin is pure and returns a scalar or an always-new
+(`OP_CALLXC` naming a builtin) whose builtin is pure and returns a scalar or an always-new
 string or block; an operand of a comparison, of `in` or `is`, of a `+` proven to
 be text concatenation or of an `OP_CONCAT_N` chain; the key of an index read;
 a `switch` case label. Nothing can keep or change the literal there; string
@@ -1071,7 +1083,8 @@ before `dst` is written, so `c` (or `a`, `b`) may be `dst`. Traps:
 
 ### 7.7 Property and index access (generic)
 
-**`OP_GET_PROPERTY`** `<key:u16>` — 3 bytes. Stack `obj → v`.
+**`OP_GET_PROPERTY`** `<key:u16> <idx:u16>` — 5 bytes. Stack `obj → v`.
+`idx` is a layout-index cache (§3.6).
 
 - object/instance/exception receiver: hash lookup; a method value is pushed
   as a **bound method** (receiver captured);
@@ -1081,13 +1094,13 @@ before `dst` is written, so `c` (or `a`, `b`) may be `dst`. Traps:
   ("Import error…");
 - any other receiver, or a missing property: pushes `nil`, **no raise**.
 
-**`OP_GET_LOCAL_PROP`** `<slot:u8> <key:u16>` — 4 bytes. Stack `→ v`. Fused
+**`OP_GET_LOCAL_PROP`** `<slot:u8> <key:u16> <idx:u16>` — 6 bytes. Stack `→ v`. Fused
 `GET_LOCAL + GET_PROPERTY`: reads `key` from `local[slot]`. Identical to
 `OP_GET_PROPERTY` in every respect above, including nil-on-missing, except that
 the receiver is borrowed from the slot rather than popped, so it is never
 released. Traps: as `OP_GET_PROPERTY`.
 
-**`OP_SET_PROPERTY`** `<key:u16>` — 3 bytes. Stack `obj, v →`.
+**`OP_SET_PROPERTY`** `<key:u16> <idx:u16>` — 5 bytes. Stack `obj, v →`.
 Hard-checks: non-object-like receiver → `NullPointer`; `const` receiver →
 `ConstAssign` (no mutation); **instance receivers are sealed** — the key
 must be a declared field of the class, else `FieldUndeclared`. Scalars
@@ -1210,15 +1223,15 @@ the row.
 
 ### 7.9 Object property fast paths
 
-**`OP_SET_OBJ_L`** `<obj:u8> <key:u16>` — 4 bytes. Stack `v →`.
+**`OP_SET_OBJ_L`** `<obj:u8> <key:u16> <idx:u16>` — 6 bytes. Stack `v →`.
 `local[obj].key = v`. Same checks as `OP_SET_PROPERTY`, and `const` is
 **hard-checked** here (no mutation on `ConstAssign`). Traps: `NullPointer`,
 `ConstAssign`, `FieldUndeclared`.
 
-**`OP_SET_OBJ_LL`** `<obj:u8> <key:u16> <src:u8>` — 5 bytes. Stack `→`.
+**`OP_SET_OBJ_LL`** `<obj:u8> <key:u16> <src:u8> <idx:u16>` — 7 bytes. Stack `→`.
 `local[obj].key = local[src]`, zero stack; same checks.
 
-**`OP_OBJ_ARITH_L`** `<obj:u8> <key:u16> <aop:u8> <src:u8>` — 6 bytes. Stack `→`.
+**`OP_OBJ_ARITH_L`** `<obj:u8> <key:u16> <aop:u8> <src:u8> <idx:u16>` — 8 bytes. Stack `→`. `idx` is a layout-index cache (§3.6).
 `local[obj].key aop= local[src]`, zero stack; same checks as `OP_SET_OBJ_LL`.
 The compound-assign counterpart of that opcode and the non-`this` sibling of
 `OP_THIS_ARITH_L`. It exists so a string `+=` can append in place: the generic
@@ -1226,7 +1239,7 @@ The compound-assign counterpart of that opcode and the non-`this` sibling of
 stack, giving it a second reference, which makes an in-place append illegal and
 the surrounding loop quadratic.
 
-**`OP_OBJ_ARITH_S`** `<obj:u8> <key:u16> <aop:u8>` — 5 bytes. Stack `v →`.
+**`OP_OBJ_ARITH_S`** `<obj:u8> <key:u16> <aop:u8> <idx:u16>` — 7 bytes. Stack `v →`.
 `local[obj].key aop= v`, with `v` popped; same checks and the same in-place
 string append as `OP_OBJ_ARITH_L`. The field is read after `v` was computed, so
 a compiler emits it only when the right-hand side has no effects (no call,
@@ -1237,9 +1250,10 @@ field first.
 ### 7.10 `this` access
 
 `this` is `local[0]` of a method frame. All `this.*` forms raise
-`NullPointer` when `this` is nil or absent. The `_PROP`/`_ARITH_L/C`/
-`_INVOKE` forms are the compiler-emitted, hash-keyed instructions; each
-self-patches to its slot form on first execution (§3.6).
+`NullPointer` when `this` is nil or absent. The `_PROP`/`_ARITH_L/C` forms
+are the compiler-emitted, hash-keyed instructions; each self-patches to its
+slot form on first execution (§3.6). A method call on `this` is
+`OP_CALLXTHIS` (§7.13).
 
 **`OP_GET_THIS_PROP`** `<key:u16>` — 3 bytes. Stack `→ v`. On an instance:
 resolves the member — field → pushes the field (patches to
@@ -1322,15 +1336,17 @@ a slot-backed instance with every declared field initialized from its
 default (deep-cloned), then runs the constructor if the class chain has
 one: a bytecode constructor runs in a frame prepared directly on the
 instance (no bound-method wrapper, so the instance's lifetime ends with its
-last script reference) with the given args and its return value discarded;
-a native constructor is called directly. A class without a constructor
+last script reference) with the given args; its returns are all
+`OP_RETURN_L 0`, so what it returns is the instance; a native constructor is
+called directly and its result discarded. A class without a constructor
 drops the arguments. Arity mismatch raises `InvalidArgs`. The instance is
 pushed.
 Traps: `RuntimeError`, `InvalidArgs`, plus anything the constructor raises.
 
 **`OP_SUPER`** — 1 byte. Stack `→ bm`. Pushes `this` bound to the
 `Constructor` of the **base of the defining class** (the running method's
-class's proto) — the explicit `super(...)` call then goes through `OP_CALL`. Traps:
+class's proto). Emitted where `super` is read as a value; a call `super(args)`
+or `super.m(args)` in a method body is `OP_CALLXSUPER` (§7.13). Traps:
 `NullPointer` (no usable `this`, no owner, no base, or base has no
 constructor).
 
@@ -1351,22 +1367,107 @@ object** immediately (not scheduled until awaited/run). Non-callable →
 console error, pushes nil, **no raise**. Traps: `StackError` (frame
 budget), `TypeMismatch` (empty callee slot), `InvalidArgs` (arity/types).
 
-**`OP_CALL_TABLE`** `<fn:u16> CALL <argc:u8>` — 5 bytes. Stack `arg₁ … arg_n → r`.
-Calls function `fn` of the unit, counting from 0 the function constants of the
-unit's top-level chunk in constant order — the chunk the unit's code region
-starts with, whichever chunk of the unit holds the instruction — with no callee
-on the stack and no global lookup: an `OP_GET_GLOBAL` whose three bytes are
-replaced, followed by the `OP_CALL <argc>` it reads through (byte 3 MUST be
-`OP_CALL`). The loader checks that `fn` is below that count, that the function
-is a script function and that `argc` is its parameter count (the compiler passes
-nil for omitted optionals). The frame is entered directly when the function is a
-plain one that runs interpreted and is not patched, its declared parameter types
-fit, and the frame budget and stack allow; otherwise the function is pushed and
-that `OP_CALL` runs as itself. The call is bound to that function: a later
-definition of its name by another unit does not change it. A loader MUST keep
-those functions alive for as long as code of the unit can run. Emitted only by the peephole pass, for a call by name of a function the
-same unit declares at top level with every parameter passed, never over a branch
-target at the `OP_CALL`. Traps: as `OP_CALL`.
+**The call funnel.** Five instructions share one encoding and carry their
+target in their operands, so no callee is on the stack: `OP_CALLX` and
+`OP_CALLXC` below, and the method forms `OP_CALLXR`, `OP_CALLXTHIS` and
+`OP_CALLXSUPER` (§7.13). Each is `<owner:u64> <index:u16> <argc:u8>`, 12
+bytes, and leaves one value, the call's result, where the values it takes
+were.
+
+- **`argc`.** Bits 0–5 are the argument count *n* (≤ 16), which never
+  includes the receiver of a method form. Bit 7 (`0x80`, *receiver*) is set
+  on `OP_CALLXR`, `OP_CALLXTHIS` and `OP_CALLXSUPER` and clear on the other
+  two. Bit 6 (`0x40`, *tail*) may be set on `OP_CALLX` and `OP_CALLXTHIS`
+  only.
+- **`owner` and `index`, unlinked** — what a compiler writes, and the only
+  form a loader accepts (§8.3):
+
+| Opcode | `owner` | `index` |
+| --- | --- | --- |
+| `OP_CALLX` | `g << 2 \| 1`, `g` the constant index of a global's name | the constant index of a member name `m`, or `0xFFFF` for none |
+| `OP_CALLXR`, `OP_CALLXTHIS`, `OP_CALLXSUPER` | `1` | the constant index of the method name `m` |
+| `OP_CALLXC`, builtin | `fn << 2 \| 3`, function `fn` of the module | the builtin module's index |
+| `OP_CALLXC`, host | `modHash:u32`, then `fnHash:u32` (§7.14a) | `0xFFFF` |
+
+- **`owner` and `index`, linked** — written by the VM over the same 10 bytes
+  (§3.6). `owner` has bit 0 clear and refers to the object that holds the
+  callee, `index` is the callee's position there; `OP_CALLXC` keeps its
+  `index`. What the reference is belongs to the implementation: the
+  reference VM writes the address of the calling unit's table of top-level
+  functions (or a table of one for a function no unit's table holds), of a
+  class, or of the builtin or host function itself.
+- **General path.** Each entry below specifies its instruction by its
+  general path. The first execution of an unlinked site runs it, linking the
+  site when the target qualifies; a linked site may call its callee
+  directly, and runs the general path when that does not apply.
+  Implementation note: the reference VM enters a callee's frame directly
+  when the callee is a plain, synchronous, unpatched script function (a
+  method for the method forms, not one for `OP_CALLX`) that declares
+  exactly *n* parameters and whose frame fits.
+- **Tail bit.** It marks a call whose result the running function returns:
+  an optimizing compile sets it on an `OP_CALLX` or `OP_CALLXTHIS`
+  immediately followed by `OP_RETURN`, outside a constructor and an init
+  block, and leaves that `OP_RETURN` in place. On a linked site whose callee
+  is a plain, synchronous, unpatched script function (a method, for
+  `OP_CALLXTHIS`) declaring exactly *n* parameters, whose frame fits, the
+  callee **replaces** the running frame as for `OP_TAIL_CALL` (`OP_CALLXTHIS`
+  keeps `this` in `local[0]`), and the `OP_RETURN` is not reached. Any other
+  call, the first execution of an unlinked site included, runs as an
+  ordinary call and returns onto that `OP_RETURN`. The instruction MUST run
+  at a depth of exactly *n* and outside every try region (§8.3).
+
+**`OP_CALLX`** `<owner:u64> <index:u16> <argc:u8>` — 12 bytes. Stack
+`arg₁ … arg_n → r`. A call with a fixed target, named by the global name `g`
+(`owner >> 2`): `g(args)` when `index` is `0xFFFF`, `g.m(args)` when it names
+`m`.
+
+- `g(args)`: the target is the function the calling unit declares at top
+  level under the name `g`, else the value of the global `g`. A script
+  function target binds the site. The call then runs as `OP_CALL` with the
+  target as its callee: omitted optionals nil-filled, a patched function's
+  replacement called, an async function spawning its fiber. Any other target
+  (a class, a builtin, a bound method, nil) does not bind, and the global is
+  read again at every execution.
+- `g.m(args)`: the global `g` is read. When it is a class whose member `m`
+  holds a script function, the site binds to that member of that class and
+  calls it with `g` as the receiver: a static method runs, a method that is
+  not static raises `ClassNonStaticCall`. Anything else (a module, an
+  object, a class whose `m` is a field, a builtin or missing) takes the
+  generic method resolution of `m` on `g` (§7.13), at every execution.
+- A bound site calls what its owner holds at the bound position at each
+  execution: a function replaced there (a patched function, a static
+  reassigned on its class) is called, a later rebinding of the name `g` (a
+  definition by another unit, an assignment) is not seen. A loader MUST keep
+  a bound target alive for as long as code that can reach it can run.
+
+Emitted for every compile, with or without optimization: for a call by name of
+a function the unit declares at top level (omitted optionals passed as nil) or
+of an imported name; for `G.m(...)` where `G` is a class the unit declares
+with a static `m`, or an imported name; and for a bare `m(...)` naming a
+method of the class, in a static method of class `C`, as `C.m(...)`. Traps: as
+`OP_CALL`; `ClassNonStaticCall`; as the generic resolution for a `g.m(args)`
+that takes it.
+
+**`OP_CALLXC`** `<owner:u64> <index:u16> <argc:u8>` — 12 bytes. Stack
+`arg₁ … arg_n → r`. Calls a builtin or a host function directly: no frame,
+no callee on the stack. The *n* values are its arguments, the first deepest;
+*n* is in the function's accepted range, which the loader checks for a builtin
+and host linking for a host function (§8.3), so the call does not.
+
+- Builtin (`index` ≠ `0xFFFF`): function `owner >> 2` of builtin module
+  `index`, indices into the builtin registry as `OP_PUSH_BUILTIN`'s. The
+  first execution links the site to it. Raises `ModuleDenied` when the host
+  denies that module to the running fiber, checked at every execution. A
+  builtin that suspends the fiber delivers its result when the fiber resumes.
+- Host (`index` = `0xFFFF`): the function the two name hashes name, linked
+  when the chunk is loaded (§7.14a). It has no module to deny; one that
+  returns no value leaves `nil`.
+
+Emitted for `Module.Fn(args)` on a builtin module or a host-registered one, for
+`recv.Fn(args)` on a receiver the compiler proved a string, char, array,
+stream or fiber whose builtin module has a function `Fn` that takes it (the
+receiver is then the first argument and counts in *n*), and for an `import`.
+Traps: `ModuleDenied`, plus whatever the function raises.
 
 **`OP_CALL_SELF`** `<argc:u8>` — 2 bytes. Stack `arg₁ … arg_n → r`.
 Self-recursive call: the callee is the current frame's function — no
@@ -1385,8 +1486,7 @@ arguments (`argc` is the arity, as for `OP_CALL_SELF`) and restarts at ip 0. Con
 
 **`OP_TAIL_CALL`** `<argc:u8>` — 2 bytes. Stack `arg₁ … arg_n, f → r`.
 Fused call+return. A plain function callee **replaces** the current frame
-(true tail-call elimination — constant frame depth); one with native code
-runs natively and its result is returned from the current frame. Any other
+(true tail-call elimination — constant frame depth). Any other
 callee degrades to call-then-return. Traps: as `OP_CALL`.
 
 **`OP_RETURN`** — 1 byte. Stack (callee) `r →` / (caller) `→ r`. Returns
@@ -1400,16 +1500,22 @@ of top-level/module chunks (function bodies always return a value).
 implicit function epilogue.
 
 **`OP_RETURN_L`** `<slot:u8>` — 2 bytes. Returns `local[slot]`
-(fused `GET_LOCAL + RETURN`).
+(fused `GET_LOCAL + RETURN`). Every return of a constructor and of an init
+block is `OP_RETURN_L 0`: it gives back `this`, after a `return value;` has
+evaluated and popped its value.
 
 **`OP_FN`** `<fnIdx:u16>` — 3 bytes. Stack `→ f`. Pushes the function
 constant after re-pointing its environment at the current environment. No
-capture, no clone. The compiler emits it only for a function declared at
-**module scope**, where that environment outlives the program; a literal
-inside a function body gets `OP_FN_CAPTURE` even with nothing to capture, so
-it is a clone with an environment of its own. Writing a closure's environment
-into the shared constant would otherwise publish it to every later evaluation
-of the same literal, and leave it dangling once that closure is released.
+capture, no clone. The compiler emits it where that environment is a
+module's, which outlives the program: for a function declared at **module
+scope**, and for a literal with nothing to capture in the body of a top-level
+function or a method - every evaluation of such a literal gives the same
+function object. A literal inside another literal's body gets `OP_FN_CAPTURE`
+even with nothing to capture: its environment dies with that closure, and a
+literal can read the names the closure captured through it. Writing such an
+environment into the shared constant would publish it to every later
+evaluation of the same literal, and leave it dangling once that closure is
+released.
 Traps: `RuntimeError` (constant is not a function).
 
 **`OP_FN_CAPTURE`** `<fnIdx:u16> <count:u8> count×(<name:u16>
@@ -1436,106 +1542,69 @@ non-fiber operand).
 
 ### 7.13 Method invocation
 
-Several opcodes below share one **generic resolution** for a receiver whose
-exact kind isn't (or can't be) index-cached: object-likes by hash (plain
-objects also fall back to the `Object.*` builtin namespace); modules by
-export; string/char/array receivers sugar into the `String.*`/`Char.*`/
+The method forms of the call funnel (encoding, linking and the tail bit:
+§7.12) share one **generic resolution** of a method name `m` on a receiver:
+object-likes by hash (plain objects also fall back to the `Object.*` builtin
+namespace); modules by export; string/char/array receivers sugar into the `String.*`/`Char.*`/
 `Array.*` builtin with the receiver as first argument. **A missing method
 drains the args and pushes nil — no raise.** A property that holds a
 non-function: console error + nil. Builtin methods validate arity and types
 (`InvalidArgs`). Traps: `RuntimeError` (module without exports),
-`InvalidArgs`, plus callee raises. Each opcode below falls back to this
-generic resolution whenever its own inline cache doesn't apply.
+`InvalidArgs`, plus callee raises. `OP_CALLXR` and `OP_CALLXTHIS` take it for
+every receiver whose class does not hold `m` as a script function.
 
-**`OP_THIS_INVOKE`** `<key:u16> <argc:u8>` — 4 bytes. Stack
-`arg₁ … arg_n → r`. `this.method(args)`; resolves on the receiver's class
-chain, honors overrides, self-patches to `OP_THIS_INVOKE_SLOT` when the
-name resolves to a method of the defining class. Traps: `NullPointer`
-(unusable `this`), plus the generic resolution above on fallback.
+**`OP_CALLXR`** `<owner:u64> <index:u16> <argc:u8>` — 12 bytes. Stack
+`arg₁ … arg_n, recv → r`. `recv.m(args)`, `m` the name `index` names; the
+receiver is pushed after the arguments and taken with them. General path:
+when `recv` is an instance or a class whose class has a member `m` holding a
+script function (on an instance, a field holding one too), that function is
+called on `recv`; anything else takes the generic resolution above. It links
+the site to `recv`'s class when `recv` is an instance and `m` a plain,
+synchronous, unpatched method of that class declaring exactly *n* parameters,
+and, for a receiver the generic resolution sugars, to the builtin it reaches
+when that takes the receiver and *n* arguments after it. A linked site calls
+the method at the linked position directly for an instance of the linked
+class, or of another class whose member at that position has the same name
+(layouts are base-first, §4.5), and the linked builtin for a receiver of its
+type, the receiver as its first argument; any other receiver takes the general
+path, which links the site to that receiver's class. Never carries the tail bit.
+Traps: as the generic resolution; `ClassNonStaticCall` (a method that is not
+static, called on a class); `ModuleDenied` (the builtin a receiver sugars to
+belongs to a module the host denies the fiber); `StackError` (frame budget);
+plus callee raises.
 
-**`OP_THIS_INVOKE_SLOT`** `<memberIdx:u16> <argc:u8>` — 4 bytes. Patched
-vtable form: `memberIdx` indexes the receiver class's base-first member
-layout; the member reference is re-read every call, so subclass overrides
-and hot-patched functions take effect without re-patching. Guard failure
-rebuilds the layout once, then raises (`NullPointer`/`RuntimeError`).
+**`OP_CALLXTHIS`** `<owner:u64> <index:u16> <argc:u8>` — 12 bytes. Stack
+`arg₁ … arg_n → r`. `this.m(args)`, and a bare `m(args)` naming a method of
+the class, in an instance method: `OP_CALLXR` on `this` (`local[0]`), which is
+not pushed. It links, and a linked site calls directly, as for `OP_CALLXR`.
+With the tail bit (§7.12) a callee that takes over the running frame keeps
+`this` in `local[0]`. Rejected outside a method (§8.3). Traps: as `OP_CALLXR`.
 
-**`OP_TAIL_THIS_INVOKE`** `<key:u16> <argc:u8>` — 4 bytes, same shape as
-`OP_THIS_INVOKE` (a compiler tail-call pass patches the opcode byte in
-place when a `this.method(args)` call is immediately followed by
-`return`). Same resolution and self-patch as `OP_THIS_INVOKE` (into
-`OP_TAIL_THIS_INVOKE_SLOT`, not `OP_THIS_INVOKE_SLOT`), but a call to a
-plain, non-async script function reuses the current frame instead of
-pushing a new one - `this` stays exactly where it is at `locals[0]`, since
-a `this.method()` tail call always calls with the same receiver, so only
-the callee's code and this call's own arguments change. Anything not
-eligible for reuse (an async method, or resolution falling through to the
-generic mechanism) falls back to exactly `OP_THIS_INVOKE`'s own behavior -
-a real frame push, correct but without the tail-call stack benefit.
+**`OP_CALLXSUPER`** `<owner:u64> <index:u16> <argc:u8>` — 12 bytes. Stack
+`arg₁ … arg_n → r`. `super.m(args)`, and `super(args)` with `m` =
+`Constructor`, in a method; `this` (`local[0]`) is the receiver and is not
+pushed. `m` is looked up on the **base of the defining class** — the class
+whose method holds the instruction — never on the receiver's dynamic class:
+that is what lets an override call the method it overrides without
+recursing. When the base's member `m` is a script method the site links to
+the base and the member's position; the base is fixed per site, so a linked
+site calls the method there directly for any instance `this`, with no class
+check. The method (a patched one's replacement) is called on `this`: a script
+function in a new frame, an async one spawning its fiber, a builtin directly.
+Never carries the tail bit; rejected outside a method (§8.3). Traps: `NullPointer`
+(no usable `this`, no defining class, or no base), `RuntimeError` (the base
+has no method `m`: there is no dynamic fallback), `StackError`, plus callee
+raises.
 
-**`OP_TAIL_THIS_INVOKE_SLOT`** `<memberIdx:u16> <argc:u8>` — 4 bytes.
-Tail-position counterpart of `OP_THIS_INVOKE_SLOT`: same patched-vtable
-resolution, same frame-reuse eligibility split as `OP_TAIL_THIS_INVOKE`.
-
-**`OP_INVOKE_INSTANCE`** `<key:u16> <argc:u8> <cache:u16>` — 6 bytes.
-Stack `arg₁ … arg_n, obj → r`. `obj.method(args)` specialized for receivers
-the analyzer proved to be instances (else `RuntimeError`). The trailing u16
-is an **inline cache**, rewritten at runtime: a cached layout index is
-trusted only after its name-hash matches, so call sites shared by different
-classes stay correct. Falls back to the generic resolution above when the
-cache misses and the name isn't a class method.
-
-**`OP_INVOKE_GLOBAL_CACHED`** `<globalKey:u16> <methodKey:u16> <argc:u8>
-<mode:u8> <classIdGuard:u32> <idx:u16>` — 13 bytes. Stack `arg₁ … arg_n → r`.
-Fused `GET_GLOBAL` + `INVOKE_MEMBER` for `Identifier.method(args)` on a global
-receiver (imported module, class statics); the receiver never touches the
-operand stack. `globalKey` resolves through a plain hashmap lookup every
-call (already O(1), not cached here). The method resolution self-classifies
-exactly like `OP_INVOKE_MEMBER`'s class-receiver case: once `globalKey`
-resolves to a class whose member is a shared method or const, `mode 1`
-caches the class's member-layout index, trusted only while `classIdGuard`
-matches. A module receiver, a field member, or a lookup miss is never
-cached (`mode` stays `0`) - falls back to the generic resolution above.
-
-**`OP_INVOKE_MEMBER`** `<key:u16> <argc:u8> <mode:u8> <classIdGuard:u32>
-<idx:u16>` — 11 bytes. Stack `arg₁ … arg_n, obj → r`. `obj.method(args)`
-where the receiver's exact kind isn't proven. Self-classifying: `mode 0`
-always re-derives the receiver's kind. A plain object never patches past
-`mode 0` (no fixed slot exists to cache against — falls back to the generic
-resolution above on every call). A class or instance receiver patches to
-`mode 1` (member is a shared method/const: `idx` indexes the class's member
-layout, re-read every call) or `mode 2` (member is a field holding a
-callable: `idx` is the field slot, its value re-read and re-checked every
-call). Either mode is trusted only while `classIdGuard` matches the
-receiver's class; a mismatch reclassifies, falling back to the generic
-resolution above when the name isn't a class method.
-
-**`OP_SUPER_INVOKE`** `<key:u16> <argc:u8>` — 4 bytes. Stack
-`arg₁ … arg_n → r`. `super.method(args)`: resolves on the **base of the
-defining class** (never the receiver's dynamic class — this is what makes
-an overriding method able to call the overridden one without recursing).
-Self-patches to `OP_SUPER_INVOKE_SLOT` on a method hit. Traps: `NullPointer`
-(unusable `this`/owner/base), `RuntimeError` (method not found on the base —
-no dynamic fallback).
-
-**`OP_SUPER_INVOKE_SLOT`** `<memberIdx:u16> <argc:u8>` — 4 bytes. Patched
-form: since the base class is fixed per call site, `memberIdx` indexes its
-member layout directly with no classId guard needed. Ref re-read every call.
-
-### 7.14 Builtin call shortcuts
+### 7.14 Builtin functions
 
 **`OP_PUSH_BUILTIN`** `<mod:u8> <fn:u8>` — 3 bytes. Stack `→ f`. Pushes
 builtin function `fn` of builtin module `mod` (indices into the builtin
 registry, validated at load). Traps: —
 
-**`OP_CALL0_BUILTIN` … `OP_CALL5_BUILTIN`** `<mod:u8> <fn:u8>` — 3 bytes.
-Stack `arg₁ … arg_N → r` (N = 0…5). Fused builtin call: pops N args,
-runs the builtin, pushes its result — a void builtin pushes nothing (the
-compiler accounts for this statically). N is within the builtin's argument
-range: the loader rejects a chunk where it is not (§8.3), so the call does not
-check it. Equivalent to `PUSH_BUILTIN + CALL N` without the callee round-trip.
-Traps: whatever the builtin raises.
+A direct call of a builtin is `OP_CALLXC` (§7.12).
 
-### 7.14a Host call shortcuts
+### 7.14a Host functions
 
 A host embedding the VM can publish native modules of its own (in its host
 options, or with `FlarisRegisterModule` afterwards). Those modules are not in
@@ -1548,18 +1617,17 @@ host call therefore carries the two 32-bit name hashes instead:
 **`OP_PUSH_HOST`** `<modHash:u32> <fnHash:u32>` — 9 bytes. Stack `→ f`.
 Pushes the host function the two hashes name. Traps: —
 
-**`OP_CALL0_HOST` … `OP_CALL5_HOST`** `<modHash:u32> <fnHash:u32>` — 9
-bytes. Stack `arg₁ … arg_N → r` (N = 0…5). As the builtin forms: pops N
-args, runs the host function, pushes any result. Arity is checked at link
-time rather than per call. Traps:
-`InvalidArgs`, plus whatever the host function raises.
+A direct call of a host function is `OP_CALLXC` with `index` = `0xFFFF`,
+which carries the same two hashes in its `owner` (§7.12).
 
 **Linking.** Both hashes are resolved once, when the chunk is loaded, and the
-resolved member pointer is written over the 8-byte payload in place — so the
-executing form is a single load with no table indirection and no bounds
-check. A hash that resolves to nothing rejects the chunk; the error lists the
-modules and functions the host *did* register, because a hash cannot be
-reversed to the name the source wrote. Registration refuses two names whose
+resolved member pointer is written over the 8-byte payload in place —
+`OP_PUSH_HOST`'s operands, an `OP_CALLXC`'s `owner` — so the executing form is
+a single load with no table indirection and no bounds check. A hash that
+resolves to nothing rejects the chunk; the error lists the modules and
+functions the host *did* register, because a hash cannot be reversed to the
+name the source wrote. An `OP_CALLXC` whose count the host function does not
+accept rejects the chunk too. Registration refuses two names whose
 32-bit hashes collide, so a collision is a startup error rather than a
 silently wrong call target.
 
@@ -1609,6 +1677,17 @@ pending `return` (0), `break` (1) or `continue` (2) that must first run
 finally. `target` is the break/continue destination. A return leaves every
 open region, a break or continue exactly `count` of them (§8.3); one inside
 the finally body of a region it leaves is rejected at load (§8.3).
+
+**`OP_CAPTURE`** `<off:u16>` — 3 bytes. Stack `→`. `capture(expr,
+fallback)` compiles to `OP_CAPTURE L` `<expr>` `OP_CAPTURE_END E` `L:`
+`<fallback>` `E:`. Pushes a try context (§3.4) whose catch is `L` and which
+has no finally: a raise while `<expr>` runs drains the stack to this depth,
+drops the exception and continues at `L`. Traps: `RuntimeError` past the
+deepest nesting.
+
+**`OP_CAPTURE_END`** `<off:u16>` — 3 bytes. Stack `v → v`. `<expr>` completed:
+pops its context and jumps forward past the fallback, the value kept. Traps:
+`RuntimeError` unless the innermost context is this frame's `OP_CAPTURE`.
 
 **`OP_THROW`** — 1 byte. Stack `e →`. Raises `e`, which MUST be an
 instance whose class chain reaches the builtin `Exception` class, else
@@ -1794,10 +1873,9 @@ Validation is **fail-closed**: anything not explicitly modeled is rejected.
 The reference loader reports a rejection to its caller: the command-line VM
 exits with code 4 (`EXIT_CODE_ERR_FILE`), an embedding host receives a failed
 load status. Malformed bytecode is never surfaced as a catchable runtime
-exception. Two deliberate exceptions to
+exception. One deliberate exception to
 "reject": a malformed **bundled dependency** is skipped with an error (the
-outer program still loads), and a malformed **JIT IR section** is dropped (the
-function runs interpreted).
+outer program still loads).
 
 ### 8.1 File level
 
@@ -1852,22 +1930,29 @@ slot operand outside the function's slots (`VAL_FUNCTION`, §5), or any in a top
 `OP_FOREACH_BEGIN`/`OP_FOREACH_NEXT` value, iterable and index slots, of which only the key slot
 may be the sentinel `0x80` (the value, iterable and index slots are indexed
 unconditionally and must be real); argc >
-16 on every call/invoke form; `OP_CONCAT_N` count outside 2…16
+16 on every call form (a call-funnel instruction's count, bits 0–5); `OP_CONCAT_N` count outside 2…16
 (`MAX_CONCAT_FUSE`); arithmetic sub-op ≥ 12; relative branch target
 outside `[0, codelen]`; absolute target ≥ `codelen`; `OP_TRY_BEGIN` catchSlot
 outside them; a `this`-reading opcode (`OP_GET_THIS_*`, `OP_SET_THIS_*`, `OP_THIS_*`,
-`OP_TAIL_THIS_INVOKE*`, `OP_SUPER*`, `OP_BIND_THIS`) in a function that is not a method; an
+`OP_SUPER`, `OP_CALLXTHIS`, `OP_CALLXSUPER`, `OP_BIND_THIS`) in a function that is not a method; an
 `OP_CALL_SELF` or `OP_TAIL_SELF` whose argc is not the function's arity; `OP_JUMP_TABLE` with `max < min`; builtin references out of the builtin
-registry's range, `OP_CALL0..5_BUILTIN` targets that are not builtin
-functions, and an `OP_CALLn_BUILTIN` whose N the builtin does not accept; `OP_EXPORT` indices out of range; an `OP_CHECK_TYPE` label index ≥ `constCount`; an
+registry's range; `OP_EXPORT` indices out of range; an `OP_CHECK_TYPE` label index ≥ `constCount`; an
 `OP_ARITH_LLL` or `OP_ARITH_LLC` whose byte 4 is not `OP_SET_LOCAL`; an `OP_SET_GET` whose
-byte 2 is not `OP_GET_LOCAL`; an `OP_CALL_TABLE` whose `fn` is not a script function among the
-unit's top-level function constants, whose byte 3 is not `OP_CALL`, or whose argc is not that function's
-parameter count. A host-call opcode
-(`OP_PUSH_HOST`, `OP_CALL0..5_HOST`) present in the code makes the chunk
-require host linking, so a crafted chunk cannot leave one unlinked for the
-interpreter to dereference: linking either binds every host call to a
-registered member or rejects the chunk. The bytes consumed per opcode are
+byte 2 is not `OP_GET_LOCAL`. A call-funnel instruction (§7.12) is rejected
+when its `argc` flags do not fit its opcode (the receiver bit set exactly on
+`OP_CALLXR`, `OP_CALLXTHIS` and `OP_CALLXSUPER`, the tail bit set only on
+`OP_CALLX` and `OP_CALLXTHIS`), or when its `owner` and `index` are not an
+unlinked form: an `OP_CALLX` whose `owner` is not `g << 2 | 1` with `g` a
+string constant, or whose `index` is neither `0xFFFF` nor a string constant;
+an `OP_CALLXR`, `OP_CALLXTHIS` or `OP_CALLXSUPER` whose `owner` is not 1 or
+whose `index` is not a string constant; an `OP_CALLXC` with `index` ≠ `0xFFFF`
+whose `owner` is not `fn << 2 | 3`, `fn` a builtin function of module `index`
+that accepts the count. A linked form never loads. A host-call opcode
+(`OP_PUSH_HOST`, an `OP_CALLXC` with `index` = `0xFFFF`) present in the code
+makes the chunk require host linking, so a crafted chunk cannot leave one
+unlinked for the interpreter to dereference: linking either binds every host
+call to a registered member, whose accepted range holds the `OP_CALLXC`'s
+count, or rejects the chunk. The bytes consumed per opcode are
 cross-checked against the canonical length table (§6.5); any drift is a
 reject.
 
@@ -1888,16 +1973,16 @@ the code, tracking operand-stack depth along all paths:
   holds for terminating instructions too.
 - Some instructions must run at an exact depth, so nothing below their operands
   survives: `RETURN` at 1; `RETURN_NIL`, `RETURN_L` and `RETURN_NONE` at 0
-  (`RETURN_NONE` only at top level); `TAIL_SELF` and `TAIL_THIS_INVOKE` at
-  `argc`; `TAIL_CALL` at `argc + 1`; `TRY_END`, `CATCH_END`, `FINALLY_BEGIN`,
+  (`RETURN_NONE` only at top level); `TAIL_SELF`, and a call-funnel
+  instruction with the tail bit, at `argc`; `TAIL_CALL` at `argc + 1`; `TRY_END`, `CATCH_END`, `FINALLY_BEGIN`,
   `FINALLY_END` and `TRY_LEAVE` (once its value is taken) at the depth their
   region's `TRY_BEGIN` ran at, and `CATCH_BEGIN` one above it (the exception).
-  A `try` statement starts at 0; a `capture` inside an expression starts
-  deeper. A try opcode outside a region, or reached before its `TRY_BEGIN`,
+  A try opcode outside a region, or reached before its `TRY_BEGIN`,
   is rejected.
 - Control enters and leaves a try region only through it: an edge into a
   region comes from inside it, the only edge out is its `FINALLY_END`'s
-  fall-through, and no `RETURN*` or `TAIL_*` sits inside one. A `TRY_LEAVE`
+  fall-through, and no `RETURN*`, `TAIL_*` or call-funnel instruction with
+  the tail bit sits inside one. A `TRY_LEAVE`
   return leaves every open region (`count` is their number); a
   `break`/`continue` target lies outside the `count` regions it leaves and
   inside the next. A returning frame therefore holds no try context of its own.
@@ -1915,22 +2000,21 @@ the code, tracking operand-stack depth along all paths:
   `TRY_LEAVE`) is rejected.
 - Any opcode pass 1 accepts but pass 3 does not model is rejected (fail
   closed).
-- The maximum depth reached is recorded as the chunk's `maxStack` (clamped to
-  65535); the VM trusts it to reserve stack space once per call instead of
-  checking per push.
+- The maximum depth reached is the chunk's `maxStack`. With the frame's locals
+  and the 20 slots above it, it is recorded once per chunk; the VM trusts it to
+  reserve stack space once per call instead of checking per push.
 
 Per-instruction depth deltas (net effect; branch seeds in parentheses):
 
 | Delta | Instructions |
 | --- | --- |
-| +1 | `NIL` `TRUE` `FALSE` `DUP` `SUPER` `CONSTANT` `CONSTANT_REF` `IMM8/16/32` `IMM_CHAR` `GET_LOCAL` `GET_LOCAL0-3` `GET_ARG1/2` `GET_GLOBAL` `GET_THIS_PROP` `GET_THIS_SLOT` `GET_THIS_CONST` `FN` `FN_CAPTURE` `GET_ARR_LC/LL` `GET_LOCAL_PROP` `GET_BLK_LL` `PUSH_BUILTIN` `CALL0_BUILTIN` `PUSH_HOST` `CALL0_HOST` `ARITH_L_IMM8` `ARITH_LL_PUSH` `GET_MAT_LLL` |
-| 0 | unary ops, `TO_*` converters, `GET_PROPERTY` `GET_ARR_LI` `GET_BLK_LI` `GET_INDEX_LOCAL` `SET_GET` `ARITH_IMM8/IMM16/LC/LL/ELC/ELL/EIC/EIL` `OBJ_ARITH_L` `INC/DEC_LOCAL` `NIL_LOCAL` `SET_ARR_LLC/LLL` `SET_OBJ_LL` `THIS_ARITH_*` `LOCAL_ARR_*` `SET_BLK_LLL` `DBG_*` `EXPORT` `CHECK_TYPE` `CALL1_BUILTIN` `CALL1_HOST` `ARITH_FMA_LLL` `CATCH_END` `FINALLY_BEGIN/END` `TRY_END` `MAKE_CONST` `GUARD` `BIND_THIS` `AWAIT` `CMP_C` `NOP` `ARITH_MLL/MLC` `ARITH_LLL/LLC` (one above `d` counts towards `maxStack`: the result the `SET_LOCAL` takes) |
-| −1 | `POP`, binary arithmetic and comparisons, `HAS_KEY` `GET_INDEX` `CONCAT` `SET_LOCAL` `SET_LOCAL0-3` `SET_GLOBAL` `DEFINE_GLOBAL` `SET_ARR_LC/LL` `SET_OBJ_L` `SET_THIS_PROP` `SET_THIS_SLOT` `SET_BLK_LL` `CALL2_BUILTIN` `CALL2_HOST` `ARITH_L` `CATCH_BEGIN` `YIELD` `SET_MAT_LLL` |
-| −2 | `SET_PROPERTY` `SET_INDEX_LOCAL` `CALL3_BUILTIN` `CALL3_HOST` |
-| −3 | `SET_INDEX` `CALL4_BUILTIN` `CALL4_HOST` |
-| −4 | `CALL5_BUILTIN` `CALL5_HOST` |
-| −argc | `CALL` `NEW` `INVOKE_INSTANCE` `INVOKE_MEMBER` (callee/receiver replaced by result) |
-| 1−argc | `INVOKE_GLOBAL_CACHED` `THIS_INVOKE` `THIS_INVOKE_SLOT` `SUPER_INVOKE` `SUPER_INVOKE_SLOT` `CALL_SELF` `CALL_TABLE` (receiver or callee resolved internally, result pushed) |
+| +1 | `NIL` `TRUE` `FALSE` `DUP` `SUPER` `CONSTANT` `CONSTANT_REF` `IMM8/16/32` `IMM_CHAR` `GET_LOCAL` `GET_LOCAL0-3` `GET_ARG1/2` `GET_GLOBAL` `GET_THIS_PROP` `GET_THIS_SLOT` `GET_THIS_CONST` `FN` `FN_CAPTURE` `GET_ARR_LC/LL` `GET_LOCAL_PROP` `GET_BLK_LL` `PUSH_BUILTIN` `PUSH_HOST` `ARITH_L_IMM8` `ARITH_LL_PUSH` `GET_MAT_LLL` |
+| 0 | unary ops, `TO_*` converters, `GET_PROPERTY` `GET_ARR_LI` `GET_BLK_LI` `GET_INDEX_LOCAL` `SET_GET` `ARITH_IMM8/IMM16/LC/LL/ELC/ELL/EIC/EIL` `OBJ_ARITH_L` `INC/DEC_LOCAL` `NIL_LOCAL` `SET_ARR_LLC/LLL` `SET_OBJ_LL` `THIS_ARITH_*` `LOCAL_ARR_*` `SET_BLK_LLL` `DBG_*` `EXPORT` `CHECK_TYPE` `ARITH_FMA_LLL` `CATCH_END` `FINALLY_BEGIN/END` `TRY_END` `CAPTURE` `CAPTURE_END` `MAKE_CONST` `GUARD` `BIND_THIS` `AWAIT` `CMP_C` `NOP` `ARITH_MLL/MLC` `ARITH_LLL/LLC` (one above `d` counts towards `maxStack`: the result the `SET_LOCAL` takes) |
+| −1 | `POP`, binary arithmetic and comparisons, `HAS_KEY` `GET_INDEX` `CONCAT` `SET_LOCAL` `SET_LOCAL0-3` `SET_GLOBAL` `DEFINE_GLOBAL` `SET_ARR_LC/LL` `SET_OBJ_L` `SET_THIS_PROP` `SET_THIS_SLOT` `SET_BLK_LL` `ARITH_L` `CATCH_BEGIN` `YIELD` `SET_MAT_LLL` |
+| −2 | `SET_PROPERTY` `SET_INDEX_LOCAL` |
+| −3 | `SET_INDEX` |
+| −argc | `CALL` `NEW` `CALLXR` (callee/receiver replaced by result; for `CALLXR` argc is the count, bits 0–5) |
+| 1−argc | `CALL_SELF` `CALLX` `CALLXTHIS` `CALLXSUPER` `CALLXC` (receiver or callee resolved internally, result pushed; for the funnel argc is the count, bits 0–5) |
 | −1−argc | `CALL_WITH_THIS` (receiver, args and callee all popped, result pushed) |
 | 1−count | `BUILD_OBJECT` `BUILD_ARRAY` |
 | 1−n | `CONCAT_N` |
@@ -1938,122 +2022,126 @@ Per-instruction depth deltas (net effect; branch seeds in parentheses):
 Branch seeding: `JUMP_IF_FALSE/TRUE` and `JUMP_IF_NIL/NOT_NIL` continue at `d−1` and seed their target
 at `d−1`; `COALESCE` continues at `d−1` and seeds its target at `d` (the kept value); `CMP_JUMP_*`, `FOREACH_BEGIN`, `FOREACH_NEXT`, `ITER_BEGIN` and `ITER_NEXT` continue and
 seed their target at `d`; `JUMP`, `LOOP` and `STEP_LOOP` seed their target at `d` and
-terminate (the test `STEP_LOOP` may carry out is its target's own edges); `JUMP_TABLE` seeds all targets at `d−1` and terminates;
+terminate (the test `STEP_LOOP` may carry out is its target's own edges); `CAPTURE` continues and seeds its fallback at `d`;
+`CAPTURE_END` seeds its target at `d` and terminates; `JUMP_TABLE` seeds all targets at `d−1` and terminates;
 `TRY_BEGIN` at depth `d` seeds its catch target at `d+1` (the caught exception)
 and its finally target at `d`; `TRY_END` and `CATCH_END` terminate (they go to
 the finally); a `break`/`continue` `TRY_LEAVE` seeds its target at its region's
-depth and terminates; `TAIL_CALL` and `TAIL_THIS_INVOKE` seed the next instruction at 1
+depth and terminates; `TAIL_CALL` seeds the next instruction at 1
 (a callee that cannot reuse the frame returns onto the `RETURN` left standing)
-and terminate; `TAIL_SELF`, `RETURN*` and `THROW` terminate.
+and terminates, and a call-funnel instruction with the tail bit, which does not
+terminate, continues there at 1 the same way; `TAIL_SELF`, `RETURN*` and `THROW`
+terminate. Every call-funnel instruction counts one slot above the depth it
+runs at towards `maxStack`: its general path may push the callee or `this`
+over the arguments.
 
 ---
 
 ## Appendix A. Opcode map
 
-Dense numbering for the current opcode set. `OP_LAST` = 196
-(not a real instruction). Any opcode ≥ 196 MUST be rejected.
+Dense numbering for the current opcode set. `OP_LAST` = 182
+(not a real instruction). Any opcode ≥ 182 MUST be rejected, and so MUST
+`OP_JIT_ENTER` (181): the VM uses it internally while a function has native code, and it is never valid in a chunk.
 
 | # | Hex | Mnemonic | # | Hex | Mnemonic |
 | --- | --- | --- | --- | --- | --- |
 | 0 | 0x00 | `OP_NOP` | 97 | 0x61 | `OP_TAIL_CALL` |
-| 1 | 0x01 | `OP_CONSTANT` | 98 | 0x62 | `OP_RETURN` |
-| 2 | 0x02 | `OP_NIL` | 99 | 0x63 | `OP_RETURN_NONE` |
-| 3 | 0x03 | `OP_TRUE` | 100 | 0x64 | `OP_RETURN_NIL` |
-| 4 | 0x04 | `OP_FALSE` | 101 | 0x65 | `OP_RETURN_L` |
-| 5 | 0x05 | `OP_IMM8` | 102 | 0x66 | `OP_FN` |
-| 6 | 0x06 | `OP_IMM16` | 103 | 0x67 | `OP_FN_CAPTURE` |
-| 7 | 0x07 | `OP_IMM32` | 104 | 0x68 | `OP_YIELD` |
-| 8 | 0x08 | `OP_IMM_CHAR` | 105 | 0x69 | `OP_AWAIT` |
-| 9 | 0x09 | `OP_POP` | 106 | 0x6A | `OP_THIS_INVOKE` |
-| 10 | 0x0A | `OP_DUP` | 107 | 0x6B | `OP_BIND_THIS` |
-| 11 | 0x0B | `OP_NEGATE` | 108 | 0x6C | `OP_PUSH_BUILTIN` |
-| 12 | 0x0C | `OP_NOT` | 109 | 0x6D | `OP_CALL0_BUILTIN` |
-| 13 | 0x0D | `OP_BITWISE_NOT` | 110 | 0x6E | `OP_CALL1_BUILTIN` |
-| 14 | 0x0E | `OP_ADD` | 111 | 0x6F | `OP_CALL2_BUILTIN` |
-| 15 | 0x0F | `OP_SUBTRACT` | 112 | 0x70 | `OP_CALL3_BUILTIN` |
-| 16 | 0x10 | `OP_MULTIPLY` | 113 | 0x71 | `OP_CALL4_BUILTIN` |
-| 17 | 0x11 | `OP_DIVIDE` | 114 | 0x72 | `OP_CALL5_BUILTIN` |
-| 18 | 0x12 | `OP_MODULO` | 115 | 0x73 | `OP_TRY_BEGIN` |
-| 19 | 0x13 | `OP_POWER` | 116 | 0x74 | `OP_TRY_END` |
-| 20 | 0x14 | `OP_BITWISE_AND` | 117 | 0x75 | `OP_CATCH_BEGIN` |
-| 21 | 0x15 | `OP_BITWISE_OR` | 118 | 0x76 | `OP_CATCH_END` |
-| 22 | 0x16 | `OP_XOR` | 119 | 0x77 | `OP_FINALLY_BEGIN` |
-| 23 | 0x17 | `OP_SHL` | 120 | 0x78 | `OP_FINALLY_END` |
-| 24 | 0x18 | `OP_SHR` | 121 | 0x79 | `OP_TRY_LEAVE` |
-| 25 | 0x19 | `OP_USHR` | 122 | 0x7A | `OP_THROW` |
-| 26 | 0x1A | `OP_IS_NIL` | 123 | 0x7B | `OP_FOREACH_BEGIN` |
-| 27 | 0x1B | `OP_IS_NOT_NIL` | 124 | 0x7C | `OP_FOREACH_NEXT` |
-| 28 | 0x1C | `OP_EQUAL` | 125 | 0x7D | `OP_ITER_BEGIN` |
-| 29 | 0x1D | `OP_NOT_EQUAL` | 126 | 0x7E | `OP_ITER_NEXT` |
-| 30 | 0x1E | `OP_LESS` | 127 | 0x7F | `OP_LEN` |
-| 31 | 0x1F | `OP_LESS_EQUAL` | 128 | 0x80 | `OP_TYPE` |
-| 32 | 0x20 | `OP_GREATER` | 129 | 0x81 | `OP_HAS_KEY` |
-| 33 | 0x21 | `OP_GREATER_EQUAL` | 130 | 0x82 | `OP_TO_STRING` |
-| 34 | 0x22 | `OP_APPROX_EQ` | 131 | 0x83 | `OP_TO_INT` |
-| 35 | 0x23 | `OP_CMP_IS` | 132 | 0x84 | `OP_TO_FLOAT` |
-| 36 | 0x24 | `OP_JUMP_IF_FALSE` | 133 | 0x85 | `OP_TO_CHAR` |
-| 37 | 0x25 | `OP_JUMP_IF_TRUE` | 134 | 0x86 | `OP_TO_I8` |
-| 38 | 0x26 | `OP_JUMP` | 135 | 0x87 | `OP_TO_U8` |
-| 39 | 0x27 | `OP_LOOP` | 136 | 0x88 | `OP_TO_I16` |
-| 40 | 0x28 | `OP_JUMP_TABLE` | 137 | 0x89 | `OP_TO_U16` |
-| 41 | 0x29 | `OP_CMP_JUMP_LL` | 138 | 0x8A | `OP_TO_I32` |
-| 42 | 0x2A | `OP_CMP_JUMP_LC` | 139 | 0x8B | `OP_TO_U32` |
-| 43 | 0x2B | `OP_DEFINE_GLOBAL` | 140 | 0x8C | `OP_EXPORT` |
-| 44 | 0x2C | `OP_GET_GLOBAL` | 141 | 0x8D | `OP_NEW` |
-| 45 | 0x2D | `OP_SET_GLOBAL` | 142 | 0x8E | `OP_SUPER` |
-| 46 | 0x2E | `OP_GET_LOCAL` | 143 | 0x8F | `OP_GUARD` |
-| 47 | 0x2F | `OP_SET_LOCAL` | 144 | 0x90 | `OP_DBG_LINE` |
-| 48 | 0x30 | `OP_GET_LOCAL0` | 145 | 0x91 | `OP_DBG_FILE_NAME` |
-| 49 | 0x31 | `OP_GET_LOCAL1` | 146 | 0x92 | `OP_DBG_BREAK` |
-| 50 | 0x32 | `OP_GET_LOCAL2` | 147 | 0x93 | `OP_GET_BLK_LL` |
-| 51 | 0x33 | `OP_GET_LOCAL3` | 148 | 0x94 | `OP_GET_BLK_LI` |
-| 52 | 0x34 | `OP_GET_ARG1` | 149 | 0x95 | `OP_SET_BLK_LL` |
-| 53 | 0x35 | `OP_GET_ARG2` | 150 | 0x96 | `OP_SET_BLK_LLL` |
-| 54 | 0x36 | `OP_SET_LOCAL0` | 151 | 0x97 | `OP_CONCAT` |
-| 55 | 0x37 | `OP_SET_LOCAL1` | 152 | 0x98 | `OP_ARITH_FMA_LLL` |
-| 56 | 0x38 | `OP_SET_LOCAL2` | 153 | 0x99 | `OP_INVOKE_INSTANCE` |
-| 57 | 0x39 | `OP_SET_LOCAL3` | 154 | 0x9A | `OP_CMP_JUMP_LC32` |
-| 58 | 0x3A | `OP_INC_LOCAL` | 155 | 0x9B | `OP_GET_LOCAL_PROP` |
-| 59 | 0x3B | `OP_DEC_LOCAL` | 156 | 0x9C | `OP_GET_THIS_SLOT` |
-| 60 | 0x3C | `OP_ARITH_LC` | 157 | 0x9D | `OP_SET_THIS_SLOT` |
-| 61 | 0x3D | `OP_ARITH_LL` | 158 | 0x9E | `OP_GET_THIS_CONST` |
-| 62 | 0x3E | `OP_ARITH_L` | 159 | 0x9F | `OP_THIS_ARITH_SLOT_L` |
-| 63 | 0x3F | `OP_ARITH_IMM8` | 160 | 0xA0 | `OP_THIS_ARITH_SLOT_C` |
-| 64 | 0x40 | `OP_ARITH_L_IMM8` | 161 | 0xA1 | `OP_THIS_INVOKE_SLOT` |
-| 65 | 0x41 | `OP_ARITH_LL_PUSH` | 162 | 0xA2 | `OP_SUPER_INVOKE` |
-| 66 | 0x42 | `OP_GET_PROPERTY` | 163 | 0xA3 | `OP_CONCAT_N` |
-| 67 | 0x43 | `OP_SET_PROPERTY` | 164 | 0xA4 | `OP_NIL_LOCAL` |
-| 68 | 0x44 | `OP_GET_INDEX` | 165 | 0xA5 | `OP_CALL_WITH_THIS` |
-| 69 | 0x45 | `OP_SET_INDEX` | 166 | 0xA6 | `OP_OBJ_ARITH_L` |
-| 70 | 0x46 | `OP_GET_ARR_LC` | 167 | 0xA7 | `OP_PUSH_HOST` |
-| 71 | 0x47 | `OP_GET_ARR_LL` | 168 | 0xA8 | `OP_CALL0_HOST` |
-| 72 | 0x48 | `OP_GET_ARR_LI` | 169 | 0xA9 | `OP_CALL1_HOST` |
-| 73 | 0x49 | `OP_GET_INDEX_LOCAL` | 170 | 0xAA | `OP_CALL2_HOST` |
-| 74 | 0x4A | `OP_SET_ARR_LC` | 171 | 0xAB | `OP_CALL3_HOST` |
-| 75 | 0x4B | `OP_SET_ARR_LL` | 172 | 0xAC | `OP_CALL4_HOST` |
-| 76 | 0x4C | `OP_SET_ARR_LLC` | 173 | 0xAD | `OP_CALL5_HOST` |
-| 77 | 0x4D | `OP_SET_ARR_LLL` | 174 | 0xAE | `OP_INVOKE_MEMBER` |
-| 78 | 0x4E | `OP_SET_INDEX_LOCAL` | 175 | 0xAF | `OP_INVOKE_GLOBAL_CACHED` |
-| 79 | 0x4F | `OP_ARITH_ELC` | 176 | 0xB0 | `OP_TAIL_THIS_INVOKE` |
-| 80 | 0x50 | `OP_ARITH_ELL` | 177 | 0xB1 | `OP_TAIL_THIS_INVOKE_SLOT` |
-| 81 | 0x51 | `OP_ARITH_EIC` | 178 | 0xB2 | `OP_SUPER_INVOKE_SLOT` |
-| 82 | 0x52 | `OP_ARITH_EIL` | 179 | 0xB3 | `OP_ARITH_IMM16` |
-| 83 | 0x53 | `OP_SET_OBJ_L` | 180 | 0xB4 | `OP_CHECK_TYPE` |
-| 84 | 0x54 | `OP_SET_OBJ_LL` | 181 | 0xB5 | `OP_OBJ_ARITH_S` |
-| 85 | 0x55 | `OP_GET_THIS_PROP` | 182 | 0xB6 | `OP_CMP_C` |
-| 86 | 0x56 | `OP_SET_THIS_PROP` | 183 | 0xB7 | `OP_GET_MAT_LLL` |
-| 87 | 0x57 | `OP_THIS_ARITH_L` | 184 | 0xB8 | `OP_SET_MAT_LLL` |
-| 88 | 0x58 | `OP_THIS_ARITH_C` | 185 | 0xB9 | `OP_ARITH_MLL` |
-| 89 | 0x59 | `OP_LOCAL_ARR_LC` | 186 | 0xBA | `OP_ARITH_MLC` |
-| 90 | 0x5A | `OP_LOCAL_ARR_LL` | 187 | 0xBB | `OP_CONSTANT_REF` |
-| 91 | 0x5B | `OP_BUILD_OBJECT` | 188 | 0xBC | `OP_STEP_LOOP` |
-| 92 | 0x5C | `OP_BUILD_ARRAY` | 189 | 0xBD | `OP_ARITH_LLL` |
-| 93 | 0x5D | `OP_MAKE_CONST` | 190 | 0xBE | `OP_ARITH_LLC` |
-| 94 | 0x5E | `OP_CALL` | 191 | 0xBF | `OP_SET_GET` |
-| 95 | 0x5F | `OP_CALL_SELF` | 192 | 0xC0 | `OP_CALL_TABLE` |
-| 96 | 0x60 | `OP_TAIL_SELF` | 193 | 0xC1 | `OP_JUMP_IF_NIL` |
-| | | | 194 | 0xC2 | `OP_JUMP_IF_NOT_NIL` |
-| | | | 195 | 0xC3 | `OP_COALESCE` |
+| 1 | 0x01 | `OP_CONSTANT` | 98 | 0x62 | `OP_CALLX` |
+| 2 | 0x02 | `OP_NIL` | 99 | 0x63 | `OP_CALLXR` |
+| 3 | 0x03 | `OP_TRUE` | 100 | 0x64 | `OP_CALLXTHIS` |
+| 4 | 0x04 | `OP_FALSE` | 101 | 0x65 | `OP_CALLXSUPER` |
+| 5 | 0x05 | `OP_IMM8` | 102 | 0x66 | `OP_CALLXC` |
+| 6 | 0x06 | `OP_IMM16` | 103 | 0x67 | `OP_RETURN` |
+| 7 | 0x07 | `OP_IMM32` | 104 | 0x68 | `OP_RETURN_NONE` |
+| 8 | 0x08 | `OP_IMM_CHAR` | 105 | 0x69 | `OP_RETURN_NIL` |
+| 9 | 0x09 | `OP_POP` | 106 | 0x6A | `OP_RETURN_L` |
+| 10 | 0x0A | `OP_DUP` | 107 | 0x6B | `OP_FN` |
+| 11 | 0x0B | `OP_NEGATE` | 108 | 0x6C | `OP_FN_CAPTURE` |
+| 12 | 0x0C | `OP_NOT` | 109 | 0x6D | `OP_YIELD` |
+| 13 | 0x0D | `OP_BITWISE_NOT` | 110 | 0x6E | `OP_AWAIT` |
+| 14 | 0x0E | `OP_ADD` | 111 | 0x6F | `OP_BIND_THIS` |
+| 15 | 0x0F | `OP_SUBTRACT` | 112 | 0x70 | `OP_PUSH_BUILTIN` |
+| 16 | 0x10 | `OP_MULTIPLY` | 113 | 0x71 | `OP_TRY_BEGIN` |
+| 17 | 0x11 | `OP_DIVIDE` | 114 | 0x72 | `OP_TRY_END` |
+| 18 | 0x12 | `OP_MODULO` | 115 | 0x73 | `OP_CATCH_BEGIN` |
+| 19 | 0x13 | `OP_POWER` | 116 | 0x74 | `OP_CATCH_END` |
+| 20 | 0x14 | `OP_BITWISE_AND` | 117 | 0x75 | `OP_FINALLY_BEGIN` |
+| 21 | 0x15 | `OP_BITWISE_OR` | 118 | 0x76 | `OP_FINALLY_END` |
+| 22 | 0x16 | `OP_XOR` | 119 | 0x77 | `OP_TRY_LEAVE` |
+| 23 | 0x17 | `OP_SHL` | 120 | 0x78 | `OP_THROW` |
+| 24 | 0x18 | `OP_SHR` | 121 | 0x79 | `OP_FOREACH_BEGIN` |
+| 25 | 0x19 | `OP_USHR` | 122 | 0x7A | `OP_FOREACH_NEXT` |
+| 26 | 0x1A | `OP_IS_NIL` | 123 | 0x7B | `OP_ITER_BEGIN` |
+| 27 | 0x1B | `OP_IS_NOT_NIL` | 124 | 0x7C | `OP_ITER_NEXT` |
+| 28 | 0x1C | `OP_EQUAL` | 125 | 0x7D | `OP_LEN` |
+| 29 | 0x1D | `OP_NOT_EQUAL` | 126 | 0x7E | `OP_TYPE` |
+| 30 | 0x1E | `OP_LESS` | 127 | 0x7F | `OP_HAS_KEY` |
+| 31 | 0x1F | `OP_LESS_EQUAL` | 128 | 0x80 | `OP_TO_STRING` |
+| 32 | 0x20 | `OP_GREATER` | 129 | 0x81 | `OP_TO_INT` |
+| 33 | 0x21 | `OP_GREATER_EQUAL` | 130 | 0x82 | `OP_TO_FLOAT` |
+| 34 | 0x22 | `OP_APPROX_EQ` | 131 | 0x83 | `OP_TO_CHAR` |
+| 35 | 0x23 | `OP_CMP_IS` | 132 | 0x84 | `OP_TO_I8` |
+| 36 | 0x24 | `OP_JUMP_IF_FALSE` | 133 | 0x85 | `OP_TO_U8` |
+| 37 | 0x25 | `OP_JUMP_IF_TRUE` | 134 | 0x86 | `OP_TO_I16` |
+| 38 | 0x26 | `OP_JUMP` | 135 | 0x87 | `OP_TO_U16` |
+| 39 | 0x27 | `OP_LOOP` | 136 | 0x88 | `OP_TO_I32` |
+| 40 | 0x28 | `OP_JUMP_TABLE` | 137 | 0x89 | `OP_TO_U32` |
+| 41 | 0x29 | `OP_CMP_JUMP_LL` | 138 | 0x8A | `OP_EXPORT` |
+| 42 | 0x2A | `OP_CMP_JUMP_LC` | 139 | 0x8B | `OP_NEW` |
+| 43 | 0x2B | `OP_DEFINE_GLOBAL` | 140 | 0x8C | `OP_SUPER` |
+| 44 | 0x2C | `OP_GET_GLOBAL` | 141 | 0x8D | `OP_GUARD` |
+| 45 | 0x2D | `OP_SET_GLOBAL` | 142 | 0x8E | `OP_DBG_LINE` |
+| 46 | 0x2E | `OP_GET_LOCAL` | 143 | 0x8F | `OP_DBG_FILE_NAME` |
+| 47 | 0x2F | `OP_SET_LOCAL` | 144 | 0x90 | `OP_DBG_BREAK` |
+| 48 | 0x30 | `OP_GET_LOCAL0` | 145 | 0x91 | `OP_GET_BLK_LL` |
+| 49 | 0x31 | `OP_GET_LOCAL1` | 146 | 0x92 | `OP_GET_BLK_LI` |
+| 50 | 0x32 | `OP_GET_LOCAL2` | 147 | 0x93 | `OP_SET_BLK_LL` |
+| 51 | 0x33 | `OP_GET_LOCAL3` | 148 | 0x94 | `OP_SET_BLK_LLL` |
+| 52 | 0x34 | `OP_GET_ARG1` | 149 | 0x95 | `OP_CONCAT` |
+| 53 | 0x35 | `OP_GET_ARG2` | 150 | 0x96 | `OP_ARITH_FMA_LLL` |
+| 54 | 0x36 | `OP_SET_LOCAL0` | 151 | 0x97 | `OP_CMP_JUMP_LC32` |
+| 55 | 0x37 | `OP_SET_LOCAL1` | 152 | 0x98 | `OP_GET_LOCAL_PROP` |
+| 56 | 0x38 | `OP_SET_LOCAL2` | 153 | 0x99 | `OP_GET_THIS_SLOT` |
+| 57 | 0x39 | `OP_SET_LOCAL3` | 154 | 0x9A | `OP_SET_THIS_SLOT` |
+| 58 | 0x3A | `OP_INC_LOCAL` | 155 | 0x9B | `OP_GET_THIS_CONST` |
+| 59 | 0x3B | `OP_DEC_LOCAL` | 156 | 0x9C | `OP_THIS_ARITH_SLOT_L` |
+| 60 | 0x3C | `OP_ARITH_LC` | 157 | 0x9D | `OP_THIS_ARITH_SLOT_C` |
+| 61 | 0x3D | `OP_ARITH_LL` | 158 | 0x9E | `OP_CONCAT_N` |
+| 62 | 0x3E | `OP_ARITH_L` | 159 | 0x9F | `OP_NIL_LOCAL` |
+| 63 | 0x3F | `OP_ARITH_IMM8` | 160 | 0xA0 | `OP_CALL_WITH_THIS` |
+| 64 | 0x40 | `OP_ARITH_L_IMM8` | 161 | 0xA1 | `OP_OBJ_ARITH_L` |
+| 65 | 0x41 | `OP_ARITH_LL_PUSH` | 162 | 0xA2 | `OP_PUSH_HOST` |
+| 66 | 0x42 | `OP_GET_PROPERTY` | 163 | 0xA3 | `OP_ARITH_IMM16` |
+| 67 | 0x43 | `OP_SET_PROPERTY` | 164 | 0xA4 | `OP_CHECK_TYPE` |
+| 68 | 0x44 | `OP_GET_INDEX` | 165 | 0xA5 | `OP_OBJ_ARITH_S` |
+| 69 | 0x45 | `OP_SET_INDEX` | 166 | 0xA6 | `OP_CMP_C` |
+| 70 | 0x46 | `OP_GET_ARR_LC` | 167 | 0xA7 | `OP_GET_MAT_LLL` |
+| 71 | 0x47 | `OP_GET_ARR_LL` | 168 | 0xA8 | `OP_SET_MAT_LLL` |
+| 72 | 0x48 | `OP_GET_ARR_LI` | 169 | 0xA9 | `OP_ARITH_MLL` |
+| 73 | 0x49 | `OP_GET_INDEX_LOCAL` | 170 | 0xAA | `OP_ARITH_MLC` |
+| 74 | 0x4A | `OP_SET_ARR_LC` | 171 | 0xAB | `OP_CONSTANT_REF` |
+| 75 | 0x4B | `OP_SET_ARR_LL` | 172 | 0xAC | `OP_STEP_LOOP` |
+| 76 | 0x4C | `OP_SET_ARR_LLC` | 173 | 0xAD | `OP_ARITH_LLL` |
+| 77 | 0x4D | `OP_SET_ARR_LLL` | 174 | 0xAE | `OP_ARITH_LLC` |
+| 78 | 0x4E | `OP_SET_INDEX_LOCAL` | 175 | 0xAF | `OP_SET_GET` |
+| 79 | 0x4F | `OP_ARITH_ELC` | 176 | 0xB0 | `OP_JUMP_IF_NIL` |
+| 80 | 0x50 | `OP_ARITH_ELL` | 177 | 0xB1 | `OP_JUMP_IF_NOT_NIL` |
+| 81 | 0x51 | `OP_ARITH_EIC` | 178 | 0xB2 | `OP_COALESCE` |
+| 82 | 0x52 | `OP_ARITH_EIL` | 179 | 0xB3 | `OP_CAPTURE` |
+| 83 | 0x53 | `OP_SET_OBJ_L` | 180 | 0xB4 | `OP_CAPTURE_END` |
+| 84 | 0x54 | `OP_SET_OBJ_LL` | 181 | 0xB5 | `OP_JIT_ENTER` (never in a chunk) |
+| 85 | 0x55 | `OP_GET_THIS_PROP` | | | |
+| 86 | 0x56 | `OP_SET_THIS_PROP` | | | |
+| 87 | 0x57 | `OP_THIS_ARITH_L` | | | |
+| 88 | 0x58 | `OP_THIS_ARITH_C` | | | |
+| 89 | 0x59 | `OP_LOCAL_ARR_LC` | | | |
+| 90 | 0x5A | `OP_LOCAL_ARR_LL` | | | |
+| 91 | 0x5B | `OP_BUILD_OBJECT` | | | |
+| 92 | 0x5C | `OP_BUILD_ARRAY` | | | |
+| 93 | 0x5D | `OP_MAKE_CONST` | | | |
+| 94 | 0x5E | `OP_CALL` | | | |
+| 95 | 0x5F | `OP_CALL_SELF` | | | |
+| 96 | 0x60 | `OP_TAIL_SELF` | | | |
 
 ## Appendix B. Machine limits and named constants
 
@@ -2177,7 +2265,7 @@ chunk, not inferred from the prose alone.
 
 | Code | Opcode(s) | Comment |
 | --- | --- | --- |
-| *(none — peephole filler)* | `OP_NOP` | Not compiler-emitted from source. The bytecode-level peephole pass pads reclaimed bytes with `OP_NOP` when it fuses a `this.field[index]` read or a call through a global into one opcode, so later jump offsets don't shift. A tail call keeps the `RETURN` after it: a callee that cannot reuse the frame returns onto it. |
+| *(none)* | `OP_NOP` | Not compiler-emitted: no pass pads code with it. |
 | `let s = "hello";` | `OP_CONSTANT` | String constants are copied out of the pool on every push — strings are mutable at runtime, the pool object must not be aliased. |
 | `let x = nil;` | `OP_NIL` | |
 | `let x = true;` | `OP_TRUE` | |
@@ -2266,7 +2354,7 @@ chunk, not inferred from the prose alone.
 | `let r = foo() + 5;` | `OP_ARITH_IMM8` | `foo()` isn't a bare local, so the `L_IMM8` fusion below doesn't apply. |
 | `let r = x + 5;` (`x` local) | `OP_ARITH_L_IMM8` | Fresh push, not a compound-assign — the `GET_LOCAL`-free form of `ARITH_IMM8`. |
 | `let r = x + y;` (`x`, `y` both local) | `OP_ARITH_LL_PUSH` | The two-local counterpart of `ARITH_L_IMM8`: one dispatch instead of `push+push+ADD`. |
-| `let r = a*b+c;` / `return a*b+c;` / `f(a*b+c)` (`a`,`b`,`c` all local, all proven int) | `OP_ARITH_FMA_LLL` | Never emitted when any operand may be a float: `a*b+c` on floats stays a separate multiply and add. Also reached from `arr[a*b+c]`/`buf[a*b+c]` (§D.8/§D.20) via a compiler-allocated temp holding the FMA result, and from any plain pushed-value position — a return expression, a call argument, a nested sub-expression — not just an assignment target or an index. The compiler temp is never cleared per iteration inside a loop body. The JIT translates this opcode like any other (see the note after §D.21). |
+| `let r = a*b+c;` / `return a*b+c;` / `f(a*b+c)` (`a`,`b`,`c` all local, all proven int) | `OP_ARITH_FMA_LLL` | Never emitted when any operand may be a float: `a*b+c` on floats stays a separate multiply and add. Also reached from `arr[a*b+c]`/`buf[a*b+c]` (§D.8/§D.20) via a compiler-allocated temp holding the FMA result, and from any plain pushed-value position — a return expression, a call argument, a nested sub-expression — not just an assignment target or an index. The compiler temp is never cleared per iteration inside a loop body. |
 
 ### D.7 Property and index access, generic (§7.7)
 
@@ -2335,22 +2423,25 @@ chunk, not inferred from the prose alone.
 | `[1, 2, 3]` | `OP_BUILD_ARRAY` | Elements pushed in source order; typed `[int]`/`[float]` when the element type is provably `int`/`float` throughout. |
 | `const arr = [1, 2, 3];` | `OP_MAKE_CONST` | Reference-type `const` only — a scalar `const` needs no runtime marker. |
 | `new MyClass(args)` | `OP_NEW` | |
-| `super(args);` | `OP_SUPER` | Pushes the base-class constructor bound to `this`; the actual call is a following `OP_CALL`. |
+| `let ctor = super;` (in a method) | `OP_SUPER` | Pushes the base-class constructor bound to `this`. A call `super(args)` is `OP_CALLXSUPER` (§D.13). |
 | `x!` | `OP_GUARD` | Non-null assertion. |
 
 ### D.12 Calls and returns (§7.12)
 
 | Code | Opcode(s) | Comment |
 | --- | --- | --- |
-| `f(a, b)` (`f` a local, a parameter, or declared by another unit) | `OP_CALL` | The argument types are checked at run time. |
-| `f(a, b)` (`f` declared at top level in the same unit) | `OP_CALL_TABLE` | The peephole pass binds the call to the function: no global lookup, no callee on the stack. The argument types are checked at run time. |
+| `f(a, b)` (`f` a local, a parameter, or a global variable) | `OP_CALL` | The argument types are checked at run time. |
+| `f(a, b)` (`f` declared at top level in the same unit, or imported) | `OP_CALLX` | `index` `0xFFFF`: bound at the first call to the unit's own `f`, or to the function the global `f` holds; no callee on the stack. |
+| `C.m(a, b)` (`m` a static method of a class `C` the unit declares, or `C` imported) | `OP_CALLX` | `index` names `m`: bound at the first call to `C`'s member `m`. A `C` that is not a class with a script-function `m` is invoked the generic way. A bare `m(a, b)` in a static method of `C` compiles the same. |
 | `fib(n - 1);` (inside `fn fib`, non-tail) | `OP_CALL_SELF` | Self-recursive call, no callee lookup, no type check. Falls back to `OP_CALL` if the argument types aren't provably safe. |
 | `return fib(n - 1);` (self, tail position) | `OP_TAIL_SELF` | Rebinds the current frame's locals and restarts at ip 0 — constant stack and frame depth. Arity-checked before the rebind. |
-| `return other(x);` (tail call, different function) | `OP_TAIL_CALL` | True tail-call elimination for a plain-function callee. |
+| `return other(x);` (tail call, `other` a local or global variable) | `OP_TAIL_CALL` | True tail-call elimination for a plain-function callee. |
+| `return other(x);` (tail call, `other` declared at top level or imported) | `OP_CALLX` with the tail bit, `OP_RETURN` | Listed as `argc=1 tail`. The `OP_RETURN` stays: a callee that cannot take over the frame returns onto it (§7.12). |
 | `return foo();` | `OP_RETURN` | Generic — `foo()`'s result isn't a bare local. |
 | *(loader-synthesized, empty top-level chunk)* | `OP_RETURN_NONE` | Not compiler-emitted from source at all; written by the `.flx` writer as a top-level chunk's terminator. |
 | `fn f() { }` (falls off the end, no explicit `return`) | `OP_RETURN_NIL` | The implicit epilogue every function body gets. |
 | `return x;` (`x` a bare local) | `OP_RETURN_L` | Fused `GET_LOCAL + RETURN`. |
+| `return;`, `return v;` or the end of a `Constructor` or an init block | `OP_RETURN_L 0` | Returns `this`; `v` is evaluated and popped first. |
 | `fn foo() { }` (module scope) | `OP_FN` | A function literal *inside* a function body gets `OP_FN_CAPTURE` instead, even with nothing to capture — see below. |
 | `fn() { return x; }` (closure literal, any scope other than module-level) | `OP_FN_CAPTURE` | |
 | `yield v;` | `OP_YIELD` | |
@@ -2360,30 +2451,23 @@ chunk, not inferred from the prose alone.
 
 | Code | Opcode(s) | Comment |
 | --- | --- | --- |
-| `obj.method(args)` (receiver's exact kind not proven) | `OP_INVOKE_MEMBER` | Self-classifying inline cache — see §7.13. A plain (non-class, non-instance) receiver stays on the generic resolution, uncached. |
-| `this.method(args);` (first execution) | `OP_THIS_INVOKE` | |
-| `this.method(args);` (after self-patch) | `OP_THIS_INVOKE_SLOT` | Never compiler-emitted; re-reads the vtable slot every call so overrides/hot-patches stay correct without re-patching. |
-| `return this.method(args);` (tail position, first execution) | `OP_TAIL_THIS_INVOKE` | Reuses the current frame for a plain, non-async callee — see §7.13. |
-| `return this.method(args);` (tail position, after self-patch) | `OP_TAIL_THIS_INVOKE_SLOT` | Never compiler-emitted; same frame-reuse eligibility as `OP_TAIL_THIS_INVOKE`. |
-| `obj.method(args)` (`obj` proven a class instance) | `OP_INVOKE_INSTANCE` | Carries an inline cache keyed by the receiver's class layout. |
-| `Math.Max(a, b);` (dotted call, global/module receiver) | `OP_INVOKE_GLOBAL_CACHED` | Self-classifying method resolution on a class receiver — see §7.13. The global lookup itself is unchanged; a module receiver stays fully uncached. |
-| `super.method(args);` (first execution) | `OP_SUPER_INVOKE` | Resolves on the base of the *defining* class, not the receiver's dynamic class. |
-| `super.method(args);` (after self-patch) | `OP_SUPER_INVOKE_SLOT` | Never compiler-emitted; base is fixed per call site so no classId guard is needed. |
+| `obj.method(args)` | `OP_CALLXR` | The arguments, then the receiver. Links to the receiver's class at the first call; a receiver of another class takes the general path and relinks. A receiver proven a string, char, array, stream or fiber calls its module's builtin with `OP_CALLXC` instead (§D.14). |
+| `this.method(args);` | `OP_CALLXTHIS` | `this` is not pushed. A bare `method(args)` in an instance method compiles the same. |
+| `return this.method(args);` (tail position) | `OP_CALLXTHIS` with the tail bit, `OP_RETURN` | Reuses the current frame for a plain, synchronous callee — see §7.12. |
+| `g.method(args)` (`g` a global variable) | `OP_GET_GLOBAL`, `OP_CALLXR` | A dotted call on a declared class's static or an imported name is `OP_CALLX` (§D.12). |
+| `super.method(args);` | `OP_CALLXSUPER` | Resolves on the base of the *defining* class, not the receiver's dynamic class. |
+| `super(args);` (in a constructor) | `OP_CALLXSUPER` | The member is `Constructor`. |
 | `someGlobalFn(args);` | `OP_GET_GLOBAL`, `OP_CALL` | The callee is read from the environment after the arguments are pushed; in tail position the call is `OP_TAIL_CALL`. |
 
-### D.14 Builtin call shortcuts (§7.14)
+### D.14 Builtin functions (§7.14)
 
 | Code | Opcode(s) | Comment |
 | --- | --- | --- |
 | `let f = Console.WriteLine;` | `OP_PUSH_BUILTIN` | A builtin referenced as a value rather than called directly. |
-| `Time.Millis();` | `OP_CALL0_BUILTIN` | |
-| `Console.WriteLine("hi");` | `OP_CALL1_BUILTIN` | |
-| `Console.WriteLine("x=", x);` | `OP_CALL2_BUILTIN` | |
-| *(a 3-argument builtin call)* | `OP_CALL3_BUILTIN` | |
-| *(a 4-argument builtin call)* | `OP_CALL4_BUILTIN` | |
-| *(a 5-argument builtin call)* | `OP_CALL5_BUILTIN` | `CALL0..5_BUILTIN` are emitted as `OP_CALL0_BUILTIN + argc`, not by name — one codegen site covers all six. |
+| `Console.WriteLine("hi");` | `OP_CALLXC` | §7.12; any argument count the builtin accepts. |
+| `s.ToUpper()` (`s` proven a string) | `OP_CALLXC` | `String.ToUpper(s)`: the receiver is the first argument and counts in `argc`. |
 
-### D.14a Host call shortcuts (§7.14a)
+### D.14a Host functions (§7.14a)
 
 Only reachable in an embedding that registers its own native modules (host
 options or `FlarisRegisterModule`) — not exercised by any `.fls` in this repo.
@@ -2391,16 +2475,14 @@ options or `FlarisRegisterModule`) — not exercised by any `.fls` in this repo.
 | Code | Opcode(s) | Comment |
 | --- | --- | --- |
 | `let f = Device.Read;` (host-registered module) | `OP_PUSH_HOST` | |
-| `Device.Poll();` | `OP_CALL0_HOST` | |
-| `Device.Read(fd);` | `OP_CALL1_HOST` | |
-| *(2/3/4/5-argument host calls)* | `OP_CALL2_HOST` … `OP_CALL5_HOST` | Same `OP_CALL0_HOST + argc` pattern as the builtin shortcuts. |
+| `Device.Read(fd);` | `OP_CALLXC` | `index` `0xFFFF`, `owner` the two name hashes, linked at load. |
 
 ### D.15 Exception handling (§7.15)
 
 | Code | Opcode(s) | Comment |
 | --- | --- | --- |
 | `try { ... } catch (e) { ... }` | `OP_TRY_BEGIN` | |
-| `capture(expr, fallback)` | `OP_TRY_BEGIN` … `OP_FINALLY_END` | the same region around two expressions; each arm stores its value in a temp local, read back after `OP_FINALLY_END` |
+| `capture(expr, fallback)` | `OP_CAPTURE` … `OP_CAPTURE_END` | `<expr>` between them, `<fallback>` after: a raise in `<expr>` continues there |
 | *(try body completes normally)* | `OP_TRY_END` | |
 | *(catch body entry)* | `OP_CATCH_BEGIN` | |
 | *(catch body completes normally)* | `OP_CATCH_END` | |
@@ -2475,5 +2557,3 @@ options or `FlarisRegisterModule`) — not exercised by any `.fls` in this repo.
 | --- | --- | --- |
 | `"a" + "b"` | `OP_CONCAT` | Both operands compiler-proven string/char; exactly two operands. |
 | `"a" + "b" + "c"` | `OP_CONCAT_N` | Three or more proven-string/char leaves in one `+` chain — one allocation instead of a cascade of pairwise concats that would recopy every prefix. |
-
-**The JIT and these forms.** The JIT translates a function from the code generator's output, before the tail-call and peephole passes rewrite it for the interpreter. The fusions the code generator emits are translated like any other opcode; the peephole-only forms (`OP_STEP_LOOP`, `OP_SET_GET`, `OP_CMP_C`, `OP_ARITH_LLL`, `OP_ARITH_LLC`, `OP_CALL_TABLE`) never reach the JIT. A function using an opcode the JIT does not translate stays interpreted.

@@ -20,7 +20,6 @@ For a narrative introduction and guided tour, see the **Guide**.
 - [R8 - Standard Library](#r8--standard-library)
 - [R9 - Debug Reference](#r9--debug-reference)
 - [R10 - Writing Fast Flaris Code](#r10---writing-fast-flaris-code)
-- [R11 - JIT Compilation](#r11---jit-compilation)
 - [R12 - Static Analyzer](#r12---static-analyzer)
 
 ---
@@ -46,10 +45,7 @@ The Flaris VM binary is `flarisvm`.
 | `flarisvm --sha256 <file.flx>` | Print the whole-file SHA-256 (identical to `sha256sum`) - the value to pin via `library(file, version, hash)` |
 | `flarisvm --sig-info <file.flx>` | Print the embedded signature status, machine-readable: `unsigned`, or `signed\|<trusted\|valid\|invalid>\|<pubkey-hex>\|<signer>` (see *Package signing*) |
 | `flarisvm --import-key <name> <pubkey>` | Add a 64-hex Ed25519 public key (with a label) to `~/.flaris/trusted_keys` |
-| `flarisvm --check <file.fls>` | Compile without running: full analyzer diagnostics plus a JIT eligibility report - see [R11](#r11---jit-compilation) and [R12](#r12---static-analyzer) |
-| `flarisvm --format <file.fls\|->` | Print the file in canonical layout on stdout - see *Formatting* below |
-| `flarisvm --format-write <file.fls>` | Rewrite the file in canonical layout, in place |
-| `flarisvm --format-check <file.fls>` | Exit 1 if the file is not already formatted (prints nothing on success) |
+| `flarisvm --check <file.fls>` | Compile without running: full analyzer diagnostics - see [R12](#r12---static-analyzer) |
 | `flarisvm -Wno-<name> …` | Silence one analyzer warning, e.g. `-Wno-unused-symbol` - see [R12](#r12---static-analyzer) |
 | `flarisvm -Werror …` | Treat any analyzer warning as an error |
 | `flarisvm -Werror=<name> …` | Fail the compile on one warning, e.g. `-Werror=no-effect` - see [R12](#r12---static-analyzer) |
@@ -63,37 +59,10 @@ The Flaris VM binary is `flarisvm`.
 
 ### Formatting
 
-`--format` re-lays out a source file: indentation, spacing, brace placement and
-blank lines become canonical, and nothing else changes. It works on stdin
-(`--format -`), which is what the VS Code extension uses so an unsaved buffer
-formats as typed.
-
-| Flag | Effect |
-|------|--------|
-| `--indent=<n>` | Spaces per indent level (default 4, 1-16) |
-| `--width=<n>` | Right margin at which argument lists and literals wrap (default 100, 40-400) |
-| `--tabs` | Indent with one tab per level instead of spaces |
-
-The formatter works on the token stream, never the AST, and every token is
-copied verbatim out of the source - so string literals, escapes, `"""` blocks
-and comments come through byte-for-byte. Before emitting anything it
-re-tokenizes its own output and compares it against the input token stream; if
-they differ it writes nothing and exits non-zero. A format can therefore only
-move whitespace, never change what the program means.
-
-Layout is canonical with one exception: a construct the author put on a single
-line keeps that line if it still fits the margin. That covers one-line blocks
-(`fn sq(x) { return x * x; }`), one-line `case` clauses and brace-less bodies
-(`if (!ok) return;`). Everything wider than the margin, and everything the
-author already spread across lines, is laid out by the formatter.
-
-CRLF line endings and a leading UTF-8 BOM are preserved. Output always ends in
-exactly one newline and never contains trailing whitespace.
-
-```bash
-flarisvm --format-check src/app.fls   # CI gate: non-zero if unformatted
-flarisvm --format-write src/app.fls   # rewrite in place
-```
+The VM does not format source. `flarisfmt`, installed next to `flarisvm`, does:
+`flarisfmt <file.fls|->` prints the canonical layout, `--write` rewrites the
+file in place and `--check` exits 1 when it is not formatted. Its options and
+guarantees are documented in its source, `tools/flarisfmt.fls`.
 
 ### Flags - Disablers (default ON)
 
@@ -103,6 +72,7 @@ flarisvm --format-write src/app.fls   # rewrite in place
 | `--strip` | Omit debug info. This is already the default; it also overrides the `-g` that `--debug` implies |
 | `--small` | Extra size optimizations for compiled `.flx`; also removes string symbol names |
 | `--no-verify` | Disable FFI library (Ffi.Load) SHA-256 checks    |
+| `--jit-disable` | Run everything in the interpreter. Without it, functions that run hot are compiled to native code on ARM64 and x86-64 (other targets always interpret); output never differs. `--jit` turns it back on; the last of the two wins |
 
 ### Flags - Enablers (default OFF)
 
@@ -112,15 +82,13 @@ flarisvm --format-write src/app.fls   # rewrite in place
 | `--allow-ffi` | Enable `Ffi.*` only, leaving the rest of `--unsafe` refused |
 | `--mem` | Memory report at shutdown: peak RSS, slab footprint, peak/total object counts, heap bytes, block regions, and leak count. Exits non-zero if leaks are detected. |
 | `--stats` | Print VM statistics after execution (implies `--time`) |
-| `--prof[=hz]` | Sample the running script `hz` times a second (1-10000, default 1000) from a CPU timer and print a per-function table at exit. A sample is charged to the script function running, builtin time included, and to every caller on its stack (`self` / `total`); objects allocated are charged the same way; native (JIT) kernels are charged to their interpreted caller, and with the JIT on each row ends with the reason that function ran interpreted (its `--check` verdict, or a native-entry fallback). Lines with `-g`; a per-fiber table when several fibers ran. `flarisvm` only; Windows caps the rate at 1000 |
+| `--prof[=hz]` | Sample the running script `hz` times a second (1-10000, default 1000) from a CPU timer and print a per-function table at exit. A sample is charged to the script function running, builtin time included, and to every caller on its stack (`self` / `total`); objects allocated are charged the same way. Lines with `-g`; a per-fiber table when several fibers ran. `flarisvm` only; Windows caps the rate at 1000 |
 | `--time` | Print timing report |
 | `--verbose` | Verbose output (also enables the timing report) |
 | `--list-keys` | Print the built-in and trusted signing keys, then exit |
 | `-g` / `--no-strip` | Keep debug info: source line numbers for stack traces and the debugger. Off by default (stack traces then report line 0); implied by `--debug` and `--dap` |
 | `--trace` | Very verbose / print disassembled bytecode before execution |
-| `--jit-disable` | Turn the JIT off. It is ON by default: eligible functions get JIT IR at compile time and native code at run time (ARM64 and x86-64) |
-| `--jit` | Accepted and ignored: the JIT is on by default |
-| `--debug` | Stop at the start of `Main` and open the debugger prompt; disables the JIT (see [R9](#r9---debug-reference)) |
+| `--debug` | Stop at the start of `Main` and open the debugger prompt (see [R9](#r9---debug-reference)); runs everything in the interpreter, as `--jit-disable` does |
 | `--dap=<port>` | Serve the Debug Adapter Protocol on loopback for an editor; implies `--debug` |
 
 Diagnostics are colored only when stderr is a VT-capable TTY; setting the
@@ -244,10 +212,6 @@ later with `Crypto.Ed25519Verify`.
 
 - A **tampered** signed file always fails to load, in both modes - the signature
   no longer matches the recomputed digest.
-- **Only a trusted file is JIT-compiled.** The JIT code a `.flx` carries is used
-  only when its signer is trusted; an unsigned file, or one signed by a key not
-  in `trusted_keys`, runs in the interpreter. Sign your own builds (`--sign`) and
-  trust that key to keep the JIT for them. Source run directly is unaffected.
 - **The official Flaris signing key is compiled into the runtime** as a built-in
   trust anchor, so the bundled standard library verifies under `--require-signed`
   with no file to download or configure. The published key is also on the website as a cross-check.
@@ -262,7 +226,7 @@ later with `Crypto.Ed25519Verify`.
 - **The trust store is a file your user account owns.** Anything that can write it
   can add a publisher - a script you run included, since a script has your
   authority over your files - and that publisher's packages then pass
-  `--require-signed` and keep their JIT code. Protect it as you would
+  `--require-signed`. Protect it as you would
   `~/.ssh/authorized_keys`. Where the set of publishers must not change, use the
   runtime-only build, which reads one system-wide store and ignores the
   environment, or an embedding host with its own key list.
@@ -274,8 +238,8 @@ later with `Crypto.Ed25519Verify`.
 A `.flx` is **executable code, not a sandboxed format**. Running one is equivalent
 to running a native program: it can read and write files, spawn processes
 (`Os.RunEx`, `Os.Execute`), open sockets, and - with `--unsafe` - call arbitrary C via FFI and access raw
-memory. On load the VM validates bytecode structure (validate chunks, JIT-IR
-validation, size/count caps) to contain *malformed* input safely, but it is **not**
+memory. On load the VM validates bytecode structure (validate chunks,
+size/count caps) to contain *malformed* input safely, but it is **not**
 a security sandbox for *malicious* input.
 
 - **Only run `.flx` files you trust.** For third-party libraries, pin the
@@ -283,14 +247,6 @@ a security sandbox for *malicious* input.
   the artifact you vetted, and/or require a trusted Ed25519 signature
   (`--require-signed`, see *Package signing*) to authenticate the publisher. These
   are the primary defenses.
-- **The JIT trusts the code it compiles.** JIT-compiled functions omit the runtime
-  type checks the interpreter performs, so hostile JIT code could crash or corrupt
-  memory where the interpreter would raise a clean error. The JIT code a `.flx`
-  carries is therefore used only when the file is signed by a trusted key (see
-  *Package signing*); from any other file it is ignored and the functions run
-  interpreted. It is also structurally validated at load and rejected if malformed,
-  but that check does not type-verify it. `--jit-disable` turns the JIT off
-  entirely.
 - `--unsafe` grants FFI and raw-memory access; never combine it with untrusted code.
 - `--allow-ffi` grants FFI alone, so a script that only needs a plugin does not also get raw memory and plain-http imports. `--unsafe` implies it.
 
@@ -324,13 +280,7 @@ is bounded):
 Size and count caps also apply: `10 MB` of bytecode and `16,384` constants per
 function (see *Limits*). A chunk that fails any check is refused at load time; an
 invalid instruction encountered at run time raises `Exception.IllegalInstruction`
-(code `16`), a hard failure. These guarantees hold for the interpreter; the JIT
-omits the interpreter's runtime type checks and so widens the trust surface as
-noted above - the embedded JIT code gets its own structural validation at load
-(unknown opcodes, operands past the end, jump targets off an instruction
-boundary, out-of-range registers, tags, widths and table indexes are all
-refused, and the function then runs interpreted), but that is containment of
-malformed input, not verification of hostile input.
+(code `16`), a hard failure.
 
 ### Bundle files
 
@@ -408,10 +358,10 @@ OS loader ignores it and a plain file copy still works.
   `--sign`, `--no-opt`, `--strip`.
 - **Runtime settings are chosen at embed time.** A self-contained binary hands
   every CLI argument to the script, so flags meant for the VM are recorded in the
-  settings block instead: give `--jit-disable`, `--unsafe`, `--allow-ffi`, or any VM limit (`--stack=`,
+  settings block instead: give `--unsafe`, `--allow-ffi`, or any VM limit (`--stack=`,
   `--slabs=`, `--max-alloc=`, `--fibers=`, `--frames=`, `--io-threads=`) alongside
   `--embed` and the binary applies them on every start. Nothing is on by
-  default - an embedded program gets JIT or unsafe/FFI mode only if you opted in
+  default - an embedded program gets unsafe/FFI mode only if you opted in
   when building it. Limits are validated at startup against the same ranges as
   the CLI flags; a tampered or out-of-range value refuses to run rather than
   clamping. Settings live in the binary, not the bytecode: `--compile` never
@@ -449,7 +399,7 @@ flarisvm --compile app.fls app.flx --strip
 # Enable FFI, skip the FFI shared-library (.so) SHA-256 check
 flarisvm app.fls --unsafe --no-verify
 
-# Compile-only: analyzer diagnostics + JIT eligibility report, no execution
+# Compile-only: analyzer diagnostics, no execution
 flarisvm --check app.fls
 
 # Compile library with explicit version
@@ -478,15 +428,6 @@ flarisvm --disasm app.flx
 # Build a single self-contained executable (program + runtime), libs bundled in
 flarisvm --embed app.fls app --bundle
 ./app
-
-# Compile with JIT code embedded (for every eligible function)
-flarisvm --compile app.fls app.flx
-
-# Run with JIT active (runs eligible functions as native code)
-flarisvm --exec app.flx
-
-# See which functions are JIT-eligible during compilation
-flarisvm --verbose app.fls
 
 # Read source from stdin, compile and run
 echo 'fn Main() { Console.WriteLine("hello"); }' | flarisvm -
@@ -522,7 +463,7 @@ character counts as its byte width.
 
 **Diagnostics.** A malformed token is reported as `file:line:col: message`
 like any parse error, and parsing continues, so one run can report several
-lexical errors. The formatter refuses to rewrite a file it cannot tokenize.
+lexical errors.
 
 **Comments.**
 
@@ -682,7 +623,7 @@ These are the actual types values carry at runtime.
 
 | Type | Description |
 |------|-------------|
-| `block` | Raw memory buffer. Element count × element size bytes. `blk[i]` reads element `i` as an unsigned integer for 1-, 2- and 4-byte elements (`0`–`255`, `0`–`65535`, `0`–`4294967295`) and as the raw signed 64-bit value for 8-byte elements; `blk[i] = v` stores the low bytes of `v`. Use `Buffer.ReadI8At` / `ReadI16At` / `ReadI32At` for a signed view. |
+| `block` | Raw memory buffer. Element count × element size bytes, the element 1, 2, 4 or 8 bytes. `blk[i]` reads element `i` as an unsigned integer for 1-, 2- and 4-byte elements (`0`–`255`, `0`–`65535`, `0`–`4294967295`) and as the raw signed 64-bit value for 8-byte elements; `blk[i] = v` stores the low bytes of `v`. Use `Buffer.ReadI8At` / `ReadI16At` / `ReadI32At` for a signed view. |
 | `pointer` | Runtime allocated pointer (FFI use). |
 | `stream` | File/IO stream handle. |
 
@@ -896,8 +837,8 @@ Rules:
 - `?` goes on the **name**, before the `:` - `x?`, `x?: int`, both valid. `x: int?` is not valid.
 - Optional parameters must trail all required ones.
 - Omitted arguments always arrive as `nil` - use `??` to substitute a default inside the function body.
-- Type checking still applies for arguments that *are* provided.
-- A `nil` argument to a *required* parameter typed `int`, `float`, `char` or `bool` arrives as that type's zero: `0`, `0.0`, `'\0'`, `false`. Scalars are not nullable; a parameter of any other type holds `nil` as a value. Declare the parameter `x: int|nil`, or make it optional (`x?: int`), to receive the `nil` itself.
+- The compiler checks the type of an argument that *is* provided where it can see it; at run time no call checks argument types.
+- A `nil` argument arrives as `nil`, whatever the parameter's type. Use `guard(x)` where a value must be there, or `x ?? 0` for a default.
 
 ```js
 fn greet(name?: string) {
@@ -987,7 +928,7 @@ array type; anything else must be of the annotated type. A misfit raises
 old value. A value whose type is known needs no run-time check, except that a
 known `int` bound for a `float` slot, or a known `char` for an `int` slot, is
 converted on the way in - a literal by the compiler. A variable a cast has
-retyped is not checked at all. JIT-compiled code makes the same check.
+retyped is not checked at all.
 
 ---
 
@@ -1138,6 +1079,10 @@ environment, so captured names resolve before the module globals. The `function`
 applies to both plain functions and closures; `VM.GetFunctionInfo` returns the same
 fields for both.
 
+An anonymous function that captures nothing, written in a top-level function or a method,
+is not cloned: every evaluation gives the same function value, with no allocation. Inside
+another anonymous function, each evaluation is a new closure.
+
 #### Capturing `this`
 
 An anonymous function created inside an instance method captures the receiver
@@ -1245,8 +1190,7 @@ A subclass reaches its base class through `super`:
 A subclass may redeclare an inherited field, for another default, but a typed
 inherited field keeps its type: `class B : A { let s: int = 1; }` over
 `let s: string` in `A` is error 1000 (and a runtime error when `A` comes from
-a compiled library). Every instance of the chain stores the field the same way,
-which is what lets a base method run natively on a subclass instance.
+a compiled library). Every instance of the chain stores the field the same way.
 
 ```js
 class Animal {
@@ -1506,10 +1450,8 @@ capture(expr, fallback)   // The value of expr, or of fallback when evaluating e
 `capture` catches every exception raised while `expr` is evaluated, as a
 `catch` with no filter does, and evaluates `fallback` only then. Its type is
 the union of its two operands, and a postfix chain applies to the result
-(`capture(f(), [])[0]`). A `capture` is a try region: it counts toward the
-limit of nested try regions per fiber, and a function containing one runs
-interpreted (R11). It belongs in a function body: a `global` or `const`
-initializer cannot hold one.
+(`capture(f(), [])[0]`). While `expr` runs, a `capture` counts toward the limit of nested
+try regions per fiber.
 
 ---
 
@@ -1657,8 +1599,7 @@ Operators listed from **highest** (evaluated first) to **lowest** (evaluated las
   `[int]`, `[float]`, `[char]`, `[bool]` or `[string]` array, `nil` in any
   other.
 - `[int]` and `[float]` arrays store their elements as raw 64-bit values, so an
-  `[int]` element holds the full `int` range and the JIT reads and writes both
-  directly. A variable, parameter or field declared `[int]` or `[float]` must
+  `[int]` element holds the full `int` range. A variable, parameter or field declared `[int]` or `[float]` must
   therefore hold an array of exactly that type: a typed literal (an annotated
   `let` or field types its literal, `[]` included), `Array.Create(n, Type.Int)`
   / `Type.Float`, or an array that already has the type. Assigning an untyped
@@ -1671,8 +1612,7 @@ Operators listed from **highest** (evaluated first) to **lowest** (evaluated las
   store, an argument, a returned value), its row literals as `[T]`;
   `Array.Clone`, `Object.Clone` and the slicing and filtering functions keep the
   type. A field declared `[[T]]` accepts only a `[[T]]` matrix. A parameter
-  declared `[[T]]` also takes another array of arrays, but compiled code then
-  runs only for real matrices.
+  declared `[[T]]` also takes another array of arrays.
 - An assignment is an expression whose value is the value stored: `a = b = 5`
   sets both, `let c = (a = 3)` and `f(a = 4)` are legal. `++`/`--` are
   statements and produce no value. Rule 1013 still rejects an assignment as an
@@ -1785,7 +1725,7 @@ reached is dropped with a warning, since there is no fiber to raise on.
 
 | Limit | Default | Maximum | Description |
 | ------- | ------- | ------- | ------------- |
-| Call frames | 64 | 1,024 | Call stack depth; override with `--frames=` |
+| Call frames | 128 | 1,024 | Call stack depth; override with `--frames=` |
 | Nested try/catch handlers | 24 | 24 | Maximum nested try/catch handlers |
 | Evaluation stack | 1,024 | 65,535 | VM evaluation stack size per fiber, every call's parameters and locals included; override with `--stack=` |
 
@@ -1875,7 +1815,7 @@ Windows).
 
 `.flx` files are fully portable between all supported platforms running the
 same VM version. The bytecode format uses only fixed-width integer types stored
-little-endian throughout (header, constant pool, bytecode operands and JIT IR);
+little-endian throughout (header, constant pool, bytecode operands);
 no pointer-sized fields are stored on disk. Strings used more than once within a
 file are held once in a shared string pool and referenced by index, so a name
 mentioned by many functions costs a single copy on disk.
@@ -1912,7 +1852,7 @@ Understanding how Flaris executes helps write fast, predictable programs.
 
 ### Execution Model
 
-Flaris compiles source to bytecode, then runs it on a stack-based VM. On ARM64 (`aarch64`) and x86-64, eligible functions are additionally compiled to native machine code at first call - see [R11](#r11---jit-compilation) for details. On other platforms the bytecode interpreter is the only execution tier.
+Flaris compiles source to bytecode, then runs it on a stack-based VM. Every function runs in the bytecode interpreter, on every platform.
 
 ### What the compiler optimizes
 
@@ -1950,8 +1890,7 @@ the common case in the `else`, or handle the rare case with an `if` that
 returns, breaks or continues and let the common code follow it. An `if`
 without an `else` costs the same whichever way it goes. The same holds for
 `c ? a : b`: the first value pays the jump. Outside hot loops the difference
-is not worth bending the code for, and in the JIT a small two-value `if` or
-ternary becomes a select, where the order does not matter.
+is not worth bending the code for.
 
 ### Dynamic Typing and Runtime Checks
 
@@ -2159,8 +2098,6 @@ No import statement is needed - all modules are always available. Two modules ad
 
 An argument the compiler can see is of the wrong type for a parameter is a compile error (1000). At run time no call checks argument types: a value of another type reaches the function, which reads it as it reads `nil` - a transform gives `nil`, a predicate `false`, a search `-1` - or converts it where the function converts (a float for an `int` parameter truncates, so `Math.Abs(2.5)` is `2`). A function that raises for `nil` raises for such a value as well.
 
-Each function table has a `JIT` column stating whether the function can be called directly from JIT-compiled code (see R11 for the legend and the surrounding rules).
-
 ### Module Index
 
 | Category | Module | Description |
@@ -2231,65 +2168,65 @@ Higher-level operations on arrays: mapping, filtering, sorting, aggregation, and
 
 **Constant arrays:** every function that mutates in place (`Append`, `InsertAt`, `RemoveAt`, `RemoveAll`, `Swap`, `Clear`, `Reverse`, `Shuffle`, `Fill`, `Process`, `ProcessIdx`, `Sort`, `SortBy`, `SortedInsert`) raises on a `const` or frozen array, like `a[i] = x`, and raises `InvalidArguments` when the array is `nil`; so do `Reserve`, `ShrinkToFit` and `BinarySearch`. On a typed array (`[string]`, `[int]`, ...), `Append`, `InsertAt`, `Fill`, `SortedInsert`, `Process`, and `ProcessIdx` raise a type mismatch for a value of another type.
 
-| Function | Signature | Description | JIT |
-| ---------- | ----------- | ------------- | --- |
-| **Append** | `Append(arr:array, value:any) - arr` | Appends `value` to end of `arr`. Mutates. | ✓ statement² |
-| **All** | `All(arr:array, pred:fn) - bool` | `true` if `pred(x)` is truthy for every element (an empty array is `true`). Stops at the first falsy result. | — |
-| **Any** | `Any(arr:array, pred:fn) - bool` | `true` if `pred(x)` is truthy for some element. Stops at the first truthy result. | — |
-| **Average** | `Average(arr:array) - float\|nil` | Returns the arithmetic mean of all elements as `float`. Returns `nil` if empty. | ✓ |
-| **BinarySearch** | `BinarySearch(arr:array, value:any, less?:fn) - int` | Binary search over a SORTED array. Returns the index of a match, or `-(insertionPoint) - 1` when absent (so `-(result) - 1` is where it would go). Optional `less(a,b)-bool` must be the same predicate the array was sorted with, and must return a bool, as for `Sort`; without it, or with `nil`, the default order. Raises a type mismatch for a value no element of a typed array can equal (`2.0` in an `[int]`, `1` in a `[string]`), as `SortedInsert` does. O(log n). | ✓² without `less` |
-| **Capacity** | `Capacity(arr:array) - int` | Returns current internal capacity (may exceed length). | ✓ |
-| **Clear** | `Clear(arr:array) - bool` | Removes all elements; capacity kept. Mutates. | ✓² |
-| **Concat** | `Concat(a:array, b:array) - array` | Returns new array: all of `a` followed by all of `b`. When both have the same element type (`[int]`, `[string]`, ...) the result keeps it; otherwise it is untyped. Raises `SizeLimit` past 16,777,216 elements. | — |
-| **Contains** | `Contains(arr:array, value:any) - bool` | `true` if any element equals `value` (deep equality). | ✓ |
-| **Create** | `Create(size:int, type?:int) - array` | Creates new array with `size` pre-allocated slots. Raises `InvalidArguments` for a negative `size`, `SizeLimit` above 16,777,216 and `OutOfMemory` when the allocation fails. Optional `type` (a `Type.*` constant) pre-fills all slots with the zero value for that type - `Type.Float` gives a `[float]` array of 0.0 values; `Type.Int` gives a `[int]` array of 0 values; `Type.String` gives a `[string]` array of "" values. Without a type argument all slots are `nil`. | ✓ owned¹ |
-| **Distinct** | `Distinct(arr:array) - array` | Returns new array with only the first occurrence of each value, in order, by strict equality (`1`, `1.0` and `"1"` are all kept; `0.0` and `-0.0` are equal; deep-equal arrays and objects are duplicates). O(n) for every element type. Keeps the element type. | — |
-| **Clone** | `Clone(arr:array) - array` | Returns a shallow copy: a new array with the same elements (element refs shared). Preserves a typed array's element type. | — |
-| **Count** | `Count(arr:array, pred:fn) - int` | Number of elements for which `pred(x)` is truthy. | — |
-| **Fill** | `Fill(arr:array, value:any, start?:int, end?:int) - array` | Sets elements in `[start, end)` to `value` in-place (whole array by default). Negative `start`/`end` count from the end. Returns same array. Mutates. | ✓ statement² |
-| **Find** | `Find(arr:array, pred:fn) - any` | First element for which `pred(x)` is truthy, or `nil`. | — |
-| **ForEach** | `ForEach(arr:array, func:fn) - array` | Calls `fn(x)` for every element; callback return value is discarded. Returns the original array. | — |
-| **FindIndex** | `FindIndex(arr:array, pred:fn) - int` | Index of the first element for which `pred(x)` is truthy, or `-1`. | — |
-| **FindLast** | `FindLast(arr:array, pred:fn) - any` | Last element for which `pred(x)` is truthy, or `nil`. | — |
-| **FindLastIndex** | `FindLastIndex(arr:array, pred:fn) - int` | Index of the last element for which `pred(x)` is truthy, or `-1`. | — |
-| **First** | `First(arr:array) - any` | Returns first element or `nil` if empty. | — |
-| **FlatMap** | `FlatMap(arr:array, func:fn) - array` | Returns new array of `fn(x)` for every element; an array result is spliced in, any other value appended. | — |
-| **Flatten** | `Flatten(arr:array) - array` | Returns new array with one level of nested arrays collapsed. Non-array elements are kept as-is. An `[int]`/`[float]` array is returned as a copy of the same type. When every element is an `[int]` array, or every element is a `[float]` array, the result has that type too. | — |
-| **Chunk** | `Chunk(arr:array, size:int) - array` | Splits `arr` into sub-arrays of at most `size` elements. The last chunk may be smaller; each chunk keeps the element type. Raises if `size <= 0`. Returns a new array of arrays. | — |
-| **GroupBy** | `GroupBy(arr:array, keyFn:fn) - array` | Groups elements by `keyFn(x)`: returns an array of `{Key, Items}` objects, one per distinct key (strict equality, as `Distinct`) in first-seen order; each `Items` keeps the element type. | — |
-| **IndexOf** | `IndexOf(arr:array, value:any) - int` | Returns first index of `value` or `-1` if not found. | ✓ |
-| **InsertAt** | `InsertAt(arr:array, index:int, value:any) - arr` | Inserts `value` at `index`, shifts remaining right; returns the array. Raises `OutOfBounds` for an `index` outside `0..len`, `SizeLimit` on a full array, and a type mismatch for a typed-array element of another type. Mutates. | ✓ statement² |
-| **LastIndexOf** | `LastIndexOf(arr:array, value:any) - int` | Index of the last element strictly equal to `value`, or `-1`. | ✓ |
-| **Last** | `Last(arr:array) - any` | Returns last element or `nil` if empty. | — |
-| **MaxBy** | `MaxBy(arr:array, keyFn:fn) - any` | The element whose `keyFn(x)` orders last by the default order (the earliest one on ties), or `nil` if empty. | — |
-| **MinBy** | `MinBy(arr:array, keyFn:fn) - any` | The element whose `keyFn(x)` orders first by the default order (the earliest one on ties), or `nil` if empty. | — |
-| **Partition** | `Partition(arr:array, pred:fn) - array` | Returns `[matches, rest]`: the elements for which `pred(x)` is truthy, and the others, both in order and keeping the element type. | — |
-| **Process** | `Process(arr:array, func:fn) - array` | Applies `fn(value:any)` to every element in-place, replacing each element with the return value. Returns same array. Mutates. | — |
-| **ProcessIdx** | `ProcessIdx(arr:array, func:fn) - array` | Applies `fn(value:any, index:int)` to every element in-place, replacing each element with the return value. Returns same array. Mutates. | — |
-| **IsAllInt** | `IsAllInt(arr:array) - bool` | `true` if every element is an integer (an empty array is `true`). Use before `ProcessCallback`/`ProcessEvent` with an `int` kernel. | ✓ |
-| **IsAllFloat** | `IsAllFloat(arr:array) - bool` | `true` if every element is a float (an empty array is `true`). Use before `ProcessCallback`/`ProcessEvent` with a `float` kernel. | ✓ |
-| **ProcessCallback** | `ProcessCallback(fn:function, arr:array, len:int, cb:function) - nil` | Processes a scalar array with your worker function `fn(arr, len)`, then calls `cb(arr, result)` when finished. Runs on another CPU core when `fn` is simple enough (only touches `arr`, plain number math, no calls or allocations; writing into an `[int]` or `[float]` array counts as an allocation, since a value may need a box), and then reads a copy of `arr` taken at the call, so the script may change the array meanwhile — otherwise runs normally, same result. The array must be all-`int`, `float`, `char`, or `bool`, and match the kernel's parameter type (`fn(arr:[int],…)` needs an int array, `fn(arr:[float],…)` a float array, etc.); anything else (mixed, or holding strings/arrays/objects) returns `nil`. See `Buffer.ProcessCallback`. | — |
-| **ProcessEvent** | `ProcessEvent(fn:function, arr:array, len:int, eventId:int) - nil` | Like `ProcessCallback`, but signals event `eventId` with the result instead of calling a callback. Wait for several with `Event.WaitFor([ids])`. | — |
-| **Reduce** | `Reduce(arr:array, func:fn, initial?:any) - any` | Aggregates left-to-right: `acc = fn(acc, x)` starting from `initial`. Without `initial`, seeds with the first element (empty array → `nil`). `acc`/result may be any type the callback returns. | — |
-| **RemoveAll** | `RemoveAll(arr:array, pred:fn) - int` | Removes every element for which `pred(x)` is truthy and returns how many; the rest keep their order. `nil` if `pred` raises (nothing is removed). Mutates. | — |
-| **RemoveAt** | `RemoveAt(arr:array, index:int) - bool` | Removes element at `index`, shifts remaining left. Mutates. `false` when `index` is out of range. | ✓² |
-| **Reserve** | `Reserve(arr:array, capacity:int) - bool` | Ensures capacity ≥ `capacity`. Does not affect length. Mutates capacity. `false` on a negative `capacity`; raises when the allocation fails. | ✓² |
-| **Reverse** | `Reverse(arr:array) - array` | Reverses elements in-place. Returns same array. Mutates. | — |
-| **Select** | `Select(arr:array, func:fn ) - array` | Returns new array by applying `fn(x)` to every element (map). | — |
-| **Shuffle** | `Shuffle(arr:array) - array` | Randomly shuffles elements in-place (Fisher-Yates, CSPRNG). Returns same array. Mutates. | — |
-| **ShrinkToFit** | `ShrinkToFit(arr:array) - bool` | Reduces capacity to match current length. Mutates capacity. | — |
-| **Skip** | `Skip(arr:array, count:int) - array` | Returns new array with first `count` elements removed (a non-positive `count` keeps all). Keeps the element type. | — |
-| **Slice** | `Slice(arr:array, start:int, end?:int) - array` | Returns a new array with elements `[start, end)` (to the end by default), of the same element type as `arr`. Negative indices count from the end (Python-style); both are clamped, an empty range yields `[]`. | ✓ owned¹ |
-| **SequenceEqual** | `SequenceEqual(a:array, b:array) - bool` | `true` if `a` and `b` have the same length and equal elements in order (strict value+type equality: `2 ≠ 2.0`). | ✓ |
-| **Sort** | `Sort(arr:array, fn?:fn) - array` | Sorts in-place by the default order (no predicate, or `nil`), or by the optional predicate `fn(a,b)-bool` (`true` = `a` first); a predicate that returns anything but a bool (`a - b`, `nil`) raises `InvalidArguments`. Stable. Mutates. | ✓ statement² without `fn` |
-| **SortedInsert** | `SortedInsert(arr:array, value:any, less?:fn) - int` | Inserts `value` into a SORTED array keeping it sorted (after any equal run). Returns the insertion index. A `nil` `less` means the default order, as for `BinarySearch`. Raises `SizeLimit` on a full array, `ConstAssign` on a constant one, and a type mismatch for a typed-array element of another type. Same optional `less` predicate as `Sort`/`BinarySearch`. Mutates. | — |
-| **SortBy** | `SortBy(arr:array, func:fn) - array` | Sorts in-place, stably, by extracted key: calls `fn(x)` once per element and orders by the keys' default order. Builtin functions (e.g. `String.Length`, `Type.Of`) use the fast path. Mutates. | — |
-| **Tally** | `Tally(arr:array) - object` | Counts occurrences of each element keyed by its string form, so `2`, `"2"` and `2.0` share one entry. Returns `{value: count}`. | — |
-| **Subset** | `Subset(arr:array, from:int, count:int) - array` | Returns new array of `count` elements starting at index `from`; raises `OutOfBounds` unless `0 <= from < len` and `0 < count <= len - from` (use `Slice` for clamping). Keeps the element type. | — |
-| **Swap** | `Swap(arr:array, i:int, j:int) - arr` | Swaps elements at indices `i` and `j`; returns the array. Raises `OutOfBounds` if either index is out of range. Mutates. | — |
-| **Take** | `Take(arr:array, count:int) - array` | Returns new array of the first `count` elements (clamped). Keeps the element type. | — |
-| **Where** | `Where(arr:array, func:fn ) - array` | Returns new array of elements for which `fn(x)` is truthy (filter). Keeps the element type. | — |
-| **Zip** | `Zip(a:array, b:array) - array` | Returns array of `[a[i], b[i]]` pairs. Length is `min(len(a), len(b))`. | — |
+| Function | Signature | Description |
+| ---------- | ----------- | ------------- |
+| **Append** | `Append(arr:array, value:any) - arr` | Appends `value` to end of `arr`. Mutates. |
+| **All** | `All(arr:array, pred:fn) - bool` | `true` if `pred(x)` is truthy for every element (an empty array is `true`). Stops at the first falsy result. |
+| **Any** | `Any(arr:array, pred:fn) - bool` | `true` if `pred(x)` is truthy for some element. Stops at the first truthy result. |
+| **Average** | `Average(arr:array) - float\|nil` | Returns the arithmetic mean of all elements as `float`. Returns `nil` if empty. |
+| **BinarySearch** | `BinarySearch(arr:array, value:any, less?:fn) - int` | Binary search over a SORTED array. Returns the index of a match, or `-(insertionPoint) - 1` when absent (so `-(result) - 1` is where it would go). Optional `less(a,b)-bool` must be the same predicate the array was sorted with, and must return a bool, as for `Sort`; without it, or with `nil`, the default order. Raises a type mismatch for a value no element of a typed array can equal (`2.0` in an `[int]`, `1` in a `[string]`), as `SortedInsert` does. O(log n). |
+| **Capacity** | `Capacity(arr:array) - int` | Returns current internal capacity (may exceed length). |
+| **Clear** | `Clear(arr:array) - bool` | Removes all elements; capacity kept. Mutates. |
+| **Concat** | `Concat(a:array, b:array) - array` | Returns new array: all of `a` followed by all of `b`. When both have the same element type (`[int]`, `[string]`, ...) the result keeps it; otherwise it is untyped. Raises `SizeLimit` past 16,777,216 elements. |
+| **Contains** | `Contains(arr:array, value:any) - bool` | `true` if any element equals `value` (deep equality). |
+| **Create** | `Create(size:int, type?:int) - array` | Creates new array with `size` pre-allocated slots. Raises `InvalidArguments` for a negative `size`, `SizeLimit` above 16,777,216 and `OutOfMemory` when the allocation fails. Optional `type` (a `Type.*` constant) pre-fills all slots with the zero value for that type - `Type.Float` gives a `[float]` array of 0.0 values; `Type.Int` gives a `[int]` array of 0 values; `Type.String` gives a `[string]` array of "" values. Without a type argument all slots are `nil`. |
+| **Distinct** | `Distinct(arr:array) - array` | Returns new array with only the first occurrence of each value, in order, by strict equality (`1`, `1.0` and `"1"` are all kept; `0.0` and `-0.0` are equal; deep-equal arrays and objects are duplicates). O(n) for every element type. Keeps the element type. |
+| **Clone** | `Clone(arr:array) - array` | Returns a shallow copy: a new array with the same elements (element refs shared). Preserves a typed array's element type. |
+| **Count** | `Count(arr:array, pred:fn) - int` | Number of elements for which `pred(x)` is truthy. |
+| **Fill** | `Fill(arr:array, value:any, start?:int, end?:int) - array` | Sets elements in `[start, end)` to `value` in-place (whole array by default). Negative `start`/`end` count from the end. Returns same array. Mutates. |
+| **Find** | `Find(arr:array, pred:fn) - any` | First element for which `pred(x)` is truthy, or `nil`. |
+| **ForEach** | `ForEach(arr:array, func:fn) - array` | Calls `fn(x)` for every element; callback return value is discarded. Returns the original array. |
+| **FindIndex** | `FindIndex(arr:array, pred:fn) - int` | Index of the first element for which `pred(x)` is truthy, or `-1`. |
+| **FindLast** | `FindLast(arr:array, pred:fn) - any` | Last element for which `pred(x)` is truthy, or `nil`. |
+| **FindLastIndex** | `FindLastIndex(arr:array, pred:fn) - int` | Index of the last element for which `pred(x)` is truthy, or `-1`. |
+| **First** | `First(arr:array) - any` | Returns first element or `nil` if empty. |
+| **FlatMap** | `FlatMap(arr:array, func:fn) - array` | Returns new array of `fn(x)` for every element; an array result is spliced in, any other value appended. |
+| **Flatten** | `Flatten(arr:array) - array` | Returns new array with one level of nested arrays collapsed. Non-array elements are kept as-is. An `[int]`/`[float]` array is returned as a copy of the same type. When every element is an `[int]` array, or every element is a `[float]` array, the result has that type too. |
+| **Chunk** | `Chunk(arr:array, size:int) - array` | Splits `arr` into sub-arrays of at most `size` elements. The last chunk may be smaller; each chunk keeps the element type. Raises if `size <= 0`. Returns a new array of arrays. |
+| **GroupBy** | `GroupBy(arr:array, keyFn:fn) - array` | Groups elements by `keyFn(x)`: returns an array of `{Key, Items}` objects, one per distinct key (strict equality, as `Distinct`) in first-seen order; each `Items` keeps the element type. |
+| **IndexOf** | `IndexOf(arr:array, value:any) - int` | Returns first index of `value` or `-1` if not found. |
+| **InsertAt** | `InsertAt(arr:array, index:int, value:any) - arr` | Inserts `value` at `index`, shifts remaining right; returns the array. Raises `OutOfBounds` for an `index` outside `0..len`, `SizeLimit` on a full array, and a type mismatch for a typed-array element of another type. Mutates. |
+| **LastIndexOf** | `LastIndexOf(arr:array, value:any) - int` | Index of the last element strictly equal to `value`, or `-1`. |
+| **Last** | `Last(arr:array) - any` | Returns last element or `nil` if empty. |
+| **MaxBy** | `MaxBy(arr:array, keyFn:fn) - any` | The element whose `keyFn(x)` orders last by the default order (the earliest one on ties), or `nil` if empty. |
+| **MinBy** | `MinBy(arr:array, keyFn:fn) - any` | The element whose `keyFn(x)` orders first by the default order (the earliest one on ties), or `nil` if empty. |
+| **Partition** | `Partition(arr:array, pred:fn) - array` | Returns `[matches, rest]`: the elements for which `pred(x)` is truthy, and the others, both in order and keeping the element type. |
+| **Process** | `Process(arr:array, func:fn) - array` | Applies `fn(value:any)` to every element in-place, replacing each element with the return value. Returns same array. Mutates. |
+| **ProcessIdx** | `ProcessIdx(arr:array, func:fn) - array` | Applies `fn(value:any, index:int)` to every element in-place, replacing each element with the return value. Returns same array. Mutates. |
+| **IsAllInt** | `IsAllInt(arr:array) - bool` | `true` if every element is an integer (an empty array is `true`). Use before `ProcessCallback`/`ProcessEvent` with an `int` kernel. |
+| **IsAllFloat** | `IsAllFloat(arr:array) - bool` | `true` if every element is a float (an empty array is `true`). Use before `ProcessCallback`/`ProcessEvent` with a `float` kernel. |
+| **ProcessCallback** | `ProcessCallback(fn:function, arr:array, len:int, cb:function) - nil` | Processes a scalar array with your worker function `fn(arr, len)`, then calls `cb(arr, result)`; both run before the call returns. The array must be all-`int`, `float`, `char`, or `bool`, and match the kernel's parameter type (`fn(arr:[int],…)` needs an int array, `fn(arr:[float],…)` a float array, etc.); anything else (mixed, or holding strings/arrays/objects) returns `nil`. See `Buffer.ProcessCallback`. |
+| **ProcessEvent** | `ProcessEvent(fn:function, arr:array, len:int, eventId:int) - nil` | Like `ProcessCallback`, but signals event `eventId` with the result instead of calling a callback. Wait for several with `Event.WaitFor([ids])`. |
+| **Reduce** | `Reduce(arr:array, func:fn, initial?:any) - any` | Aggregates left-to-right: `acc = fn(acc, x)` starting from `initial`. Without `initial`, seeds with the first element (empty array → `nil`). `acc`/result may be any type the callback returns. |
+| **RemoveAll** | `RemoveAll(arr:array, pred:fn) - int` | Removes every element for which `pred(x)` is truthy and returns how many; the rest keep their order. `nil` if `pred` raises (nothing is removed). Mutates. |
+| **RemoveAt** | `RemoveAt(arr:array, index:int) - bool` | Removes element at `index`, shifts remaining left. Mutates. `false` when `index` is out of range. |
+| **Reserve** | `Reserve(arr:array, capacity:int) - bool` | Ensures capacity ≥ `capacity`. Does not affect length. Mutates capacity. `false` on a negative `capacity`; raises when the allocation fails. |
+| **Reverse** | `Reverse(arr:array) - array` | Reverses elements in-place. Returns same array. Mutates. |
+| **Select** | `Select(arr:array, func:fn ) - array` | Returns new array by applying `fn(x)` to every element (map). |
+| **Shuffle** | `Shuffle(arr:array) - array` | Randomly shuffles elements in-place (Fisher-Yates, CSPRNG). Returns same array. Mutates. |
+| **ShrinkToFit** | `ShrinkToFit(arr:array) - bool` | Reduces capacity to match current length. Mutates capacity. |
+| **Skip** | `Skip(arr:array, count:int) - array` | Returns new array with first `count` elements removed (a non-positive `count` keeps all). Keeps the element type. |
+| **Slice** | `Slice(arr:array, start:int, end?:int) - array` | Returns a new array with elements `[start, end)` (to the end by default), of the same element type as `arr`. Negative indices count from the end (Python-style); both are clamped, an empty range yields `[]`. |
+| **SequenceEqual** | `SequenceEqual(a:array, b:array) - bool` | `true` if `a` and `b` have the same length and equal elements in order (strict value+type equality: `2 ≠ 2.0`). |
+| **Sort** | `Sort(arr:array, fn?:fn) - array` | Sorts in-place by the default order (no predicate, or `nil`), or by the optional predicate `fn(a,b)-bool` (`true` = `a` first); a predicate that returns anything but a bool (`a - b`, `nil`) raises `InvalidArguments`. Stable. Mutates. |
+| **SortedInsert** | `SortedInsert(arr:array, value:any, less?:fn) - int` | Inserts `value` into a SORTED array keeping it sorted (after any equal run). Returns the insertion index. A `nil` `less` means the default order, as for `BinarySearch`. Raises `SizeLimit` on a full array, `ConstAssign` on a constant one, and a type mismatch for a typed-array element of another type. Same optional `less` predicate as `Sort`/`BinarySearch`. Mutates. |
+| **SortBy** | `SortBy(arr:array, func:fn) - array` | Sorts in-place, stably, by extracted key: calls `fn(x)` once per element and orders by the keys' default order. Builtin functions (e.g. `String.Length`, `Type.Of`) use the fast path. Mutates. |
+| **Tally** | `Tally(arr:array) - object` | Counts occurrences of each element keyed by its string form, so `2`, `"2"` and `2.0` share one entry. Returns `{value: count}`. |
+| **Subset** | `Subset(arr:array, from:int, count:int) - array` | Returns new array of `count` elements starting at index `from`; raises `OutOfBounds` unless `0 <= from < len` and `0 < count <= len - from` (use `Slice` for clamping). Keeps the element type. |
+| **Swap** | `Swap(arr:array, i:int, j:int) - arr` | Swaps elements at indices `i` and `j`; returns the array. Raises `OutOfBounds` if either index is out of range. Mutates. |
+| **Take** | `Take(arr:array, count:int) - array` | Returns new array of the first `count` elements (clamped). Keeps the element type. |
+| **Where** | `Where(arr:array, func:fn ) - array` | Returns new array of elements for which `fn(x)` is truthy (filter). Keeps the element type. |
+| **Zip** | `Zip(a:array, b:array) - array` | Returns array of `[a[i], b[i]]` pairs. Length is `min(len(a), len(b))`. |
 
 #### Array instance method syntax
 
@@ -2331,69 +2268,67 @@ writes it (`Write*At`, `Fill`, `Fill16`/`32`/`64`, `FillRange`, `FillPattern`,
 `CopyStringAt`, `CopyWithin`, `Reverse`, `Swap16`/`32`/`64`, `Append`, `Reserve`,
 `ChangeToString`, and `Copy` into it) raise `Exception.ConstAssign`.
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **ChangeToString** | `ChangeToString(buf:block) - bool` | Reinterprets the buffer in place as a `string` whose length ends at the first NUL byte (the whole extent when there is none; the block is then grown by one byte for the terminator, so an address from `GetAddress` is stale afterwards). Destructive - the block handle is a string after the call. | — |
-| **Copy** | `Copy(src:block, srcOff:int, dst:block, dstOff:int, len:int) - bool` | Copies `len` bytes from `src` to `dst`. Offsets in bytes. Bounds-checked. | ✓ |
-| **CopyBytesToArray** | `CopyBytesToArray(buf:block, arr:array, offset?:int) - bool` | Writes every raw byte of `buf` (`len(buf)` × its element size) into `arr`, one element per byte, starting at `offset`. Existing elements are updated in-place; elements past the current array length are appended. Optional `offset` defaults to 0. Returns `false` when nothing could be written: not an array, an array whose elements are not ints (`[float]`, `[string]`, `[char]`, `[bool]`, a matrix), a negative `offset`, or an `offset` past the end. A constant array raises `Exception.ConstAssign`, and a copy that would grow the array past 16,777,216 elements raises `Exception.SizeLimit`; neither writes anything. | — |
-| **CopyStringAt** | `CopyStringAt(buf:block, offset:int, s:string, n:int) - bool` | Copies `n` bytes of `s` into `buf` at byte `offset`. `n` defaults to `len(s)`. Bounds-checked against the full byte extent (`count × size`); returns `false` if `offset + n` exceeds it, or on a non-block/non-string. | ✓ |
-| **WriteVarintAt** | `WriteVarintAt(buf:block, offset:int, value:int) - int` | Writes `value` as an unsigned LEB128 varint (protobuf-style: 7 bits/byte, high bit = continuation, max 10 bytes). Returns the byte count written, or 0 if it would not fit. Zigzag-encode signed values first: `(n << 1) ^ (n >> 63)`. | ✓ |
-| **ReadVarintAt** | `ReadVarintAt(buf:block, offset:int) - array` | Reads an unsigned LEB128 varint at `offset`. Returns `[value, bytesRead]`; `bytesRead` is 0 on out-of-range or malformed/truncated input (never reads past the block). | — |
-| **Create** | `Create(count:int, size:int) - block` | Allocates new buffer: `count` elements, `size` bytes each (`size` in 1–255). `count` 0 gives an empty block, which a memory stream (`Stream.Open`) can grow. Raises `InvalidArguments` for a negative `count` or a `size` outside 1–255, `SizeLimit` for a `count` above 2^32-1 or a block of 2 GiB or more, and `OutOfMemory` when the allocation fails or would pass the VM's heap ceiling (`--max-alloc`, 64 GB by default). | ✓ owned¹ |
-| **Fill** | `Fill(buf:block, value:int) - bool` | Fills entire buffer with byte `value` (0–255). Mutates. | ✓ |
-| **ProcessCallback** | `ProcessCallback(fn:function, buf:block, len:int, blocksize:int, cb:function) - nil` | Processes `buf` with your worker function `fn(buf, len, blocksize)`, then calls `cb(buf, result)` when finished. Returns immediately. Runs on another CPU core when `fn` is simple enough (see the note below), otherwise runs normally — same result either way. | ✓ |
-| **ProcessEvent** | `ProcessEvent(fn:function, buf:block, len:int, blocksize:int, eventId:int) - nil` | Like `ProcessCallback`, but signals event `eventId` with the result instead of calling a callback. Start several and wait for them all with `Event.WaitFor([ids])`. See the note below. | ✓ |
-| **FromArray** | `FromArray(buf:block, arr:array) - bool` | Writes integer array into buffer elements. Element size must be 1, 2, 4, or 8. Mutates. | ✓ |
-| **FromString** | `FromString(s:string) - block` | Copies the raw bytes of `s` into a new block (`count = len(s)`, `size = 1`). Non-destructive - both string and block remain valid. | ✓ owned¹ |
-| **GetAddress** | `GetAddress(buf:block) - int\|nil` | Returns raw memory address as integer (for FFI/Memory API use). **Requires `--unsafe`** (unsafe mode); returns raw pointers, so it is gated like the `Memory.*` API. | ✓ |
-| **FillRange** | `FillRange(buf:block, offset:int, length:int, value:int) - bool` | Sets `length` bytes starting at byte `offset` to byte `value` (0–255). Bounds-checked against the full backing span (`count × size`). `false` on a bad value or out-of-range span. | ✓ |
-| **IndexOf** | `IndexOf(buf:block, needle:int\|string, start?:int) - int` | Byte offset of the first match at or after `start` (default 0), or `-1`. `needle` is a byte (int 0–255) or a byte substring (string; empty string matches at `start`). | ✓ |
-| **LastIndexOf** | `LastIndexOf(buf:block, needle:int\|string, start?:int) - int` | Byte offset of the last match that begins at or before `start` (default: the end), or `-1`. Same `needle` forms as `IndexOf`; an empty string matches at `min(start, extent)`. | ✓ |
-| **Compare** | `Compare(a:block, b:block) - int\|nil` | `memcmp`-style ordering (`-1`/`0`/`1`) over the two backing byte spans; the shorter buffer sorts first when one is a prefix of the other. `nil` if either argument is not a block. | ✓ |
-| **Equals** | `Equals(a:block, b:block) - bool` | `true` if both backing spans are the same byte length and byte-for-byte equal. | ✓ |
-| **ReadI8At** | `ReadI8At(buf:block, offset:int) - int` | Reads a sign-extended signed byte at `offset`. `0` if out of bounds. | ✓ |
-| **ReadI16At** | `ReadI16At(buf:block, offset:int, bigEndian?:bool) - int` | Reads a sign-extended signed 2-byte integer at `offset`. Optional `bigEndian` defaults to `false`. `0` if out of bounds. | ✓ |
-| **ReadI32At** | `ReadI32At(buf:block, offset:int, bigEndian?:bool) - int` | Reads a sign-extended signed 4-byte integer at `offset`. Optional `bigEndian` defaults to `false`. `0` if out of bounds. | ✓ |
-| **ReadFloat32At** | `ReadFloat32At(buf:block, offset:int, bigEndian?:bool) - float` | Reads an IEEE 32-bit float at byte `offset`. Optional `bigEndian` defaults to `false`. `0.0` if out of bounds. | ✓ |
-| **ReadFloat64At** | `ReadFloat64At(buf:block, offset:int, bigEndian?:bool) - float` | Reads an IEEE 64-bit double at byte `offset`. Optional `bigEndian` defaults to `false`. `0.0` if out of bounds. | ✓ |
-| **WriteFloat32At** | `WriteFloat32At(buf:block, offset:int, value:float, bigEndian?:bool) - bool` | Stores an IEEE 32-bit float at byte `offset`. Optional `bigEndian` defaults to `false`. `false` if out of bounds. | ✓ |
-| **WriteFloat64At** | `WriteFloat64At(buf:block, offset:int, value:float, bigEndian?:bool) - bool` | Stores an IEEE 64-bit double at byte `offset`. Optional `bigEndian` defaults to `false`. `false` if out of bounds. | ✓ |
-| **ReadU8At** | `ReadU8At(buf:block, offset:int) - int` | Reads one byte at `offset`. Returns 0 if out of bounds. | ✓ |
-| **ReadU16At** | `ReadU16At(buf:block, offset:int, bigEndian?:bool) - int` | Reads 2-byte unsigned integer at `offset`. Optional `bigEndian` defaults to `false` (little-endian). Returns 0 if out of bounds. | ✓ |
-| **ReadU32At** | `ReadU32At(buf:block, offset:int, bigEndian?:bool) - int` | Reads 4-byte unsigned integer at `offset`. Optional `bigEndian` defaults to `false`. Returns 0 if out of bounds. | ✓ |
-| **ReadU64At** | `ReadU64At(buf:block, offset:int, bigEndian?:bool) - int` | Reads 8-byte integer at `offset`. Optional `bigEndian` defaults to `false`. Returns 0 if out of bounds. | ✓ |
-| **Reserve** | `Reserve(buf:block, capacity:int) - bool` | Ensures `buf` holds at least `capacity` **elements** (`capacity × size` bytes). Grows the buffer in-place via `realloc` if needed; the block object is mutated, `len(buf)` reflects the new element count and the new elements are zero. No-op if already large enough; `false` on a non-block, a capacity outside 1..2^32-1, or a failed grow (the block is left untouched). | ✓ |
-| **Slice** | `Slice(buf:block, offset:int, count:int) - block` | Returns new buffer: `count` elements starting at element index `offset`. Raises `OutOfBounds` for a range outside the block. | ✓ owned¹ |
-| **StringToArray** | `StringToArray(s:string, arr:array, offset?:int) - int` | Writes the raw UTF-8 bytes of `s` directly into `arr` at `offset` without allocating an intermediate block. Returns the number of bytes written (`len(s)`), or 0 when nothing could be written (not an array, an array whose elements are not ints, a negative `offset`, or an `offset` past the end). A constant array or a copy past 16,777,216 elements raises, as for `CopyBytesToArray`. Optional `offset` defaults to 0. | — |
-| **ToArray** | `ToArray(buf:block, offset?:int, count?:int) - [int]` | An `[int]` array of the unsigned element values, `count` elements from element `offset` (`offset` defaults to 0, `count` to the rest). Element size must be 1, 2, 4, or 8, else `InvalidArguments` is raised; a range outside the block raises `OutOfBounds`. | ✓ owned¹ |
-| **ToString** | `ToString(buf:block, offset?:int, count?:int) - string` | Copies the raw bytes of `count` elements from element `offset` into a new string (`offset` defaults to 0, `count` to the rest), so `ToString(buf, off, n)` gives what `ToString(Slice(buf, off, n))` does without the intermediate block. Total bytes read = `count × size`. Non-destructive - block remains valid. A range outside the block raises `OutOfBounds`; more than 256 MB of bytes raises `SizeLimit`. | ✓ owned¹ |
-| **WriteU8At** | `WriteU8At(buf:block, offset:int, v:int) - bool` | Writes `v & 0xFF` at byte `offset`. Returns `false` if out of bounds. | ✓ |
-| **WriteU16At** | `WriteU16At(buf:block, offset:int, v:int, bigEndian?:bool) - bool` | Writes 2-byte integer at `offset`. Optional `bigEndian` defaults to `false`. Returns `false` if out of bounds. | ✓ |
-| **WriteU32At** | `WriteU32At(buf:block, offset:int, v:int, bigEndian?:bool) - bool` | Writes 4-byte integer at `offset`. Optional `bigEndian` defaults to `false`. Returns `false` if out of bounds. | ✓ |
-| **WriteU64At** | `WriteU64At(buf:block, offset:int, v:int, bigEndian?:bool) - bool` | Writes 8-byte integer at `offset`. Optional `bigEndian` defaults to `false`. Returns `false` if out of bounds. | ✓ |
-| **Fill16** | `Fill16(buf:block, value:int, bigEndian?:bool) - int` | Fills the whole buffer with the 2-byte encoding of `value` repeated. Returns the number of 2-byte units written; a trailing partial unit is left unchanged. Optional `bigEndian` defaults to `false`. | ✓ |
-| **Fill32** | `Fill32(buf:block, value:int, bigEndian?:bool) - int` | Like `Fill16` with a 4-byte value. | ✓ |
-| **Fill64** | `Fill64(buf:block, value:int, bigEndian?:bool) - int` | Like `Fill16` with an 8-byte value. | ✓ |
-| **Swap16** | `Swap16(buf:block) - int` | Reverses the byte order of every whole 2-byte unit across the buffer in place (endianness conversion of a whole buffer). Returns the number of units swapped; a trailing partial unit is left unchanged. `0` on a non-block. | ✓ |
-| **Swap32** | `Swap32(buf:block) - int` | Like `Swap16` with 4-byte units. | ✓ |
-| **Swap64** | `Swap64(buf:block) - int` | Like `Swap16` with 8-byte units. | ✓ |
-| **FillPattern** | `FillPattern(buf:block, pattern:block\|string) - int` | Tiles the pattern's bytes (a block or a string) across the whole buffer extent (the last copy is truncated to fit). Returns the number of bytes written (the buffer extent), or `0` on a bad type or an empty pattern. | ✓ |
-| **Reverse** | `Reverse(buf:block) - bool` | Reverses the buffer's elements in place (each element is `size` bytes; a byte buffer is reversed byte-for-byte). `false` on a non-block. | ✓ |
-| **CopyWithin** | `CopyWithin(buf:block, destOff:int, srcOff:int, length:int) - bool` | Moves `length` bytes within the same buffer from byte `srcOff` to byte `destOff` (memmove; the spans may overlap). Bounds-checked against the byte extent; `false` if out of range. | ✓ |
-| **Concat** | `Concat(a:block, b:block) - block` | Returns a new byte block (element size 1) holding `a`'s bytes followed by `b`'s bytes (each buffer's full extent). `nil` when either is `nil`. | ✓ owned¹ |
-| **Append** | `Append(buf:block, src:block\|string) - int` | Grows `buf` in place and appends `src`'s bytes. Returns the new element count, or `0` on failure (non-block/-src, a byte count that is not a multiple of the element size, or a failed grow — on failure `buf` is left unchanged). | ✓ |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **ChangeToString** | `ChangeToString(buf:block) - bool` | Reinterprets the buffer in place as a `string` whose length ends at the first NUL byte (the whole extent when there is none; the block is then grown by one byte for the terminator, so an address from `GetAddress` is stale afterwards). Destructive - the block handle is a string after the call. |
+| **Copy** | `Copy(src:block, srcOff:int, dst:block, dstOff:int, len:int) - bool` | Copies `len` bytes from `src` to `dst`. Offsets in bytes. Bounds-checked. |
+| **CopyBytesToArray** | `CopyBytesToArray(buf:block, arr:array, offset?:int) - bool` | Writes every raw byte of `buf` (`len(buf)` × its element size) into `arr`, one element per byte, starting at `offset`. Existing elements are updated in-place; elements past the current array length are appended. Optional `offset` defaults to 0. Returns `false` when nothing could be written: not an array, an array whose elements are not ints (`[float]`, `[string]`, `[char]`, `[bool]`, a matrix), a negative `offset`, or an `offset` past the end. A constant array raises `Exception.ConstAssign`, and a copy that would grow the array past 16,777,216 elements raises `Exception.SizeLimit`; neither writes anything. |
+| **CopyStringAt** | `CopyStringAt(buf:block, offset:int, s:string, n:int) - bool` | Copies `n` bytes of `s` into `buf` at byte `offset`. `n` defaults to `len(s)`. Bounds-checked against the full byte extent (`count × size`); returns `false` if `offset + n` exceeds it, or on a non-block/non-string. |
+| **WriteVarintAt** | `WriteVarintAt(buf:block, offset:int, value:int) - int` | Writes `value` as an unsigned LEB128 varint (protobuf-style: 7 bits/byte, high bit = continuation, max 10 bytes). Returns the byte count written, or 0 if it would not fit. Zigzag-encode signed values first: `(n << 1) ^ (n >> 63)`. |
+| **ReadVarintAt** | `ReadVarintAt(buf:block, offset:int) - array` | Reads an unsigned LEB128 varint at `offset`. Returns `[value, bytesRead]`; `bytesRead` is 0 on out-of-range or malformed/truncated input (never reads past the block). |
+| **Create** | `Create(count:int, size:int) - block` | Allocates new buffer: `count` elements, `size` bytes each (`size` 1, 2, 4 or 8). `count` 0 gives an empty block, which a memory stream (`Stream.Open`) can grow. Raises `InvalidArguments` for a negative `count` or any other `size`, `SizeLimit` for a `count` above 2^32-1 or a block of 2 GiB or more, and `OutOfMemory` when the allocation fails or would pass the VM's heap ceiling (`--max-alloc`, 64 GB by default). |
+| **Fill** | `Fill(buf:block, value:int) - bool` | Fills entire buffer with byte `value` (0–255). Mutates. |
+| **ProcessCallback** | `ProcessCallback(fn:function, buf:block, len:int, blocksize:int, cb:function) - nil` | Processes `buf` with your worker function `fn(buf, len, blocksize)`, then calls `cb(buf, result)`; both run before the call returns (see the note below). |
+| **ProcessEvent** | `ProcessEvent(fn:function, buf:block, len:int, blocksize:int, eventId:int) - nil` | Like `ProcessCallback`, but signals event `eventId` with the result instead of calling a callback. Wait for several with `Event.WaitFor([ids])`. See the note below. |
+| **FromArray** | `FromArray(buf:block, arr:array) - bool` | Writes integer array into buffer elements. Mutates. |
+| **FromString** | `FromString(s:string) - block` | Copies the raw bytes of `s` into a new block (`count = len(s)`, `size = 1`). Non-destructive - both string and block remain valid. |
+| **GetAddress** | `GetAddress(buf:block) - int\|nil` | Returns raw memory address as integer (for FFI/Memory API use). **Requires `--unsafe`** (unsafe mode); returns raw pointers, so it is gated like the `Memory.*` API. |
+| **FillRange** | `FillRange(buf:block, offset:int, length:int, value:int) - bool` | Sets `length` bytes starting at byte `offset` to byte `value` (0–255). Bounds-checked against the full backing span (`count × size`). `false` on a bad value or out-of-range span. |
+| **IndexOf** | `IndexOf(buf:block, needle:int\|string, start?:int) - int` | Byte offset of the first match at or after `start` (default 0), or `-1`. `needle` is a byte (int 0–255) or a byte substring (string; empty string matches at `start`). |
+| **LastIndexOf** | `LastIndexOf(buf:block, needle:int\|string, start?:int) - int` | Byte offset of the last match that begins at or before `start` (default: the end), or `-1`. Same `needle` forms as `IndexOf`; an empty string matches at `min(start, extent)`. |
+| **Compare** | `Compare(a:block, b:block) - int\|nil` | `memcmp`-style ordering (`-1`/`0`/`1`) over the two backing byte spans; the shorter buffer sorts first when one is a prefix of the other. `nil` if either argument is not a block. |
+| **Equals** | `Equals(a:block, b:block) - bool` | `true` if both backing spans are the same byte length and byte-for-byte equal. |
+| **ReadI8At** | `ReadI8At(buf:block, offset:int) - int` | Reads a sign-extended signed byte at `offset`. `0` if out of bounds. |
+| **ReadI16At** | `ReadI16At(buf:block, offset:int, bigEndian?:bool) - int` | Reads a sign-extended signed 2-byte integer at `offset`. Optional `bigEndian` defaults to `false`. `0` if out of bounds. |
+| **ReadI32At** | `ReadI32At(buf:block, offset:int, bigEndian?:bool) - int` | Reads a sign-extended signed 4-byte integer at `offset`. Optional `bigEndian` defaults to `false`. `0` if out of bounds. |
+| **ReadFloat32At** | `ReadFloat32At(buf:block, offset:int, bigEndian?:bool) - float` | Reads an IEEE 32-bit float at byte `offset`. Optional `bigEndian` defaults to `false`. `0.0` if out of bounds. |
+| **ReadFloat64At** | `ReadFloat64At(buf:block, offset:int, bigEndian?:bool) - float` | Reads an IEEE 64-bit double at byte `offset`. Optional `bigEndian` defaults to `false`. `0.0` if out of bounds. |
+| **WriteFloat32At** | `WriteFloat32At(buf:block, offset:int, value:float, bigEndian?:bool) - bool` | Stores an IEEE 32-bit float at byte `offset`. Optional `bigEndian` defaults to `false`. `false` if out of bounds. |
+| **WriteFloat64At** | `WriteFloat64At(buf:block, offset:int, value:float, bigEndian?:bool) - bool` | Stores an IEEE 64-bit double at byte `offset`. Optional `bigEndian` defaults to `false`. `false` if out of bounds. |
+| **ReadU8At** | `ReadU8At(buf:block, offset:int) - int` | Reads one byte at `offset`. Returns 0 if out of bounds. |
+| **ReadU16At** | `ReadU16At(buf:block, offset:int, bigEndian?:bool) - int` | Reads 2-byte unsigned integer at `offset`. Optional `bigEndian` defaults to `false` (little-endian). Returns 0 if out of bounds. |
+| **ReadU32At** | `ReadU32At(buf:block, offset:int, bigEndian?:bool) - int` | Reads 4-byte unsigned integer at `offset`. Optional `bigEndian` defaults to `false`. Returns 0 if out of bounds. |
+| **ReadU64At** | `ReadU64At(buf:block, offset:int, bigEndian?:bool) - int` | Reads 8-byte integer at `offset`. Optional `bigEndian` defaults to `false`. Returns 0 if out of bounds. |
+| **Reserve** | `Reserve(buf:block, capacity:int) - bool` | Ensures `buf` holds at least `capacity` **elements** (`capacity × size` bytes). Grows the buffer in-place via `realloc` if needed; the block object is mutated, `len(buf)` reflects the new element count and the new elements are zero. No-op if already large enough; `false` on a non-block, a capacity outside 1..2^32-1, or a failed grow (the block is left untouched). |
+| **Slice** | `Slice(buf:block, offset:int, count:int) - block` | Returns new buffer: `count` elements starting at element index `offset`. Raises `OutOfBounds` for a range outside the block. |
+| **StringToArray** | `StringToArray(s:string, arr:array, offset?:int) - int` | Writes the raw UTF-8 bytes of `s` directly into `arr` at `offset` without allocating an intermediate block. Returns the number of bytes written (`len(s)`), or 0 when nothing could be written (not an array, an array whose elements are not ints, a negative `offset`, or an `offset` past the end). A constant array or a copy past 16,777,216 elements raises, as for `CopyBytesToArray`. Optional `offset` defaults to 0. |
+| **ToArray** | `ToArray(buf:block, offset?:int, count?:int) - [int]` | An `[int]` array of the unsigned element values, `count` elements from element `offset` (`offset` defaults to 0, `count` to the rest). A range outside the block raises `OutOfBounds`. |
+| **ToString** | `ToString(buf:block, offset?:int, count?:int) - string` | Copies the raw bytes of `count` elements from element `offset` into a new string (`offset` defaults to 0, `count` to the rest), so `ToString(buf, off, n)` gives what `ToString(Slice(buf, off, n))` does without the intermediate block. Total bytes read = `count × size`. Non-destructive - block remains valid. A range outside the block raises `OutOfBounds`; more than 256 MB of bytes raises `SizeLimit`. |
+| **WriteU8At** | `WriteU8At(buf:block, offset:int, v:int) - bool` | Writes `v & 0xFF` at byte `offset`. Returns `false` if out of bounds. |
+| **WriteU16At** | `WriteU16At(buf:block, offset:int, v:int, bigEndian?:bool) - bool` | Writes 2-byte integer at `offset`. Optional `bigEndian` defaults to `false`. Returns `false` if out of bounds. |
+| **WriteU32At** | `WriteU32At(buf:block, offset:int, v:int, bigEndian?:bool) - bool` | Writes 4-byte integer at `offset`. Optional `bigEndian` defaults to `false`. Returns `false` if out of bounds. |
+| **WriteU64At** | `WriteU64At(buf:block, offset:int, v:int, bigEndian?:bool) - bool` | Writes 8-byte integer at `offset`. Optional `bigEndian` defaults to `false`. Returns `false` if out of bounds. |
+| **Fill16** | `Fill16(buf:block, value:int, bigEndian?:bool) - int` | Fills the whole buffer with the 2-byte encoding of `value` repeated. Returns the number of 2-byte units written; a trailing partial unit is left unchanged. Optional `bigEndian` defaults to `false`. |
+| **Fill32** | `Fill32(buf:block, value:int, bigEndian?:bool) - int` | Like `Fill16` with a 4-byte value. |
+| **Fill64** | `Fill64(buf:block, value:int, bigEndian?:bool) - int` | Like `Fill16` with an 8-byte value. |
+| **Swap16** | `Swap16(buf:block) - int` | Reverses the byte order of every whole 2-byte unit across the buffer in place (endianness conversion of a whole buffer). Returns the number of units swapped; a trailing partial unit is left unchanged. `0` on a non-block. |
+| **Swap32** | `Swap32(buf:block) - int` | Like `Swap16` with 4-byte units. |
+| **Swap64** | `Swap64(buf:block) - int` | Like `Swap16` with 8-byte units. |
+| **FillPattern** | `FillPattern(buf:block, pattern:block\|string) - int` | Tiles the pattern's bytes (a block or a string) across the whole buffer extent (the last copy is truncated to fit). Returns the number of bytes written (the buffer extent), or `0` on a bad type or an empty pattern. |
+| **Reverse** | `Reverse(buf:block) - bool` | Reverses the buffer's elements in place (each element is `size` bytes; a byte buffer is reversed byte-for-byte). `false` on a non-block. |
+| **CopyWithin** | `CopyWithin(buf:block, destOff:int, srcOff:int, length:int) - bool` | Moves `length` bytes within the same buffer from byte `srcOff` to byte `destOff` (memmove; the spans may overlap). Bounds-checked against the byte extent; `false` if out of range. |
+| **Concat** | `Concat(a:block, b:block) - block` | Returns a new byte block (element size 1) holding `a`'s bytes followed by `b`'s bytes (each buffer's full extent). `nil` when either is `nil`. |
+| **Append** | `Append(buf:block, src:block\|string) - int` | Grows `buf` in place and appends `src`'s bytes. Returns the new element count, or `0` on failure (non-block/-src, a byte count that is not a multiple of the element size, or a failed grow — on failure `buf` is left unchanged). |
 
-- **ProcessCallback / ProcessEvent** — process a buffer, optionally on another CPU core
-  - You give it a **worker function** `fn(buf, len, blocksize)` that reads and writes the buffer, plus a **`cb(buf, result)`** that runs when the work is finished. `ProcessCallback` returns right away; `cb` is called later. (`ProcessEvent` is the same but signals an event instead of calling `cb` — see below.)
+- **ProcessCallback / ProcessEvent** — process a buffer with a worker function
+  - You give it a **worker function** `fn(buf, len, blocksize)` that reads and writes the buffer, plus a **`cb(buf, result)`** that runs when the work is finished. Both run on the calling fiber before `ProcessCallback` returns. (`ProcessEvent` is the same but signals an event instead of calling `cb` — see below.)
   - `len` and `blocksize` are just two numbers passed straight through to your worker function for it to use as it likes (typically the element count and the element bit-width, 8/16/32/64). The call does not split or reinterpret the buffer for you.
-  - Your worker function returns an `int` or a `float`; that value arrives as the second argument of `cb(buf, result)`. If the work hits an error (e.g. an out-of-range index), `result` is `nil` — it never crashes your program.
-  - **To make it run on another core, keep the worker function simple:** it must only read/write the buffer you passed and do plain number math — **no** creating strings/arrays/objects and **no** calling other functions from inside it. Its first parameter must be the buffer and any others must be `int`. A function that follows these rules runs in parallel; any other function still works correctly but runs normally (in line), so you get the same result either way.
-  - **`cb` has no such restriction** — it is an ordinary function. Read the finished buffer, allocate, call anything.
-  - **To actually run work in parallel, start several calls at once** over *different* buffers. Each returns immediately, so the jobs run side by side. A single call processes one buffer; it does not split one buffer across cores.
-  - **`ProcessEvent(fn, buf, len, blocksize, eventId)`** delivers the result into an event instead of calling a callback. Start several jobs, each with its own event id, then wait for them all in one line with `Event.WaitFor([ids])` — it blocks until every job is done and returns the results as an array (see the example). Handy when you want to fan out and then continue once everything finishes.
+  - Your worker function returns an `int` or a `float`; that value arrives as the second argument of `cb(buf, result)`. If the worker function raises, the exception propagates from the call and `cb` is not called.
+  - Both `fn` and `cb` are ordinary functions: they may allocate and call anything.
+  - **`ProcessEvent(fn, buf, len, blocksize, eventId)`** delivers the result into an event instead of calling a callback. Give each job its own event id, then collect them all in one line with `Event.WaitFor([ids])`, which returns the results as an array (see the example).
 
 ```js
-// Process 4 buffers in parallel, then wait for all of them in one line.
+// Process 4 buffers, then collect all four results in one line.
 fn kernel(b:block, len:int, _bs:int): int {
     var sum = 0; var i = 0;
     while (i < len) { b[i] = (b[i] * 2 + 1) % 256; sum = sum + b[i]; i = i + 1; }
@@ -2404,25 +2339,24 @@ fn async Main() {
                 Buffer.Create(1024,1), Buffer.Create(1024,1)];
     let ids  = [Event.Create(), Event.Create(), Event.Create(), Event.Create()];
     for (let k = 0; k < 4; k++) { Buffer.ProcessEvent(kernel, bufs[k], 1024, 8, ids[k]); }
-    let checksums = Event.WaitFor(ids);   // blocks until all four events are set
+    let checksums = Event.WaitFor(ids);   // the four results, in order
 }
 ```
 
 ```js
-// Process 4 buffers in parallel, using a counter to tell when all are done.
+// Process 4 buffers, counting the callbacks.
 global done = 0;
 fn kernel(b:block, len:int, _bs:int): int {
     var sum = 0; var i = 0;
     while (i < len) { b[i] = (b[i] * 2 + 1) % 256; sum = sum + b[i]; i = i + 1; }
     return sum;               // delivered to cb as `result`
 }
-fn onDone(b:block, result:int) { done = done + 1; }   // called when a job finishes
+fn onDone(b:block, result:int) { done = done + 1; }   // called once per job
 
 fn async Main() {
     let bufs = [Buffer.Create(1024,1), Buffer.Create(1024,1),
                 Buffer.Create(1024,1), Buffer.Create(1024,1)];
     for (let k = 0; k < 4; k++) { Buffer.ProcessCallback(kernel, bufs[k], 1024, 8, onDone); }
-    while (done < 4) { Fiber.Sleep(1); }              // wait for all 4 callbacks
 }
 ```
 
@@ -2459,28 +2393,28 @@ Namespace: **`Class`**
 
 Type-level introspection, inheritance inspection, and dynamic reflection on user-defined classes.
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **InstanceOf** | `InstanceOf(inst:instance, cls:class) - bool` | `true` if instance was created from `class` or any base class. | ✓ |
-| **SubclassOf** | `SubclassOf(A:class, B:class) - bool` | `true` if `A` is `B` or `A` descends from `B`. Siblings (a shared parent) and same-named unrelated classes are **not** subclasses. | ✓ |
-| **IsClass** | `IsClass(value:any) - bool` | `true` if value is a class object. | ✓ |
-| **IsInstance** | `IsInstance(value:any) - bool` | `true` if value is a class instance. | ✓ |
-| **Of** | `Of(obj:instance\|class) - class\|nil` | Runtime class of an instance; identity for a class. The unambiguous "get the type" primitive. | — |
-| **GetBase** | `GetBase(obj:instance\|class) - class\|nil` | For a **class**, its immediate base (or nil). For an **instance**, its own class — use `Of` when you want the type unambiguously. | — |
-| **GetName** | `GetName(obj:instance\|class) - string` | Class name string, or nil for other types. | — |
-| **Name** | `Name(obj:instance\|class) - string` | Alias of `GetName`. Allocation-free (returns the existing class-name string). | — |
-| **Fields** | `Fields(inst:instance) - array\|nil` | Field name strings on an instance, inherited included. | — |
-| **InstanceMethods** | `InstanceMethods(cls:class) - array\|nil` | Instance method names declared on the class (not inherited). | — |
-| **StaticMethods** | `StaticMethods(cls:class) - array\|nil` | Static method names declared on the class (not inherited). | — |
-| **AllMethods** | `AllMethods(obj:instance\|class) - array\|nil` | Every resolved method name, inherited included (overrides appear once). | — |
-| **HasMethod** | `HasMethod(target:instance\|class, name:string) - bool` | `true` if `name` resolves to a method (inherited included). | — |
-| **GetMethod** | `GetMethod(target:instance\|class, name:string) - any` | Callable handle for method `name`: a bound method for an instance method, the raw function for a static; nil if absent or cross-context. | — |
-| **GetField** | `GetField(inst:instance, name:string) - any` | Value of the declared field `name` (inherited included), or nil. Methods/consts are not fields. | — |
-| **SetField** | `SetField(inst:instance, name:string, value:any) - bool` | Writes a declared field; returns `false` for an undeclared name or frozen instance. Never fabricates a field. | — |
-| **Invoke** | `Invoke(target:instance\|class, name:string, ...args) - any` | Dynamically calls method `name` on instance or class. | — |
-| **Instantiate** | `Instantiate(name:string) - instance\|nil` | New instance of the named global class **without** running its Constructor (fields get declared defaults). Nil for an unknown or non-class name. | — |
-| **Define** | `Define(name:string, fields:object) - class` | Build a class at runtime from `fields` (field name → default value) and return it. The class is **anonymous**: it is never bound to a global, so it cannot shadow a declared class, and two calls with the same `name` yield two distinct types (`name` is metadata for `GetName`). Instances get a real slot per field, are sealed exactly like a declared class's, and work with every `Class.*` function, `Json.Deserialize`. Each default is cloned, so instances never share one mutable value and later mutation of the object you passed cannot reach the template. Field order follows the object's insertion order. **The field set is final** — an instance is a single allocation sized from the field count, so a class can never gain a field afterwards. Raises `InvalidArguments` on a non-string name, a non-object `fields`, or more than 4096 fields. | — |
-| **New** | `New(target:class\|string, ...args) - instance\|nil` | New instance of a class (object or global name) **with** its Constructor run against `args`. Nil for an unknown/non-class target. | — |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **InstanceOf** | `InstanceOf(inst:instance, cls:class) - bool` | `true` if instance was created from `class` or any base class. |
+| **SubclassOf** | `SubclassOf(A:class, B:class) - bool` | `true` if `A` is `B` or `A` descends from `B`. Siblings (a shared parent) and same-named unrelated classes are **not** subclasses. |
+| **IsClass** | `IsClass(value:any) - bool` | `true` if value is a class object. |
+| **IsInstance** | `IsInstance(value:any) - bool` | `true` if value is a class instance. |
+| **Of** | `Of(obj:instance\|class) - class\|nil` | Runtime class of an instance; identity for a class. The unambiguous "get the type" primitive. |
+| **GetBase** | `GetBase(obj:instance\|class) - class\|nil` | For a **class**, its immediate base (or nil). For an **instance**, its own class — use `Of` when you want the type unambiguously. |
+| **GetName** | `GetName(obj:instance\|class) - string` | Class name string, or nil for other types. |
+| **Name** | `Name(obj:instance\|class) - string` | Alias of `GetName`. Allocation-free (returns the existing class-name string). |
+| **Fields** | `Fields(inst:instance) - array\|nil` | Field name strings on an instance, inherited included. |
+| **InstanceMethods** | `InstanceMethods(cls:class) - array\|nil` | Instance method names declared on the class (not inherited). |
+| **StaticMethods** | `StaticMethods(cls:class) - array\|nil` | Static method names declared on the class (not inherited). |
+| **AllMethods** | `AllMethods(obj:instance\|class) - array\|nil` | Every resolved method name, inherited included (overrides appear once). |
+| **HasMethod** | `HasMethod(target:instance\|class, name:string) - bool` | `true` if `name` resolves to a method (inherited included). |
+| **GetMethod** | `GetMethod(target:instance\|class, name:string) - any` | Callable handle for method `name`: a bound method for an instance method, the raw function for a static; nil if absent or cross-context. |
+| **GetField** | `GetField(inst:instance, name:string) - any` | Value of the declared field `name` (inherited included), or nil. Methods/consts are not fields. |
+| **SetField** | `SetField(inst:instance, name:string, value:any) - bool` | Writes a declared field; returns `false` for an undeclared name or frozen instance. Never fabricates a field. |
+| **Invoke** | `Invoke(target:instance\|class, name:string, ...args) - any` | Dynamically calls method `name` on instance or class. |
+| **Instantiate** | `Instantiate(name:string) - instance\|nil` | New instance of the named global class **without** running its Constructor (fields get declared defaults). Nil for an unknown or non-class name. |
+| **Define** | `Define(name:string, fields:object) - class` | Build a class at runtime from `fields` (field name → default value) and return it. The class is **anonymous**: it is never bound to a global, so it cannot shadow a declared class, and two calls with the same `name` yield two distinct types (`name` is metadata for `GetName`). Instances get a real slot per field, are sealed exactly like a declared class's, and work with every `Class.*` function, `Json.Deserialize`. Each default is cloned, so instances never share one mutable value and later mutation of the object you passed cannot reach the template. Field order follows the object's insertion order. **The field set is final** — an instance is a single allocation sized from the field count, so a class can never gain a field afterwards. Raises `InvalidArguments` on a non-string name, a non-object `fields`, or more than 4096 fields. |
+| **New** | `New(target:class\|string, ...args) - instance\|nil` | New instance of a class (object or global name) **with** its Constructor run against `args`. Nil for an unknown/non-class target. |
 
 ---
 
@@ -2690,33 +2624,33 @@ Namespace: **`Console`**
 
 Terminal I/O, color, and cursor control. Every read of stdin - these functions and `Stream.Stdin()` alike - goes through one buffer, so bytes one of them reads ahead are never lost to the other.
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **Clear** | `Clear() - nil` | Clear the entire terminal screen and move cursor to home (1,1). | — |
-| **ClearLine** | `ClearLine() - nil` | Erase the current line and move cursor to column 1. | — |
-| **Error** | `Error(...args:any) - nil` | Print the arguments, space-separated, to stdout after a `❌ ` marker, with a newline. | — |
-| **GetCursor** | `GetCursor() - object\|nil` | The cursor position as `{Cols, Rows}`, counted from 0. `nil` when stdin or stdout is not a terminal, or the terminal does not answer. | — |
-| **IsTTY** | `IsTTY() - bool` | `true` if stdout is a real terminal (not piped). | — |
-| **KeyPressed** | `KeyPressed() - bool` | `true` if a key is waiting (non-blocking), a byte stdin has already read ahead included. | — |
-| **Ok** | `Ok(...args:any) - nil` | Print the arguments, space-separated, to stdout after a `✅ ` marker, with a newline. | — |
-| **ReadChar** | `ReadChar() - char\|nil` | Read a single character from stdin (blocking); `nil` at end of input. | — |
-| **ReadFloat** | `ReadFloat() - float\|nil` | Read one line from stdin as a float; `nil` at end of input, or when the line is not one clean number (surrounding spaces allowed). The whole line is consumed. | — |
-| **ReadInt** | `ReadInt() - int\|nil` | Read one line from stdin as an integer; `nil` at end of input, or when the line is not one clean integer (surrounding spaces allowed) or overflows. The whole line is consumed. | — |
-| **ReadKey** | `ReadKey() - object` | Blocking read of one keypress. Returns `{Key:string, Char:char, IsSpecial:bool}`. `Key` is `"Up"`, `"Down"`, `"Left"`, `"Right"`, `"Home"`, `"End"`, `"PageUp"`, `"PageDown"`, `"Insert"`, `"Delete"`, `"Enter"`, `"Escape"`, `"Backspace"`, `"Tab"`, `"F1"`–`"F12"`, or a single printable character, and `""` at end of input. `IsSpecial` is `true` for arrows, function keys, and the navigation cluster. | — |
-| **ReadLine** | `ReadLine() - string` | Read a line from stdin (blocking). The line ends at `\n`, and a `\r` right before it is dropped - the rule `Stream.ReadLine` uses, so any other `\r` stays in the line. `nil` at end of input. | — |
-| **ReadPassword** | `ReadPassword() - string` | Read a line without echo, by the same rule as `ReadLine`; `""` at end of input. | — |
-| **RestoreCursor** | `RestoreCursor() - nil` | Restore previously saved cursor position. | — |
-| **SaveCursor** | `SaveCursor() - nil` | Save current cursor position. | — |
-| **SetBackground** | `SetBackground(color:int) - nil` | Set background color. Use the `Console.ConsoleColor.*` constants. | — |
-| **SetColor** | `SetColor(color:int) - nil` | Set foreground color. Use the `Console.ConsoleColor.*` constants. | — |
-| **SetCursor** | `SetCursor(row:int, col:int) - nil` | Move the cursor to `row`, `col`, both counted from 1 (a value below 1 counts as 1). | — |
-| **SetRaw** | `SetRaw(enable:bool) - nil` | Enable or disable terminal raw mode. When `true`: disables line buffering and echo so individual keypresses are available immediately without pressing Enter. Restore with `SetRaw(false)` before exit. Has no effect if not running on a TTY. | — |
-| **Size** | `Size() - array` | The terminal's size as `[cols, rows]`; `nil` when stdout is not a terminal. | — |
-| **TryReadChar** | `TryReadChar() - char\|nil` | Non-blocking: the waiting character, or `nil` when there is none. | — |
-| **Warn** | `Warn(...args:any) - nil` | Print the arguments, space-separated, to stdout after a `⚠️ ` marker, with a newline. | — |
-| **Write** | `Write(...args:any) - nil` | Print to stdout without trailing newline. | — |
-| **WriteLines** | `WriteLines(...args:any) - nil` | Print multiple values each on its own line. | — |
-| **WriteLine** | `WriteLine(...args:any) - nil` | Print to stdout with trailing newline. Output is buffered the way the C library buffers stdout - line by line on a terminal, in blocks to a file or pipe - and is flushed whenever the program waits, reads stdin, starts a process or reports an error; `Write` flushes at once, so a prompt shows. A built-in class's instance (a collection, `Random`, a `Weak` handle) prints as `str()` shows it, e.g. `<Stack[2]>`. | — |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **Clear** | `Clear() - nil` | Clear the entire terminal screen and move cursor to home (1,1). |
+| **ClearLine** | `ClearLine() - nil` | Erase the current line and move cursor to column 1. |
+| **Error** | `Error(...args:any) - nil` | Print the arguments, space-separated, to stdout after a `❌ ` marker, with a newline. |
+| **GetCursor** | `GetCursor() - object\|nil` | The cursor position as `{Cols, Rows}`, counted from 0. `nil` when stdin or stdout is not a terminal, or the terminal does not answer. |
+| **IsTTY** | `IsTTY() - bool` | `true` if stdout is a real terminal (not piped). |
+| **KeyPressed** | `KeyPressed() - bool` | `true` if a key is waiting (non-blocking), a byte stdin has already read ahead included. |
+| **Ok** | `Ok(...args:any) - nil` | Print the arguments, space-separated, to stdout after a `✅ ` marker, with a newline. |
+| **ReadChar** | `ReadChar() - char\|nil` | Read a single character from stdin (blocking); `nil` at end of input. |
+| **ReadFloat** | `ReadFloat() - float\|nil` | Read one line from stdin as a float; `nil` at end of input, or when the line is not one clean number (surrounding spaces allowed). The whole line is consumed. |
+| **ReadInt** | `ReadInt() - int\|nil` | Read one line from stdin as an integer; `nil` at end of input, or when the line is not one clean integer (surrounding spaces allowed) or overflows. The whole line is consumed. |
+| **ReadKey** | `ReadKey() - object` | Blocking read of one keypress. Returns `{Key:string, Char:char, IsSpecial:bool}`. `Key` is `"Up"`, `"Down"`, `"Left"`, `"Right"`, `"Home"`, `"End"`, `"PageUp"`, `"PageDown"`, `"Insert"`, `"Delete"`, `"Enter"`, `"Escape"`, `"Backspace"`, `"Tab"`, `"F1"`–`"F12"`, or a single printable character, and `""` at end of input. `IsSpecial` is `true` for arrows, function keys, and the navigation cluster. |
+| **ReadLine** | `ReadLine() - string` | Read a line from stdin (blocking). The line ends at `\n`, and a `\r` right before it is dropped - the rule `Stream.ReadLine` uses, so any other `\r` stays in the line. `nil` at end of input. |
+| **ReadPassword** | `ReadPassword() - string` | Read a line without echo, by the same rule as `ReadLine`; `""` at end of input. |
+| **RestoreCursor** | `RestoreCursor() - nil` | Restore previously saved cursor position. |
+| **SaveCursor** | `SaveCursor() - nil` | Save current cursor position. |
+| **SetBackground** | `SetBackground(color:int) - nil` | Set background color. Use the `Console.ConsoleColor.*` constants. |
+| **SetColor** | `SetColor(color:int) - nil` | Set foreground color. Use the `Console.ConsoleColor.*` constants. |
+| **SetCursor** | `SetCursor(row:int, col:int) - nil` | Move the cursor to `row`, `col`, both counted from 1 (a value below 1 counts as 1). |
+| **SetRaw** | `SetRaw(enable:bool) - nil` | Enable or disable terminal raw mode. When `true`: disables line buffering and echo so individual keypresses are available immediately without pressing Enter. Restore with `SetRaw(false)` before exit. Has no effect if not running on a TTY. |
+| **Size** | `Size() - array` | The terminal's size as `[cols, rows]`; `nil` when stdout is not a terminal. |
+| **TryReadChar** | `TryReadChar() - char\|nil` | Non-blocking: the waiting character, or `nil` when there is none. |
+| **Warn** | `Warn(...args:any) - nil` | Print the arguments, space-separated, to stdout after a `⚠️ ` marker, with a newline. |
+| **Write** | `Write(...args:any) - nil` | Print to stdout without trailing newline. |
+| **WriteLines** | `WriteLines(...args:any) - nil` | Print multiple values each on its own line. |
+| **WriteLine** | `WriteLine(...args:any) - nil` | Print to stdout with trailing newline. Output is buffered the way the C library buffers stdout - line by line on a terminal, in blocks to a file or pipe - and is flushed whenever the program waits, reads stdin, starts a process or reports an error; `Write` flushes at once, so a prompt shows. A built-in class's instance (a collection, `Random`, a `Weak` handle) prints as `str()` shows it, e.g. `<Stack[2]>`. |
 
 **ConsoleColor constants** - pass to `SetColor` / `SetBackground`; the value is the ANSI foreground code:
 
@@ -2737,33 +2671,33 @@ Namespace: **`Convert`**
 
 Type conversion and parsing with full range of integer widths.
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **ToBool** | `ToBool(v:int\|float\|bool\|char) - bool` | Convert numeric to bool. | ✓ |
-| **ToChar** | `ToChar(v:int\|float\|bool\|char) - char\|nil` | Convert numeric to char (Unicode codepoint); `nil` outside 0–0x10FFFF. | ✓ |
-| **ToFloat** | `ToFloat(v:int\|float\|bool\|char) - float` | Convert numeric to float. | ✓ |
-| **ToInt** | `ToInt(v:int\|float\|bool\|char) - int` | Convert numeric to int. | ✓ |
-| **ToInt8** | `ToInt8(v:int\|float\|bool\|char) - int` | Truncate to signed 8-bit, stored as int. | ✓ |
-| **ToInt16** | `ToInt16(v:int\|float\|bool\|char) - int` | Truncate to signed 16-bit, stored as int. | ✓ |
-| **ToInt32** | `ToInt32(v:int\|float\|bool\|char) - int` | Truncate to signed 32-bit, stored as int. | ✓ |
-| **ToInt64** | `ToInt64(v:int\|float\|bool\|char) - int` | Truncate to signed 64-bit, stored as int. | ✓ |
-| **ToUInt8** | `ToUInt8(v:int\|float\|bool\|char) - int` | Truncate to unsigned 8-bit, stored as int. | ✓ |
-| **ToUInt16** | `ToUInt16(v:int\|float\|bool\|char) - int` | Truncate to unsigned 16-bit, stored as int. | ✓ |
-| **ToUInt32** | `ToUInt32(v:int\|float\|bool\|char) - int` | Truncate to unsigned 32-bit, stored as int. | ✓ |
-| **ToUInt64** | `ToUInt64(v:int\|float\|bool\|char) - int` | Truncate to unsigned 64-bit, stored as int. | ✓ |
-| **ToString** | `ToString(v:int\|float\|bool\|char\|string) - string` | Precise, round-trippable string form (floats via `%.17g`). Chars/bools render as their numeric value (`ToString('A')` → `"65"`); use `str()` for the short display form. | ✓ owned¹ |
-| **ToRadixString** | `ToRadixString(n:int, base:int) - string` | `n` written in an explicit base 2–36 (lowercase digits, `-` for negatives). Raises `InvalidArguments` if base is out of range. Inverse of `ParseRadix`. | ✓ owned¹ |
-| **ParseBool** | `ParseBool(s:string) - bool\|nil` | Parse `"true"`/`"false"` (case-insensitive) or `"1"`/`"0"`. **Returns `nil`** on anything else - never raises. | ✓ |
-| **ParseChar** | `ParseChar(s:string) - char\|nil` | Parse a one-character string to a char. `nil` if empty, multi-character, or not valid UTF-8. | ✓ |
-| **ParseFloat** | `ParseFloat(s:string) - float\|nil` | Parse a decimal/exponent string. **Returns `nil`** on failure - never raises. (Accepts `inf`/`nan` and hex floats via C `strtod`.) | ✓ |
-| **ParseInt** | `ParseInt(s:string) - int\|nil` | Parse a signed integer (optional sign, `0x`/`0b`/`0o` prefix, surrounding whitespace). Full `Math.Int64Min…Math.Int64Max` range. **Returns `nil`** on failure - never raises. | ✓ |
-| **ParseUInt** | `ParseUInt(s:string) - int\|nil` | Parse a non-negative integer (prefixes allowed) that fits the signed 64-bit slot. **Returns `nil`** on failure - never raises. | ✓ |
-| **ParseRadix** | `ParseRadix(s:string, base:int) - int\|nil` | Parse `s` in an explicit base 2–36; no `0x`/`0b`/`0o` prefix is applied (so `"FF"` with base 16 is 255). `nil` on malformed input or out-of-range base. | ✓ |
-| **TryParseInt** | `TryParseInt(x:any) - int\|nil` | Coerce **any** value to int: numbers pass through, strings are parsed, anything else is `nil`. Returns the value or `nil`. | ✓ |
-| **TryParseUInt** | `TryParseUInt(x:any) - int\|nil` | As `TryParseInt`, rejecting negatives. Returns the value or `nil`. | ✓ |
-| **TryParseFloat** | `TryParseFloat(x:any) - float\|nil` | Coerce any value to float. Returns the value or `nil`. | ✓ |
-| **TryParseBool** | `TryParseBool(s:string) - bool` | **Success predicate**: `true` if `s` parses as a bool (see `ParseBool`), else `false`. Use `ParseBool` to recover the value. | ✓ |
-| **TryParseChar** | `TryParseChar(s:string) - bool` | **Success predicate**: `true` if `s` is exactly one valid character, else `false`. Use `ParseChar` to recover the value. | ✓ |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **ToBool** | `ToBool(v:int\|float\|bool\|char) - bool` | Convert numeric to bool. |
+| **ToChar** | `ToChar(v:int\|float\|bool\|char) - char\|nil` | Convert numeric to char (Unicode codepoint); `nil` outside 0–0x10FFFF. |
+| **ToFloat** | `ToFloat(v:int\|float\|bool\|char) - float` | Convert numeric to float. |
+| **ToInt** | `ToInt(v:int\|float\|bool\|char) - int` | Convert numeric to int. |
+| **ToInt8** | `ToInt8(v:int\|float\|bool\|char) - int` | Truncate to signed 8-bit, stored as int. |
+| **ToInt16** | `ToInt16(v:int\|float\|bool\|char) - int` | Truncate to signed 16-bit, stored as int. |
+| **ToInt32** | `ToInt32(v:int\|float\|bool\|char) - int` | Truncate to signed 32-bit, stored as int. |
+| **ToInt64** | `ToInt64(v:int\|float\|bool\|char) - int` | Truncate to signed 64-bit, stored as int. |
+| **ToUInt8** | `ToUInt8(v:int\|float\|bool\|char) - int` | Truncate to unsigned 8-bit, stored as int. |
+| **ToUInt16** | `ToUInt16(v:int\|float\|bool\|char) - int` | Truncate to unsigned 16-bit, stored as int. |
+| **ToUInt32** | `ToUInt32(v:int\|float\|bool\|char) - int` | Truncate to unsigned 32-bit, stored as int. |
+| **ToUInt64** | `ToUInt64(v:int\|float\|bool\|char) - int` | Truncate to unsigned 64-bit, stored as int. |
+| **ToString** | `ToString(v:int\|float\|bool\|char\|string) - string` | Precise, round-trippable string form (floats via `%.17g`). Chars/bools render as their numeric value (`ToString('A')` → `"65"`); use `str()` for the short display form. |
+| **ToRadixString** | `ToRadixString(n:int, base:int) - string` | `n` written in an explicit base 2–36 (lowercase digits, `-` for negatives). Raises `InvalidArguments` if base is out of range. Inverse of `ParseRadix`. |
+| **ParseBool** | `ParseBool(s:string) - bool\|nil` | Parse `"true"`/`"false"` (case-insensitive) or `"1"`/`"0"`. **Returns `nil`** on anything else - never raises. |
+| **ParseChar** | `ParseChar(s:string) - char\|nil` | Parse a one-character string to a char. `nil` if empty, multi-character, or not valid UTF-8. |
+| **ParseFloat** | `ParseFloat(s:string) - float\|nil` | Parse a decimal/exponent string. **Returns `nil`** on failure - never raises. (Accepts `inf`/`nan` and hex floats via C `strtod`.) |
+| **ParseInt** | `ParseInt(s:string) - int\|nil` | Parse a signed integer (optional sign, `0x`/`0b`/`0o` prefix, surrounding whitespace). Full `Math.Int64Min…Math.Int64Max` range. **Returns `nil`** on failure - never raises. |
+| **ParseUInt** | `ParseUInt(s:string) - int\|nil` | Parse a non-negative integer (prefixes allowed) that fits the signed 64-bit slot. **Returns `nil`** on failure - never raises. |
+| **ParseRadix** | `ParseRadix(s:string, base:int) - int\|nil` | Parse `s` in an explicit base 2–36; no `0x`/`0b`/`0o` prefix is applied (so `"FF"` with base 16 is 255). `nil` on malformed input or out-of-range base. |
+| **TryParseInt** | `TryParseInt(x:any) - int\|nil` | Coerce **any** value to int: numbers pass through, strings are parsed, anything else is `nil`. Returns the value or `nil`. |
+| **TryParseUInt** | `TryParseUInt(x:any) - int\|nil` | As `TryParseInt`, rejecting negatives. Returns the value or `nil`. |
+| **TryParseFloat** | `TryParseFloat(x:any) - float\|nil` | Coerce any value to float. Returns the value or `nil`. |
+| **TryParseBool** | `TryParseBool(s:string) - bool` | **Success predicate**: `true` if `s` parses as a bool (see `ParseBool`), else `false`. Use `ParseBool` to recover the value. |
+| **TryParseChar** | `TryParseChar(s:string) - bool` | **Success predicate**: `true` if `s` is exactly one valid character, else `false`. Use `ParseChar` to recover the value. |
 
 > **Numeric range constants** (`Int32Max`, `FloatEpsilon`, …) live in the `Math` module, alongside `Math.PI` and `Math.NaN`.
 
@@ -2773,47 +2707,47 @@ Type conversion and parsing with full range of integer widths.
 
 Namespace: **`Char`**
 
-Character classification and conversion. All functions operate on the full 32-bit Unicode codepoint stored inside a `char` value. Classification functions are Unicode-aware - they recognise letters, digits, and whitespace across all major scripts, not just ASCII (see per-function notes below). 18 of the 20 functions run at native speed inside JIT functions (see [R11](#r11---jit-compilation)).
+Character classification and conversion. All functions operate on the full 32-bit Unicode codepoint stored inside a `char` value. Classification functions are Unicode-aware - they recognise letters, digits, and whitespace across all major scripts, not just ASCII (see per-function notes below).
 
 #### Classification - `char - bool`
 
-| Function | Signature | Unicode-aware | Description | JIT |
-| ---------- | ----------- | :-----------: | ------------- | --- |
-| **IsAlpha** | `IsAlpha(c:char) - bool` | ✓ | Letter in any major script (Latin, Greek, Cyrillic, Arabic, CJK, Hangul, …). | ✓ |
-| **IsDigit** | `IsDigit(c:char) - bool` | ✓ | Decimal digit (Unicode Nd category): ASCII 0–9 and script-native digits (Arabic-Indic, Devanagari, Thai, …). | ✓ |
-| **IsAlNum** | `IsAlNum(c:char) - bool` | ✓ | Letter or decimal digit (Unicode-aware for both). | ✓ |
-| **IsUpper** | `IsUpper(c:char) - bool` | ✓ | Uppercase letter (Latin, Greek, Cyrillic, Armenian, Georgian, Fullwidth, …). | ✓ |
-| **IsLower** | `IsLower(c:char) - bool` | ✓ | Lowercase letter (same script coverage as `IsUpper`). | ✓ |
-| **IsCased** | `IsCased(c:char) - bool` | ✓ | Has an upper/lower case distinction - equivalent to `IsUpper(c) \|\| IsLower(c)`. | ✓ |
-| **IsSpace** | `IsSpace(c:char) - bool` | ✓ | Whitespace: ASCII space/tab/newlines plus Unicode spaces (En Space, Em Space, No-Break Space, …). | ✓ |
-| **IsNewline** | `IsNewline(c:char) - bool` | ✓ | Line-ending character: LF `\n`, CR `\r`, VT, FF, NEL U+0085, Line Separator U+2028, Paragraph Separator U+2029. | ✓ |
-| **IsAscii** | `IsAscii(c:char) - bool` | - | Codepoint is in the ASCII range (U+0000–U+007F). | ✓ |
-| **IsPunct** | `IsPunct(c:char) - bool` | - | ASCII punctuation only (`. , ! ? " ' ; : - ( ) [ ] { } …`). | ✓ |
-| **IsXDigit** | `IsXDigit(c:char) - bool` | - | Hexadecimal digit: 0–9, A–F, a–f (ASCII only - hex is an ASCII concept). | ✓ |
-| **IsPrint** | `IsPrint(c:char) - bool` | ~ | Printable: U+0020–U+007E plus codepoints above U+009F. | ✓ |
-| **IsControl** | `IsControl(c:char) - bool` | ~ | C0 and C1 control characters: codepoint < U+0020 or U+007F–U+009F. | ✓ |
+| Function | Signature | Unicode-aware | Description |
+| ---------- | ----------- | :-----------: | ------------- |
+| **IsAlpha** | `IsAlpha(c:char) - bool` | ✓ | Letter in any major script (Latin, Greek, Cyrillic, Arabic, CJK, Hangul, …). |
+| **IsDigit** | `IsDigit(c:char) - bool` | ✓ | Decimal digit (Unicode Nd category): ASCII 0–9 and script-native digits (Arabic-Indic, Devanagari, Thai, …). |
+| **IsAlNum** | `IsAlNum(c:char) - bool` | ✓ | Letter or decimal digit (Unicode-aware for both). |
+| **IsUpper** | `IsUpper(c:char) - bool` | ✓ | Uppercase letter (Latin, Greek, Cyrillic, Armenian, Georgian, Fullwidth, …). |
+| **IsLower** | `IsLower(c:char) - bool` | ✓ | Lowercase letter (same script coverage as `IsUpper`). |
+| **IsCased** | `IsCased(c:char) - bool` | ✓ | Has an upper/lower case distinction - equivalent to `IsUpper(c) \|\| IsLower(c)`. |
+| **IsSpace** | `IsSpace(c:char) - bool` | ✓ | Whitespace: ASCII space/tab/newlines plus Unicode spaces (En Space, Em Space, No-Break Space, …). |
+| **IsNewline** | `IsNewline(c:char) - bool` | ✓ | Line-ending character: LF `\n`, CR `\r`, VT, FF, NEL U+0085, Line Separator U+2028, Paragraph Separator U+2029. |
+| **IsAscii** | `IsAscii(c:char) - bool` | - | Codepoint is in the ASCII range (U+0000–U+007F). |
+| **IsPunct** | `IsPunct(c:char) - bool` | - | ASCII punctuation only (`. , ! ? " ' ; : - ( ) [ ] { } …`). |
+| **IsXDigit** | `IsXDigit(c:char) - bool` | - | Hexadecimal digit: 0–9, A–F, a–f (ASCII only - hex is an ASCII concept). |
+| **IsPrint** | `IsPrint(c:char) - bool` | ~ | Printable: U+0020–U+007E plus codepoints above U+009F. |
+| **IsControl** | `IsControl(c:char) - bool` | ~ | C0 and C1 control characters: codepoint < U+0020 or U+007F–U+009F. |
 
 #### Conversion - `char - char`
 
-| Function | Signature | Unicode-aware | Description | JIT |
-| ---------- | ----------- | :-----------: | ------------- | --- |
-| **ToUpper** | `ToUpper(c:char) - char` | ✓ | Uppercase mapping; non-letters returned unchanged. | ✓ |
-| **ToLower** | `ToLower(c:char) - char` | ✓ | Lowercase mapping; non-letters returned unchanged. | ✓ |
-| **SwapCase** | `SwapCase(c:char) - char` | ✓ | Upper-lower, lower-upper, all other characters unchanged. | ✓ |
+| Function | Signature | Unicode-aware | Description |
+| ---------- | ----------- | :-----------: | ------------- |
+| **ToUpper** | `ToUpper(c:char) - char` | ✓ | Uppercase mapping; non-letters returned unchanged. |
+| **ToLower** | `ToLower(c:char) - char` | ✓ | Lowercase mapping; non-letters returned unchanged. |
+| **SwapCase** | `SwapCase(c:char) - char` | ✓ | Upper-lower, lower-upper, all other characters unchanged. |
 
 #### Numeric and UTF-8 helpers - `char - int`
 
-| Function | Signature | Description | JIT |
-| ---------- | ----------- | ------------- | --- |
-| **DigitValue** | `DigitValue(c:char) - int` | Decimal value of a Unicode digit (0–9), or **-1** if the character is not a digit. Works for any Nd script block (Arabic-Indic `'٣'` - 3, Devanagari `'९'` - 9, …). | ✓ |
-| **Utf8Len** | `Utf8Len(c:char) - int` | Number of UTF-8 bytes needed to encode the codepoint: 1 (ASCII), 2 (U+0080–U+07FF), 3 (U+0800–U+FFFF), 4 (U+10000+). | ✓ |
+| Function | Signature | Description |
+| ---------- | ----------- | ------------- |
+| **DigitValue** | `DigitValue(c:char) - int` | Decimal value of a Unicode digit (0–9), or **-1** if the character is not a digit. Works for any Nd script block (Arabic-Indic `'٣'` - 3, Devanagari `'९'` - 9, …). |
+| **Utf8Len** | `Utf8Len(c:char) - int` | Number of UTF-8 bytes needed to encode the codepoint: 1 (ASCII), 2 (U+0080–U+07FF), 3 (U+0800–U+FFFF), 4 (U+10000+). |
 
 #### Codepoint accessors
 
-| Function | Signature | Description | JIT |
-| ---------- | ----------- | ------------- | --- |
-| **Code** | `Code(c:char) - int` | Raw Unicode codepoint as an integer (`'A'` - 65, `'中'` - 0x4E2D). | ✓ |
-| **FromInt** | `FromInt(n:int) - char` | An integer code point as a `char`. Outside 0–0x10FFFF it gives U+FFFD, the replacement character; `Convert.ToChar` returns `nil` there instead. | ✓ |
+| Function | Signature | Description |
+| ---------- | ----------- | ------------- |
+| **Code** | `Code(c:char) - int` | Raw Unicode codepoint as an integer (`'A'` - 65, `'中'` - 0x4E2D). |
+| **FromInt** | `FromInt(n:int) - char` | An integer code point as a `char`. Outside 0–0x10FFFF it gives U+FFFD, the replacement character; `Convert.ToChar` returns `nil` there instead. |
 
 ```flaris
 // Unicode-aware classification
@@ -2835,7 +2769,6 @@ Char.Utf8Len('ä')              // 2
 Char.Utf8Len('中')             // 3
 Char.Utf8Len(Char.FromInt(0x1F600))  // 4
 
-// Char calls run natively inside JIT functions
 fn count_letters(s: string, n: int): int {
     let count: int = 0;
     for (let i: int = 0; i < n; i++) {
@@ -2866,23 +2799,23 @@ Namespace: **`Crypto`**
 
 Authenticated encryption (XChaCha20-Poly1305), Ed25519 signatures, X25519 key exchange, Argon2id password hashing, HMAC, and a CSPRNG. Public keys and signatures are hex strings.
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **Argon2** | `Argon2(password:string\|block, salt:string\|block, iterations?:int, memKiB?:int) - string` | Argon2id password hash (64-hex). `salt` >= 8 bytes (16 recommended); `iterations` 1-1024, default 3; `memKiB` memory cost in KiB, 8-1048576 (1 GiB), default 65536 (64 MiB). A value outside those ranges raises `InvalidArguments`. | — |
-| **ChaCha20** | `ChaCha20(key:string\|block, nonce:string\|block, counter:int, data:string\|block) - block` | The raw ChaCha20 stream cipher: XOR `data` with the keystream under the 32-byte `key`, starting at block `counter`, and return the result as a block; the same call encrypts and decrypts. An 8-byte `nonce` selects the original variant with a 64-bit counter, a 12-byte `nonce` the IETF (RFC 8439) one with a 32-bit counter. No authentication - pair it with `Poly1305`. For ordinary encryption use `Encrypt`, which does both and picks the nonce. Raises on any other key or nonce length, a negative counter, or more than 256 MB. | ✓ owned¹ |
-| **ConstantTimeEquals** | `ConstantTimeEquals(a:string\|block, b:string\|block) - bool` | Compare two byte sequences in constant time (no early exit). Use instead of `==` when verifying MACs, signatures, or tokens so equality checks don't leak timing. Only length inequality returns early. | ✓ |
-| **Decrypt** | `Decrypt(cipher:string\|block, cipherLen:int, key:string\|block, nonce:string\|block, tag:string) - object` | Decrypt `cipherLen` bytes of XChaCha20-Poly1305 `cipher` with the 32-byte `key`, 24-byte `nonce`, and hex `tag` returned by `Encrypt`. Returns `{Ok:bool, Plain:block}`. On authentication failure `Ok` is `false` and `Plain` is zeroed - always check `Ok` before using `Plain`. | — |
-| **Ed25519KeyPair** | `Ed25519KeyPair() - object` | Generate an Ed25519 (RFC 8032, SHA-512) signing key pair, interoperable with OpenSSH, libsodium and JWT `EdDSA`. The secret key is the 32-byte seed followed by the public key. Keys and signatures made before 1.0.5 used a different hash and do not verify against these. Returns `{PublicKey:string(64 hex), SecretKey:string(128 hex)}`. | — |
-| **Ed25519Sign** | `Ed25519Sign(secretKey:string, message:string\|block) - string` | Sign `message` with a hex secret key; returns a 128-hex signature. | ✓ owned¹ |
-| **Ed25519Verify** | `Ed25519Verify(signature:string, publicKey:string, message:string\|block) - bool` | Verify a hex signature against a hex public key and message. | ✓ |
-| **Encrypt** | `Encrypt(data:string\|block, dataLen:int, key:string\|block) - object` | Encrypt `dataLen` bytes of `data` with XChaCha20-Poly1305 under a 32-byte `key`. A fresh 24-byte nonce is generated per call (never supply your own). Returns `{Ok:bool, Cipher:block, Nonce:block, Tag:string(32 hex)}`. Max 256 MB. | — |
-| **HmacSha1** | `HmacSha1(key:string\|block, data:string\|block, raw?:bool) - string\|block` | Compute HMAC-SHA1 (40-hex; with `raw` true the 20 bytes as a block). Legacy/interop: TOTP/HOTP 2FA, OAuth1, AWS SigV2. | ✓ owned¹ |
-| **HmacSha256** | `HmacSha256(key:string\|block, data:string\|block, raw?:bool) - string\|block` | Compute HMAC-SHA256 (64-hex; with `raw` true the 32 bytes as a block). | ✓ owned¹ |
-| **HmacSha512** | `HmacSha512(key:string\|block, data:string\|block, raw?:bool) - string\|block` | Compute HMAC-SHA512 (128-hex; with `raw` true the 64 bytes as a block). E.g. JWT HS512. | ✓ owned¹ |
-| **Poly1305** | `Poly1305(key:string\|block, data:string\|block) - block` | The Poly1305 one-time authenticator (RFC 8439): a 16-byte tag over `data` under the 32-byte `key`. The key must never authenticate two messages - protocols derive it per message from `ChaCha20`. Compare tags with `ConstantTimeEquals`. | ✓ owned¹ |
-| **RandomBytes** | `RandomBytes(count:int) - block` | Generate `count` cryptographically random bytes (CSPRNG). Raises if `count` is not in `1..67108864`. | ✓ owned¹ |
-| **X25519KeyPair** | `X25519KeyPair() - object` | Generate an X25519 key-exchange key pair. Returns `{PublicKey:string(64 hex), SecretKey:string(64 hex)}`. | — |
-| **X25519Shared** | `X25519Shared(secretKey:string, peerPublicKey:string) - string` | X25519 ECDH; returns the 64-hex raw shared secret. Hash it (e.g. `Hash.Blake2b`) before using it as a key. | ✓ owned¹ |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **Argon2** | `Argon2(password:string\|block, salt:string\|block, iterations?:int, memKiB?:int) - string` | Argon2id password hash (64-hex). `salt` >= 8 bytes (16 recommended); `iterations` 1-1024, default 3; `memKiB` memory cost in KiB, 8-1048576 (1 GiB), default 65536 (64 MiB). A value outside those ranges raises `InvalidArguments`. |
+| **ChaCha20** | `ChaCha20(key:string\|block, nonce:string\|block, counter:int, data:string\|block) - block` | The raw ChaCha20 stream cipher: XOR `data` with the keystream under the 32-byte `key`, starting at block `counter`, and return the result as a block; the same call encrypts and decrypts. An 8-byte `nonce` selects the original variant with a 64-bit counter, a 12-byte `nonce` the IETF (RFC 8439) one with a 32-bit counter. No authentication - pair it with `Poly1305`. For ordinary encryption use `Encrypt`, which does both and picks the nonce. Raises on any other key or nonce length, a negative counter, or more than 256 MB. |
+| **ConstantTimeEquals** | `ConstantTimeEquals(a:string\|block, b:string\|block) - bool` | Compare two byte sequences in constant time (no early exit). Use instead of `==` when verifying MACs, signatures, or tokens so equality checks don't leak timing. Only length inequality returns early. |
+| **Decrypt** | `Decrypt(cipher:string\|block, cipherLen:int, key:string\|block, nonce:string\|block, tag:string) - object` | Decrypt `cipherLen` bytes of XChaCha20-Poly1305 `cipher` with the 32-byte `key`, 24-byte `nonce`, and hex `tag` returned by `Encrypt`. Returns `{Ok:bool, Plain:block}`. On authentication failure `Ok` is `false` and `Plain` is zeroed - always check `Ok` before using `Plain`. |
+| **Ed25519KeyPair** | `Ed25519KeyPair() - object` | Generate an Ed25519 (RFC 8032, SHA-512) signing key pair, interoperable with OpenSSH, libsodium and JWT `EdDSA`. The secret key is the 32-byte seed followed by the public key. Keys and signatures made before 1.0.5 used a different hash and do not verify against these. Returns `{PublicKey:string(64 hex), SecretKey:string(128 hex)}`. |
+| **Ed25519Sign** | `Ed25519Sign(secretKey:string, message:string\|block) - string` | Sign `message` with a hex secret key; returns a 128-hex signature. |
+| **Ed25519Verify** | `Ed25519Verify(signature:string, publicKey:string, message:string\|block) - bool` | Verify a hex signature against a hex public key and message. A small-order public key never verifies. Such a key has no secret behind it, and one signature would match every message. |
+| **Encrypt** | `Encrypt(data:string\|block, dataLen:int, key:string\|block) - object` | Encrypt `dataLen` bytes of `data` with XChaCha20-Poly1305 under a 32-byte `key`. A fresh 24-byte nonce is generated per call (never supply your own). Returns `{Ok:bool, Cipher:block, Nonce:block, Tag:string(32 hex)}`. Max 256 MB. |
+| **HmacSha1** | `HmacSha1(key:string\|block, data:string\|block, raw?:bool) - string\|block` | Compute HMAC-SHA1 (40-hex; with `raw` true the 20 bytes as a block). Legacy/interop: TOTP/HOTP 2FA, OAuth1, AWS SigV2. |
+| **HmacSha256** | `HmacSha256(key:string\|block, data:string\|block, raw?:bool) - string\|block` | Compute HMAC-SHA256 (64-hex; with `raw` true the 32 bytes as a block). |
+| **HmacSha512** | `HmacSha512(key:string\|block, data:string\|block, raw?:bool) - string\|block` | Compute HMAC-SHA512 (128-hex; with `raw` true the 64 bytes as a block). E.g. JWT HS512. |
+| **Poly1305** | `Poly1305(key:string\|block, data:string\|block) - block` | The Poly1305 one-time authenticator (RFC 8439): a 16-byte tag over `data` under the 32-byte `key`. The key must never authenticate two messages - protocols derive it per message from `ChaCha20`. Compare tags with `ConstantTimeEquals`. |
+| **RandomBytes** | `RandomBytes(count:int) - block` | Generate `count` cryptographically random bytes (CSPRNG). Raises if `count` is not in `1..67108864`. |
+| **X25519KeyPair** | `X25519KeyPair() - object` | Generate an X25519 key-exchange key pair. Returns `{PublicKey:string(64 hex), SecretKey:string(64 hex)}`. |
+| **X25519Shared** | `X25519Shared(secretKey:string, peerPublicKey:string) - string` | X25519 ECDH; returns the 64-hex raw shared secret. Hash it (e.g. `Hash.Blake2b`) before using it as a key. |
 
 ---
 
@@ -2892,18 +2825,18 @@ Namespace: **`Debug`**
 
 Runtime introspection and assertion tools. Available in all builds; overhead is negligible for non-tracing calls.
 
-| Function | Signature | Description | JIT |
-| ---------- | ----------- | ------------- | --- |
-| **Assert** | `Assert(left:any, right:any, ?message:any) - bool` | Verify `left == right`. On mismatch prints both values (plus optional `message`) and a stack trace, then **ends the program** - not a catchable raise. Inside a host application it raises instead, so the host keeps running. Returns `true` when it holds. | — |
-| **AssertTrue** | `AssertTrue(condition:any, ?message:any) - bool` | Verify `condition` is truthy. On failure prints it (plus optional `message`) and a stack trace, then **ends the program**. Inside a host application it raises instead, so the host keeps running. Returns `true` when it holds. | — |
-| **GuardAddress** | `GuardAddress(addr:int)` | Installs an allocator watchpoint that traps when `addr` is touched. Requires `--unsafe`. An editor arms the same watch with a data breakpoint at an address (see *Editor Debugging*). | — |
-| **Heap** | `Heap()` | Prints the live objects grouped by type, an instance by its class (`[Point]`), largest first: their count, the bytes they take in the object pool, and the heap bytes they own (string text, array slots, block bytes, object tables, fiber stacks). The heading line totals them beside the whole VM heap, which also holds code and closures. Objects already dropped are released first, so only live ones are counted. | — |
-| **Here** | `Here(?label:string)` | Prints the current file, line, and function name to stdout (with an optional `label`). | — |
-| **Pool** | `Pool()` | Prints allocator statistics and a per-slab dump. Requires `--unsafe` (the dump shows heap addresses). | — |
-| **Refs** | `Refs(value:any) - int` | Returns `value`'s external reference count (`-1` for tagged immediates, which have none). | — |
-| **Stack** | `Stack()` | Prints the values on the current operand stack to stdout, top first. | — |
-| **StackPtr** | `StackPtr() - int` | Returns the current operand-stack depth. | — |
-| **Value** | `Value(v:any)` | Prints a detailed internal representation of a value. Requires `--unsafe` (the dump shows heap addresses). | — |
+| Function | Signature | Description |
+| ---------- | ----------- | ------------- |
+| **Assert** | `Assert(left:any, right:any, ?message:any) - bool` | Verify `left == right`. On mismatch prints both values (plus optional `message`) and a stack trace, then **ends the program** - not a catchable raise. Inside a host application it raises instead, so the host keeps running. Returns `true` when it holds. |
+| **AssertTrue** | `AssertTrue(condition:any, ?message:any) - bool` | Verify `condition` is truthy. On failure prints it (plus optional `message`) and a stack trace, then **ends the program**. Inside a host application it raises instead, so the host keeps running. Returns `true` when it holds. |
+| **GuardAddress** | `GuardAddress(addr:int)` | Installs an allocator watchpoint that traps when `addr` is touched. Requires `--unsafe`. An editor arms the same watch with a data breakpoint at an address (see *Editor Debugging*). |
+| **Heap** | `Heap()` | Prints the live objects grouped by type, an instance by its class (`[Point]`), largest first: their count, the bytes they take in the object pool, and the heap bytes they own (string text, array slots, block bytes, object tables, fiber stacks). The heading line totals them beside the whole VM heap, which also holds code and closures. Objects already dropped are released first, so only live ones are counted. |
+| **Here** | `Here(?label:string)` | Prints the current file, line, and function name to stdout (with an optional `label`). |
+| **Pool** | `Pool()` | Prints allocator statistics and a per-slab dump. Requires `--unsafe` (the dump shows heap addresses). |
+| **Refs** | `Refs(value:any) - int` | Returns `value`'s external reference count (`-1` for tagged immediates, which have none). |
+| **Stack** | `Stack()` | Prints the values on the current operand stack to stdout, top first. |
+| **StackPtr** | `StackPtr() - int` | Returns the current operand-stack depth. |
+| **Value** | `Value(v:any)` | Prints a detailed internal representation of a value. Requires `--unsafe` (the dump shows heap addresses). |
 
 ---
 
@@ -2913,21 +2846,21 @@ Namespace: **`Directory`**
 
 Filesystem directory operations.
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **Copy** | `Copy(src:string, dst:string) - bool` | Recursively copy directory `src` into `dst` (created if missing; existing `dst` is merged into). Symlinks are copied as links, never dereferenced; directory permission bits are applied once a directory's entries are in, so a read-only source copies. `false` if `src` is not a directory, `dst` is `src` or lies inside it, or any entry could not be copied. | — |
-| **Create** | `Create(path:string) - bool` | Create directory at `path`. Returns `false` if already exists. | — |
-| **CreateTemp** | `CreateTemp(prefix?:string) - string` | Atomically create a uniquely-named directory in the system temp dir and return its path (`mkdtemp`). Optional name prefix (default `"flaris"`) must not contain path separators. Not auto-removed - pair with `DeleteAll`. `nil` on failure. | — |
-| **Delete** | `Delete(path:string) - bool` | Delete directory (must be empty). | — |
-| **DeleteAll** | `DeleteAll(path:string) - bool` | Recursively delete a directory and everything under it (`rm -rf`). Symlinks are removed as links, never followed out of the tree. Refuses an empty path and the filesystem root in any spelling (`/`, `/.`, `//`, `/../`, a bare drive root). `true` only if every entry was removed. | — |
-| **Ensure** | `Ensure(path:string) - bool` | Create directory (and parents) if not exists; no-op if exists. `true` when `path` is a directory afterwards, `false` otherwise (empty path, a file in the way, no permission). | — |
-| **Exists** | `Exists(path:string) - bool` | `true` if path exists and is a directory. | — |
-| **GetModifiedTime** | `GetModifiedTime(path:string) - int\|nil` | Returns Unix timestamp of last modification; `nil` if the path is not a directory. | — |
-| **Glob** | `Glob(pattern:string, followSymlinks?:bool) - array` | Recursive glob: each `/`-separated segment supports `*`, `?`, and `[set]`; a bare `**` segment matches zero or more directory levels (`"src/**/*.fls"`). A segment without wildcards, `.` and `..` included, is a plain path component (`"../src/*.fls"`), and the results keep the pattern's spelling. Returns matching paths (files and directories) relative to the current directory (or absolute if the pattern is). Case-sensitive; wildcards do not match a leading `.` (name the dot explicitly). Depth capped at 64. `followSymlinks` defaults to `true`; pass `false` to keep `**` from descending through symlinked directories (POSIX). Explicitly named path components are always followed - only `**` wildcard descent is affected. | — |
-| **List** | `List(path:string) - array` | Returns array of all entry names (files + dirs) in `path`. | — |
-| **Move** | `Move(src:string, dst:string) - bool` | Rename a directory (atomic within one filesystem; fails across filesystems with no copy+delete fallback). | — |
-| **ListDirs** | `ListDirs(path:string) - array` | Returns array of subdirectory names only (symlinks to directories included). | — |
-| **ListFiles** | `ListFiles(path:string, filters?:string) - array` | Returns array of immediate **non-directory** entry names (the complement of `ListDirs`; symlinks are followed and a broken one is left out; use `List` for every entry regardless of kind). Optionally filtered by a comma-separated glob list (`"*.txt, *.md"` - full `*`/`?`/`[set]` wildcards, case-insensitive, spaces around each pattern ignored). Empty array if the directory can't be opened. Non-recursive. | — |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **Copy** | `Copy(src:string, dst:string) - bool` | Recursively copy directory `src` into `dst` (created if missing; existing `dst` is merged into). Symlinks are copied as links, never dereferenced; directory permission bits are applied once a directory's entries are in, so a read-only source copies. `false` if `src` is not a directory, `dst` is `src` or lies inside it, or any entry could not be copied. |
+| **Create** | `Create(path:string) - bool` | Create directory at `path`. Returns `false` if already exists. |
+| **CreateTemp** | `CreateTemp(prefix?:string) - string` | Atomically create a uniquely-named directory in the system temp dir and return its path (`mkdtemp`). Optional name prefix (default `"flaris"`) must not contain path separators. Not auto-removed - pair with `DeleteAll`. `nil` on failure. |
+| **Delete** | `Delete(path:string) - bool` | Delete directory (must be empty). |
+| **DeleteAll** | `DeleteAll(path:string) - bool` | Recursively delete a directory and everything under it (`rm -rf`). Symlinks are removed as links, never followed out of the tree. Refuses an empty path and the filesystem root in any spelling (`/`, `/.`, `//`, `/../`, a bare drive root). `true` only if every entry was removed. |
+| **Ensure** | `Ensure(path:string) - bool` | Create directory (and parents) if not exists; no-op if exists. `true` when `path` is a directory afterwards, `false` otherwise (empty path, a file in the way, no permission). |
+| **Exists** | `Exists(path:string) - bool` | `true` if path exists and is a directory. |
+| **GetModifiedTime** | `GetModifiedTime(path:string) - int\|nil` | Returns Unix timestamp of last modification; `nil` if the path is not a directory. |
+| **Glob** | `Glob(pattern:string, followSymlinks?:bool) - array` | Recursive glob: each `/`-separated segment supports `*`, `?`, and `[set]`; a bare `**` segment matches zero or more directory levels (`"src/**/*.fls"`). A segment without wildcards, `.` and `..` included, is a plain path component (`"../src/*.fls"`), and the results keep the pattern's spelling. Returns matching paths (files and directories) relative to the current directory (or absolute if the pattern is). Case-sensitive; wildcards do not match a leading `.` (name the dot explicitly). Depth capped at 64. `followSymlinks` defaults to `true`; pass `false` to keep `**` from descending through symlinked directories (POSIX). Explicitly named path components are always followed - only `**` wildcard descent is affected. |
+| **List** | `List(path:string) - array` | Returns array of all entry names (files + dirs) in `path`. |
+| **Move** | `Move(src:string, dst:string) - bool` | Rename a directory (atomic within one filesystem; fails across filesystems with no copy+delete fallback). |
+| **ListDirs** | `ListDirs(path:string) - array` | Returns array of subdirectory names only (symlinks to directories included). |
+| **ListFiles** | `ListFiles(path:string, filters?:string) - array` | Returns array of immediate **non-directory** entry names (the complement of `ListDirs`; symlinks are followed and a broken one is left out; use `List` for every entry regardless of kind). Optionally filtered by a comma-separated glob list (`"*.txt, *.md"` - full `*`/`?`/`[set]` wildcards, case-insensitive, spaces around each pattern ignored). Empty array if the directory can't be opened. Non-recursive. |
 
 ---
 
@@ -2937,14 +2870,14 @@ Namespace: **`Event`**
 
 Signals fibers can wait on. Max 256 events per VM (a shared, fixed pool).
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **Create** | `Create() - int` | Claims a new event id (`0..255`), or **`-1`** if the 256-id pool is exhausted. Always check for `-1`. | ✓ |
-| **Set** | `Set(id:int, value?:any)` | Signal the event; optionally attach a value. Wakes **every** fiber waiting on it (broadcast). Raises `IndexOutOfBounds` for an id outside `0..255`, or `InvalidArguments` for an id that was never created. | ✓ |
-| **WaitOne** | `WaitOne(id:int, timeoutMs?:int) - any` | Parks the caller until `Set` is called on this event, then returns the value it was set with. With a positive `timeoutMs` it resumes with **`nil`** once the deadline passes; `0`/omitted waits forever. Raises `IndexOutOfBounds` for an out-of-range id. | — |
-| **WaitFor** | `WaitFor(ids:array, timeoutMs?:int) - array` | Waits until **all** of the events in `ids` have been set, then returns their values as an array. Use it to start several `ProcessEvent`/`Set` jobs and continue once they've all finished. (An empty list returns `[]` right away.) With a positive `timeoutMs`, if the deadline passes before every event fires it returns **`nil`** and stops waiting; `0` or omitted waits forever. Raises `IndexOutOfBounds` for an out-of-range id or `InvalidArguments` for a non-int element. | — |
-| **Free** | `Free(id:int)` | Releases an id back to the pool. Use to reclaim an event you created but never delivered (a dropped job) so the fixed pool is not exhausted. Raises `IndexOutOfBounds` for an out-of-range id. | ✓ |
-| **Reset** | `Reset(id:int)` | Clears a claimed event's signalled state and value so it can be `Set` and waited on again, without returning the id to the pool. Raises `IndexOutOfBounds` for an out-of-range id. | ✓ |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **Create** | `Create() - int` | Claims a new event id (`0..255`), or **`-1`** if the 256-id pool is exhausted. Always check for `-1`. |
+| **Set** | `Set(id:int, value?:any)` | Signal the event; optionally attach a value. Wakes **every** fiber waiting on it (broadcast). Raises `IndexOutOfBounds` for an id outside `0..255`, or `InvalidArguments` for an id that was never created. |
+| **WaitOne** | `WaitOne(id:int, timeoutMs?:int) - any` | Parks the caller until `Set` is called on this event, then returns the value it was set with. With a positive `timeoutMs` it resumes with **`nil`** once the deadline passes; `0`/omitted waits forever. Raises `IndexOutOfBounds` for an out-of-range id. |
+| **WaitFor** | `WaitFor(ids:array, timeoutMs?:int) - array` | Waits until **all** of the events in `ids` have been set, then returns their values as an array. Use it to start several `ProcessEvent`/`Set` jobs and continue once they've all finished. (An empty list returns `[]` right away.) With a positive `timeoutMs`, if the deadline passes before every event fires it returns **`nil`** and stops waiting; `0` or omitted waits forever. Raises `IndexOutOfBounds` for an out-of-range id or `InvalidArguments` for a non-int element. |
+| **Free** | `Free(id:int)` | Releases an id back to the pool. Use to reclaim an event you created but never delivered (a dropped job) so the fixed pool is not exhausted. Raises `IndexOutOfBounds` for an out-of-range id. |
+| **Reset** | `Reset(id:int)` | Clears a claimed event's signalled state and value so it can be `Set` and waited on again, without returning the id to the pool. Raises `IndexOutOfBounds` for an out-of-range id. |
 
 Lifecycle: an event is reclaimed automatically once the last fiber waiting on it has been served, so a fan-out `WaitFor` join does not leak ids. An event you `Create` but never deliver stays claimed until you `Free` it. A `Set` is broadcast to every fiber already parked on the event; a fiber that starts waiting **after** the last waiter was served and the id reclaimed will block (one-shot events are not retained) — subscribe your waiters before signalling.
 
@@ -2958,20 +2891,20 @@ Namespace: **`Ffi`**
 
 Dynamic loading of native shared libraries (`.so`, `.dylib`). Requires `--allow-ffi` (or `--unsafe`, which implies it). FFI calls cross a clean isolation boundary - arguments and return values are marshalled through a structured type system; no VM internals are exposed to native code.
 
-| Function | Signature | Description | JIT |
-| ---------- | ----------- | ------------- | --- |
-| **Load** | `Load(path:string, sha256:string\|nil, flags?:int) - pointer` | Load shared library at `path`. When `sha256` is a 64-character hex string, the SHA-256 fingerprint of the library is verified before loading - pass `nil` to skip the check. A digest that is not 64 hex characters is a malformed pin and raises `Exception.ChecksumError` rather than loading unverified, as does a mismatch. SHA verification is optional security hardening; libraries distributed without a known hash should pass `nil`. `flags` may combine `Ffi.LAZY` (default), `Ffi.NOW` and `Ffi.GLOBAL`; ignored on Windows. The plugin's ABI version (see *ABI version* in [ffi.md](ffi.md)) is verified; an unknown ABI raises `Exception.ChecksumError`, and a library exporting none is loaded with a warning. Returns a handle, or `nil` on failure - see `Ffi.LastError`. Same library is never loaded twice - returns cached handle on repeated calls, and loaded libraries stay mapped for the lifetime of the process. | — |
-| **GetFunction** | `GetFunction(handle:pointer, name:string, sig?:string) - ffi_function` | Retrieve a named symbol from a loaded library as a callable value. When `sig` is provided, argument count, argument types and return type are validated on every call; a mismatched return raises `Exception.TypeMismatch`, and `nil` is always accepted as a return value regardless of the declared type. Returns `nil` if the symbol is missing or `sig` is malformed - see `Ffi.LastError`. Omitting `sig` disables validation (all types accepted). | — |
-| **HasFunction** | `HasFunction(handle:pointer, name:string) - bool` | Returns `true` if the named symbol exists in the library. Does not allocate. Use to guard optional symbols. | — |
-| **SetCallback** | `SetCallback(handle:pointer, name:string, fn:fn) - bool` | Register a Flaris function as a named callback. The library must export `flaris_set_callback`. Callbacks are global - use a lib-specific prefix to avoid name collisions across plugins (e.g. `"mylib_ondata"`). | — |
-| **RemoveCallback** | `RemoveCallback(handle:pointer, name:string) - bool` | Unregister a previously registered callback by name without unloading the library. Useful for one-shot callbacks. | — |
-| **GetVersion** | `GetVersion(handle:pointer) - int` | Returns the plugin's version as a `uint32` in `0xMMmmppbb` format. Plugin must export `uint32_t flaris_version(void)`. Returns `0` if symbol not found. | — |
-| **Call** | `Call(handle:pointer, name:string, ...args) - any` | Resolve and call a named symbol in one step without allocating an `ffi_function` object. Accepts up to 4 extra arguments. The symbol lookup is cached per `(handle, name)`, but the call is still unvalidated - `GetFunction` with a signature is the safer and slightly faster form for hot paths. | — |
-| **CallAsync** | `CallAsync(fn:ffi_function, args:array) - any` | Runs a **pure** FFI function (from `GetFunction`) on the I/O thread pool so the calling fiber suspends instead of blocking the scheduler. Must be `await`ed. `args` is the call's argument array. A block argument, at any depth (inside an array or object too), reaches the plugin as live memory and is pinned for the call: `Buffer.Append`, `Reserve` and `ChangeToString` on it refuse until the call resolves, and the script should not read or write it meanwhile. The function must be side-effect-free with respect to the VM: no callbacks, no shared mutable state, thread-safe. A declared return type that does not match resolves to `nil`. | — |
-| **LastError** | `LastError() - string\|nil` | Text of the most recent `Load`/`GetFunction`/`Call` failure, or `nil` if the last one succeeded. Those three clear it on entry, so it always describes the most recent call. | — |
-| **LAZY** | `LAZY - int` | `dlopen` flag: resolve symbols on first use (the default). | — |
-| **NOW** | `NOW - int` | `dlopen` flag: resolve every symbol at load, so a missing symbol fails `Load` instead of crashing on first call. | — |
-| **GLOBAL** | `GLOBAL - int` | `dlopen` flag: make the library's symbols available to subsequently loaded libraries. | — |
+| Function | Signature | Description |
+| ---------- | ----------- | ------------- |
+| **Load** | `Load(path:string, sha256:string\|nil, flags?:int) - pointer` | Load shared library at `path`. When `sha256` is a 64-character hex string, the SHA-256 fingerprint of the library is verified before loading - pass `nil` to skip the check. A digest that is not 64 hex characters is a malformed pin and raises `Exception.ChecksumError` rather than loading unverified, as does a mismatch. SHA verification is optional security hardening; libraries distributed without a known hash should pass `nil`. `flags` may combine `Ffi.LAZY` (default), `Ffi.NOW` and `Ffi.GLOBAL`; ignored on Windows. The plugin's ABI version (see *ABI version* in [ffi.md](ffi.md)) is verified; an unknown ABI raises `Exception.ChecksumError`, and a library exporting none is loaded with a warning. Returns a handle, or `nil` on failure - see `Ffi.LastError`. Same library is never loaded twice - returns cached handle on repeated calls, and loaded libraries stay mapped for the lifetime of the process. |
+| **GetFunction** | `GetFunction(handle:pointer, name:string, sig?:string) - ffi_function` | Retrieve a named symbol from a loaded library as a callable value. When `sig` is provided, argument count, argument types and return type are validated on every call; a mismatched return raises `Exception.TypeMismatch`, and `nil` is always accepted as a return value regardless of the declared type. Returns `nil` if the symbol is missing or `sig` is malformed - see `Ffi.LastError`. Omitting `sig` disables validation (all types accepted). |
+| **HasFunction** | `HasFunction(handle:pointer, name:string) - bool` | Returns `true` if the named symbol exists in the library. Does not allocate. Use to guard optional symbols. |
+| **SetCallback** | `SetCallback(handle:pointer, name:string, fn:fn) - bool` | Register a Flaris function as a named callback. The library must export `flaris_set_callback`. Callbacks are global - use a lib-specific prefix to avoid name collisions across plugins (e.g. `"mylib_ondata"`). |
+| **RemoveCallback** | `RemoveCallback(handle:pointer, name:string) - bool` | Unregister a previously registered callback by name without unloading the library. Useful for one-shot callbacks. |
+| **GetVersion** | `GetVersion(handle:pointer) - int` | Returns the plugin's version as a `uint32` in `0xMMmmppbb` format. Plugin must export `uint32_t flaris_version(void)`. Returns `0` if symbol not found. |
+| **Call** | `Call(handle:pointer, name:string, ...args) - any` | Resolve and call a named symbol in one step without allocating an `ffi_function` object. Accepts up to 4 extra arguments. The symbol lookup is cached per `(handle, name)`, but the call is still unvalidated - `GetFunction` with a signature is the safer and slightly faster form for hot paths. |
+| **CallAsync** | `CallAsync(fn:ffi_function, args:array) - any` | Runs a **pure** FFI function (from `GetFunction`) on the I/O thread pool so the calling fiber suspends instead of blocking the scheduler. Must be `await`ed. `args` is the call's argument array. A block argument, at any depth (inside an array or object too), reaches the plugin as live memory and is pinned for the call: `Buffer.Append`, `Reserve` and `ChangeToString` on it refuse until the call resolves, and the script should not read or write it meanwhile. The function must be side-effect-free with respect to the VM: no callbacks, no shared mutable state, thread-safe. A declared return type that does not match resolves to `nil`. |
+| **LastError** | `LastError() - string\|nil` | Text of the most recent `Load`/`GetFunction`/`Call` failure, or `nil` if the last one succeeded. Those three clear it on entry, so it always describes the most recent call. |
+| **LAZY** | `LAZY - int` | `dlopen` flag: resolve symbols on first use (the default). |
+| **NOW** | `NOW - int` | `dlopen` flag: resolve every symbol at load, so a missing symbol fails `Load` instead of crashing on first call. |
+| **GLOBAL** | `GLOBAL - int` | `dlopen` flag: make the library's symbols available to subsequently loaded libraries. |
 
 **`Ffi.Load` path resolution.** The name resolves in order: (1) the path as
 given if it exists; (2) the per-user FFI dir - `~/.flaris/ffi` (POSIX) /
@@ -3050,28 +2983,28 @@ Namespace: **`Fiber`**
 
 Cooperative green-thread creation, communication, and lifecycle management.
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **Cancel** | `Cancel(f:fiber) - bool` | Cancel a fiber: `Exception.Cancelled` is raised at the point it is parked, so every `finally` it is inside runs on the way out. No `catch` can see it - a cancelled fiber cannot talk itself out of stopping - and any I/O it was parked on is cancelled. Asynchronous: the fiber does its unwinding on a later scheduler pass, so it is not finished the moment `Cancel` returns, and a `finally` that awaits keeps it alive until that await resolves. Whoever is waiting on `await f` receives `Exception.Cancelled`, and a `Fiber.AwaitAll` that includes `f` raises it - also when `f` never got to run; with nobody waiting it is discarded, because cancelling is not an error. `true` if the fiber was still live, `false` if it had already finished or was already being cancelled. Raises `OutOfFibers`, leaving `f` untouched, when `f` is parked in an unawaited `yield` and the [fiber limit](#fibers-and-scheduling) is reached - it needs a turn to unwind. | — |
-| **CancelIo** | `CancelIo(f:fiber) - bool` | Abandon `f`'s pending async I/O **without** killing the fiber: it wakes from its `await` with `nil` and `Stream.LastError()` reporting `7` (cancelled), then carries on running. Bytes a cancelled `Stream.ReadAsync` or `Stream.ReadLineAsync` had already received go back to the stream, so the next read sees them. `Stream.ConnectAsync` and `Stream.ConnectTlsAsync` cannot be cancelled; they end at their own `timeoutMs`. Use it to drop a stalled read while still answering the client — `Cancel` by contrast stops the fiber for good. `false` if `f` was not waiting on I/O. | — |
-| **FromId** | `FromId(id:int) - fiber\|nil` | Returns the live fiber with that integer ID, or `nil` when none matches (it finished, or the ID was never used). Inside a host application a script only finds fibers of its own context. | — |
-| **GetMessage** | `GetMessage(f:fiber) - any` | Consume and return the oldest queued message (FIFO), or `nil` if the mailbox is empty. | — |
-| **HasMessage** | `HasMessage(f:fiber) - bool` | `true` if at least one message is queued for `f`. | — |
-| **Id** | `Id() - int` | Returns current fiber's integer ID. | — |
-| **MessageCount** | `MessageCount(f:fiber) - int` | Number of messages currently queued in `f`'s mailbox. | — |
-| **IsDone** | `IsDone(f:fiber) - bool` | `true` once the fiber has finished - returned, raised, or finished unwinding after `Cancel` (which is asynchronous). | — |
-| **Await** | `Await(x:any) - any` | The `await` operator as a call, so a plain (non-`async`) function can wait too. Parks the calling fiber until fiber `x` finishes and returns its value; an exception that escaped `x` is raised here instead. Any number of fibers can wait on the same fiber and each receives its value (or its exception). A fiber that has already finished returns its value at once, or raises the exception that ended it, as often as it is awaited; one that has not started yet (an `async` call, `Fiber.New`) is started. Passing the `nil` that an `*Async` builtin returns waits for that operation's result, so `Fiber.Await(Stream.ReadLineAsync(s))` reads a line without `await`. Any other value is returned as it is, as `await 5` gives `5`. Waiting on the current fiber raises. | — |
-| **AwaitAll** | `AwaitAll(fibers:array) - array` | Start every fiber in `fibers` that has not started yet, so they all run at once, then park until every one has finished and return their values in array order. A fiber that has already finished contributes the value it returned; the same fiber may appear more than once. If any of them ended with an unhandled exception, the first one in array order is raised here once all have finished - a failing fiber does not end the program while it is part of an `AwaitAll`. A fiber that yields runs on until it returns, as with `await`. The array is copied, so changing it meanwhile has no effect. An element that is not a fiber, or is the calling fiber, raises `InvalidArguments` before anything starts. An empty array returns `[]`. | — |
-| **New** | `New(func:fn ) - fiber` | Create a new fiber (not yet started). | — |
-| **Park** | `Park(timeoutMs?:int) - nil` | Suspend the current fiber until another fiber calls `Unpark` on it, or until `timeoutMs` has passed (at most an hour); without `timeoutMs` only `Unpark` wakes it. `Park` may also return early - a message arriving, a cancel - so call it in a loop that re-checks what you are waiting for. A parked fiber uses no CPU. | — |
-| **Resume** | `Resume(f:fiber\|nil, detached?:bool) - any` | Schedule `f` to run and yield self. Default (attached): the caller parks until `f` yields/finishes and that value is routed back. `detached=true`: the caller just suspends and `f` runs independently. Passing `nil` (or a finished `f`) returns `nil`; resuming the running fiber itself, or a `detached` that is not a bool, raises `InvalidArguments`. The resume value is delivered later by the scheduler. | — |
-| **Run** | `Run(func:fn ) - int` | Create and immediately start a detached fiber. Returns its integer ID. Raises `InvalidArguments` if `func` is not a function, and `OutOfFibers` at the [fiber limit](#fibers-and-scheduling). | — |
-| **Unpark** | `Unpark(f:fiber) - bool` | Wake `f` from `Park`. `true` if it was parked; `false` if it was not | — |
-| **SendMessage** | `SendMessage(f:fiber, msg:any) - bool` | Append `msg` to `f`'s bounded FIFO mailbox (depth 64) and wake it if idle/sleeping. `false` if `f` is missing, finished, or its mailbox is full (older messages are kept, not overwritten); `true` otherwise. Non-blocking. Raises `OutOfFibers`, without queueing `msg`, when `f` has to be woken and the [fiber limit](#fibers-and-scheduling) is reached. | — |
-| **SetQuantum** | `SetQuantum(f:fiber, quantum:int) - bool` | Override the scheduling quantum for `f` - the number of checkpoints (loop back-edges and function calls) before yielding to the scheduler. Clamped to at most ten times the default quantum; `0` (or a negative value) means "use the default". Inside a host application that set a quantum limit, neither the value nor the default can exceed that limit. | — |
-| **GetQuantum** | `GetQuantum(f:fiber) - int` | The scheduling quantum in force for `f`, or `0` when it runs on the VM default. A new fiber inherits the quantum of the fiber that created it, so this also reports what a spawned fiber was given. | — |
-| **Sleep** | `Sleep(ms:int) - nil` | Suspend current fiber for at least `ms` milliseconds (other fibers keep running). Negative `ms` yields immediately. Inside a callback a builtin runs it waits in place instead, pausing every fiber. | — |
-| **Status** | `Status(f:fiber) - int` | Returns the fiber's status: one of the `Fiber.Status.*` constants below; `nil` when `f` is not a fiber. | — |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **Cancel** | `Cancel(f:fiber) - bool` | Cancel a fiber: `Exception.Cancelled` is raised at the point it is parked, so every `finally` it is inside runs on the way out. No `catch` can see it - a cancelled fiber cannot talk itself out of stopping - and any I/O it was parked on is cancelled. Asynchronous: the fiber does its unwinding on a later scheduler pass, so it is not finished the moment `Cancel` returns, and a `finally` that awaits keeps it alive until that await resolves. Whoever is waiting on `await f` receives `Exception.Cancelled`, and a `Fiber.AwaitAll` that includes `f` raises it - also when `f` never got to run; with nobody waiting it is discarded, because cancelling is not an error. `true` if the fiber was still live, `false` if it had already finished or was already being cancelled. Raises `OutOfFibers`, leaving `f` untouched, when `f` is parked in an unawaited `yield` and the [fiber limit](#fibers-and-scheduling) is reached - it needs a turn to unwind. |
+| **CancelIo** | `CancelIo(f:fiber) - bool` | Abandon `f`'s pending async I/O **without** killing the fiber: it wakes from its `await` with `nil` and `Stream.LastError()` reporting `7` (cancelled), then carries on running. Bytes a cancelled `Stream.ReadAsync` or `Stream.ReadLineAsync` had already received go back to the stream, so the next read sees them. `Stream.ConnectAsync` and `Stream.ConnectTlsAsync` cannot be cancelled; they end at their own `timeoutMs`. Use it to drop a stalled read while still answering the client — `Cancel` by contrast stops the fiber for good. `false` if `f` was not waiting on I/O. |
+| **FromId** | `FromId(id:int) - fiber\|nil` | Returns the live fiber with that integer ID, or `nil` when none matches (it finished, or the ID was never used). Inside a host application a script only finds fibers of its own context. |
+| **GetMessage** | `GetMessage(f:fiber) - any` | Consume and return the oldest queued message (FIFO), or `nil` if the mailbox is empty. |
+| **HasMessage** | `HasMessage(f:fiber) - bool` | `true` if at least one message is queued for `f`. |
+| **Id** | `Id() - int` | Returns current fiber's integer ID. |
+| **MessageCount** | `MessageCount(f:fiber) - int` | Number of messages currently queued in `f`'s mailbox. |
+| **IsDone** | `IsDone(f:fiber) - bool` | `true` once the fiber has finished - returned, raised, or finished unwinding after `Cancel` (which is asynchronous). |
+| **Await** | `Await(x:any) - any` | The `await` operator as a call, so a plain (non-`async`) function can wait too. Parks the calling fiber until fiber `x` finishes and returns its value; an exception that escaped `x` is raised here instead. Any number of fibers can wait on the same fiber and each receives its value (or its exception). A fiber that has already finished returns its value at once, or raises the exception that ended it, as often as it is awaited; one that has not started yet (an `async` call, `Fiber.New`) is started. Passing the `nil` that an `*Async` builtin returns waits for that operation's result, so `Fiber.Await(Stream.ReadLineAsync(s))` reads a line without `await`. Any other value is returned as it is, as `await 5` gives `5`. Waiting on the current fiber raises. |
+| **AwaitAll** | `AwaitAll(fibers:array) - array` | Start every fiber in `fibers` that has not started yet, so they all run at once, then park until every one has finished and return their values in array order. A fiber that has already finished contributes the value it returned; the same fiber may appear more than once. If any of them ended with an unhandled exception, the first one in array order is raised here once all have finished - a failing fiber does not end the program while it is part of an `AwaitAll`. A fiber that yields runs on until it returns, as with `await`. The array is copied, so changing it meanwhile has no effect. An element that is not a fiber, or is the calling fiber, raises `InvalidArguments` before anything starts. An empty array returns `[]`. |
+| **New** | `New(func:fn ) - fiber` | Create a new fiber (not yet started). |
+| **Park** | `Park(timeoutMs?:int) - nil` | Suspend the current fiber until another fiber calls `Unpark` on it, or until `timeoutMs` has passed (at most an hour); without `timeoutMs` only `Unpark` wakes it. `Park` may also return early - a message arriving, a cancel - so call it in a loop that re-checks what you are waiting for. A parked fiber uses no CPU. |
+| **Resume** | `Resume(f:fiber\|nil, detached?:bool) - any` | Schedule `f` to run and yield self. Default (attached): the caller parks until `f` yields/finishes and that value is routed back. `detached=true`: the caller just suspends and `f` runs independently. Passing `nil` (or a finished `f`) returns `nil`; resuming the running fiber itself, or a `detached` that is not a bool, raises `InvalidArguments`. The resume value is delivered later by the scheduler. |
+| **Run** | `Run(func:fn ) - int` | Create and immediately start a detached fiber. Returns its integer ID. Raises `InvalidArguments` if `func` is not a function, and `OutOfFibers` at the [fiber limit](#fibers-and-scheduling). |
+| **Unpark** | `Unpark(f:fiber) - bool` | Wake `f` from `Park`. `true` if it was parked; `false` if it was not |
+| **SendMessage** | `SendMessage(f:fiber, msg:any) - bool` | Append `msg` to `f`'s bounded FIFO mailbox (depth 64) and wake it if idle/sleeping. `false` if `f` is missing, finished, or its mailbox is full (older messages are kept, not overwritten); `true` otherwise. Non-blocking. Raises `OutOfFibers`, without queueing `msg`, when `f` has to be woken and the [fiber limit](#fibers-and-scheduling) is reached. |
+| **SetQuantum** | `SetQuantum(f:fiber, quantum:int) - bool` | Override the scheduling quantum for `f` - the number of checkpoints (loop back-edges and function calls) before yielding to the scheduler. Clamped to at most ten times the default quantum; `0` (or a negative value) means "use the default". Inside a host application that set a quantum limit, neither the value nor the default can exceed that limit. |
+| **GetQuantum** | `GetQuantum(f:fiber) - int` | The scheduling quantum in force for `f`, or `0` when it runs on the VM default. A new fiber inherits the quantum of the fiber that created it, so this also reports what a spawned fiber was given. |
+| **Sleep** | `Sleep(ms:int) - nil` | Suspend current fiber for at least `ms` milliseconds (other fibers keep running). Negative `ms` yields immediately. Inside a callback a builtin runs it waits in place instead, pausing every fiber. |
+| **Status** | `Status(f:fiber) - int` | Returns the fiber's status: one of the `Fiber.Status.*` constants below; `nil` when `f` is not a fiber. |
 
 **Status constants:**
 
@@ -3114,38 +3047,38 @@ File read, write, and metadata operations. A path that is not a string - `nil` i
 
 A call that fails - `nil` or `false` where it would return a value or `true` - sets `Stream.LastError()` the way a stream call does: `6` the operating system refused (a missing path, a directory, no permission, a full disk), `4` the file is past the call's size limit or memory ran out, `5` the call refuses the request (a file copied onto itself, a typed number array for `WriteLines`, a negative `Truncate` size). An async call resolves it, to `0` when it succeeds; a synchronous call that succeeds leaves it as it was.
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **AppendLines** | `AppendLines(path:string, lines:array) - bool` | As `WriteLines`, appending (the file is created if missing). | — |
-| **AppendText** | `AppendText(path:string, text:string) - bool` | Append text to the file (created if missing), bytes written verbatim. `false` if it can't be opened or written. | — |
-| **Copy** | `Copy(src:string, dst:string) - bool` | Copy file from `src` to `dst` (binary, overwriting `dst`). `false` on any open/read/write error, or when `src` and `dst` are the same file (including through a hard or symbolic link) - the file is left untouched. A source that cannot be read as a file (missing, a directory) leaves `dst` untouched. | — |
-| **CopyAsync** | `CopyAsync(src:string, dst:string) - fiber` | Non-blocking `Copy`. Use with `await`; resolves to `true` on success, `false` on error or when `src` and `dst` are the same file. Other fibers run while the file is copied. | — |
-| **CreateHardLink** | `CreateHardLink(target:string, linkPath:string) - bool` | Create a hard link at `linkPath` sharing `target`'s inode. `target` must exist and be on the same filesystem. | — |
-| **CreateSymlink** | `CreateSymlink(target:string, linkPath:string) - bool` | Create a symbolic link at `linkPath` pointing to `target` (need not exist). On Windows requires Developer Mode / admin. | — |
-| **Delete** | `Delete(path:string) - bool` | Delete the file (or symbolic link) at `path`. `false` if it can't be removed - including for a directory, which takes `Directory.Delete`. | — |
-| **Exists** | `Exists(path:string) - bool` | `true` if path exists and is a regular file (symlinks followed). Directories report `false` - use `Directory.Exists`. | — |
-| **GetModifiedTime** | `GetModifiedTime(path:string) - int\|nil` | Returns Unix timestamp of last modification. | — |
-| **Lines** | `Lines(path:string, callback:fn) - int\|nil` | Stream the file line by line, calling `callback(line)` for each (terminators stripped as `ReadLines` does) without building an array - the memory-cheap alternative to `ReadLines` for large files. The callback may return `false` to stop early. Returns the number of lines processed, or `nil` if the file can't be opened or read (a directory), or a line passes 256 MB. An exception the callback raises propagates. | — |
-| **Move** | `Move(src:string, dst:string) - bool` | Move/rename a file. An existing file at `dst` is replaced. Atomic within one filesystem; fails across filesystems, with no copy+delete fallback. | — |
-| **ReadAllBytes** | `ReadAllBytes(path:string) - block` | Read the entire file as a byte block, to end of file - pipes and `/proc` files, whose reported size is 0, read in full. `nil` if it can't be opened or read, or passes 2 GiB. | — |
-| **ReadAllBytesAsync** | `ReadAllBytesAsync(path:string) - fiber` | Non-blocking `ReadAllBytes`. Use with `await`; resolves as `ReadAllBytes` returns. Other fibers run while the file is read. | — |
-| **ReadLines** | `ReadLines(path:string) - array` | Read file into array of strings (one per line). Lines end at `\n`; a `\r` right before it is stripped too, a lone `\r` is data - the rule `Stream.ReadLine` uses. Lines of any length stay whole. `nil` if the file can't be opened or read (a directory), or a line passes 256 MB. | — |
-| **ReadLink** | `ReadLink(path:string) - string` | The target a symbolic link points to (the raw stored target, not a resolved path), or `nil` if not a symlink / unreadable. POSIX only - `nil` on Windows. | — |
-| **ReadText** | `ReadText(path:string) - string` | Read the entire file as a string, to end of file (pipes and `/proc` files included). Bytes are taken as they are - no encoding check or conversion. `nil` if it can't be opened or read, or passes 256 MB. | — |
-| **ReadTextAsync** | `ReadTextAsync(path:string) - fiber` | Non-blocking `ReadText`. Use with `await`; resolves as `ReadText` returns. Other fibers run while the file is read. | — |
-| **Sha256** | `Sha256(path:string, raw?:bool) - string\|block` | Compute SHA-256 of file contents: hex, or the 32 bytes as a block when `raw`. `nil` if the file cannot be opened or hashed (an unseekable FIFO, for example). | — |
-| **Sha256Async** | `Sha256Async(path:string, raw?:bool) - fiber` | Non-blocking `Sha256`. Use with `await`; resolves to the hex string (or 32-byte block if `raw`), or `nil` if the file can't be opened or hashed. | — |
-| **SetMode** | `SetMode(path:string, mode:int) - bool` | Set permission bits (POSIX `chmod`, low `07777` of `mode`). On Windows only the write bit is honored. `false` if it can't be applied. | — |
-| **SetModifiedTime** | `SetModifiedTime(path:string, unixSeconds:int) - bool` | Set the file's modification time to a Unix timestamp; access time is preserved where the platform allows. `false` on failure. | — |
-| **Size** | `Size(path:string) - int\|nil` | Size in bytes of a regular file (symlinks followed). `nil` for anything else - missing, a directory, a device or pipe (which is never opened, so it can't block). | — |
-| **Stat** | `Stat(path:string) - object` | One-syscall metadata: `{Size, Modified, Accessed, Created, IsDir, IsFile, IsSymlink, Mode}`. Times are Unix timestamps; `Mode` is the permission bits (octal 7777 mask); `Created` uses birth time on macOS/BSD, else ctime. Returns `nil` if the path does not exist. A dangling symlink stats as the link itself. | — |
-| **Touch** | `Touch(path:string) - bool` | Create file if missing; set access + modification time to now (like POSIX `touch`). `false` on failure. | — |
-| **Truncate** | `Truncate(path:string, size:int) - bool` | Resize the file to exactly `size` bytes (extension zero-fills). `false` if `size` is negative or the file can't be resized. | — |
-| **WriteAllBytes** | `WriteAllBytes(path:string, data:string\|block) - bool` | Write binary data to file (overwrite). `false` on open/write failure. | ✓ |
-| **WriteAtomic** | `WriteAtomic(path:string, data:string\|block) - bool` | Durable write: stream into a temp file in the same directory, `fsync`, then `rename()` over the target - a reader never sees a half-written file, and a crash leaves either the old or new content, never a truncated mix. An existing file keeps its permission bits; a new one gets the same mode `WriteText` would give it. `false` on any failure (temp file removed). Atomic only within one filesystem. | ✓ |
-| **WriteLines** | `WriteLines(path:string, lines:array) - bool` | Write each string element followed by `\n` (overwrite); other elements are skipped. Written verbatim, so `\n` stays `\n` on Windows too. `false` on open/write failure. | — |
-| **WriteText** | `WriteText(path:string, text:string) - bool` | Write text to the file (overwrite), bytes written verbatim. `false` on open/write failure. | — |
-| **WriteTextAsync** | `WriteTextAsync(path:string, text:string) - fiber` | Non-blocking `WriteText`. Use with `await`; resolves to `true`, or `false` on failure. Other fibers run while the file is written. | — |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **AppendLines** | `AppendLines(path:string, lines:array) - bool` | As `WriteLines`, appending (the file is created if missing). |
+| **AppendText** | `AppendText(path:string, text:string) - bool` | Append text to the file (created if missing), bytes written verbatim. `false` if it can't be opened or written. |
+| **Copy** | `Copy(src:string, dst:string) - bool` | Copy file from `src` to `dst` (binary, overwriting `dst`). `false` on any open/read/write error, or when `src` and `dst` are the same file (including through a hard or symbolic link) - the file is left untouched. A source that cannot be read as a file (missing, a directory) leaves `dst` untouched. |
+| **CopyAsync** | `CopyAsync(src:string, dst:string) - fiber` | Non-blocking `Copy`. Use with `await`; resolves to `true` on success, `false` on error or when `src` and `dst` are the same file. Other fibers run while the file is copied. |
+| **CreateHardLink** | `CreateHardLink(target:string, linkPath:string) - bool` | Create a hard link at `linkPath` sharing `target`'s inode. `target` must exist and be on the same filesystem. |
+| **CreateSymlink** | `CreateSymlink(target:string, linkPath:string) - bool` | Create a symbolic link at `linkPath` pointing to `target` (need not exist). On Windows requires Developer Mode / admin. |
+| **Delete** | `Delete(path:string) - bool` | Delete the file (or symbolic link) at `path`. `false` if it can't be removed - including for a directory, which takes `Directory.Delete`. |
+| **Exists** | `Exists(path:string) - bool` | `true` if path exists and is a regular file (symlinks followed). Directories report `false` - use `Directory.Exists`. |
+| **GetModifiedTime** | `GetModifiedTime(path:string) - int\|nil` | Returns Unix timestamp of last modification. |
+| **Lines** | `Lines(path:string, callback:fn) - int\|nil` | Stream the file line by line, calling `callback(line)` for each (terminators stripped as `ReadLines` does) without building an array - the memory-cheap alternative to `ReadLines` for large files. The callback may return `false` to stop early. Returns the number of lines processed, or `nil` if the file can't be opened or read (a directory), or a line passes 256 MB. An exception the callback raises propagates. |
+| **Move** | `Move(src:string, dst:string) - bool` | Move/rename a file. An existing file at `dst` is replaced. Atomic within one filesystem; fails across filesystems, with no copy+delete fallback. |
+| **ReadAllBytes** | `ReadAllBytes(path:string) - block` | Read the entire file as a byte block, to end of file - pipes and `/proc` files, whose reported size is 0, read in full. `nil` if it can't be opened or read, or passes 2 GiB. |
+| **ReadAllBytesAsync** | `ReadAllBytesAsync(path:string) - fiber` | Non-blocking `ReadAllBytes`. Use with `await`; resolves as `ReadAllBytes` returns. Other fibers run while the file is read. |
+| **ReadLines** | `ReadLines(path:string) - array` | Read file into array of strings (one per line). Lines end at `\n`; a `\r` right before it is stripped too, a lone `\r` is data - the rule `Stream.ReadLine` uses. Lines of any length stay whole. `nil` if the file can't be opened or read (a directory), or a line passes 256 MB. |
+| **ReadLink** | `ReadLink(path:string) - string` | The target a symbolic link points to (the raw stored target, not a resolved path), or `nil` if not a symlink / unreadable. POSIX only - `nil` on Windows. |
+| **ReadText** | `ReadText(path:string) - string` | Read the entire file as a string, to end of file (pipes and `/proc` files included). Bytes are taken as they are - no encoding check or conversion. `nil` if it can't be opened or read, or passes 256 MB. |
+| **ReadTextAsync** | `ReadTextAsync(path:string) - fiber` | Non-blocking `ReadText`. Use with `await`; resolves as `ReadText` returns. Other fibers run while the file is read. |
+| **Sha256** | `Sha256(path:string, raw?:bool) - string\|block` | Compute SHA-256 of file contents: hex, or the 32 bytes as a block when `raw`. `nil` if the file cannot be opened or hashed (an unseekable FIFO, for example). |
+| **Sha256Async** | `Sha256Async(path:string, raw?:bool) - fiber` | Non-blocking `Sha256`. Use with `await`; resolves to the hex string (or 32-byte block if `raw`), or `nil` if the file can't be opened or hashed. |
+| **SetMode** | `SetMode(path:string, mode:int) - bool` | Set permission bits (POSIX `chmod`, low `07777` of `mode`). On Windows only the write bit is honored. `false` if it can't be applied. |
+| **SetModifiedTime** | `SetModifiedTime(path:string, unixSeconds:int) - bool` | Set the file's modification time to a Unix timestamp; access time is preserved where the platform allows. `false` on failure. |
+| **Size** | `Size(path:string) - int\|nil` | Size in bytes of a regular file (symlinks followed). `nil` for anything else - missing, a directory, a device or pipe (which is never opened, so it can't block). |
+| **Stat** | `Stat(path:string) - object` | One-syscall metadata: `{Size, Modified, Accessed, Created, IsDir, IsFile, IsSymlink, Mode}`. Times are Unix timestamps; `Mode` is the permission bits (octal 7777 mask); `Created` uses birth time on macOS/BSD, else ctime. Returns `nil` if the path does not exist. A dangling symlink stats as the link itself. |
+| **Touch** | `Touch(path:string) - bool` | Create file if missing; set access + modification time to now (like POSIX `touch`). `false` on failure. |
+| **Truncate** | `Truncate(path:string, size:int) - bool` | Resize the file to exactly `size` bytes (extension zero-fills). `false` if `size` is negative or the file can't be resized. |
+| **WriteAllBytes** | `WriteAllBytes(path:string, data:string\|block) - bool` | Write binary data to file (overwrite). `false` on open/write failure. |
+| **WriteAtomic** | `WriteAtomic(path:string, data:string\|block) - bool` | Durable write: stream into a temp file in the same directory, `fsync`, then `rename()` over the target - a reader never sees a half-written file, and a crash leaves either the old or new content, never a truncated mix. An existing file keeps its permission bits; a new one gets the same mode `WriteText` would give it. `false` on any failure (temp file removed). Atomic only within one filesystem. |
+| **WriteLines** | `WriteLines(path:string, lines:array) - bool` | Write each string element followed by `\n` (overwrite); other elements are skipped. Written verbatim, so `\n` stays `\n` on Windows too. `false` on open/write failure. |
+| **WriteText** | `WriteText(path:string, text:string) - bool` | Write text to the file (overwrite), bytes written verbatim. `false` on open/write failure. |
+| **WriteTextAsync** | `WriteTextAsync(path:string, text:string) - fiber` | Non-blocking `WriteText`. Use with `await`; resolves to `true`, or `false` on failure. Other fibers run while the file is written. |
 
 ---
 
@@ -3155,11 +3088,11 @@ Namespace: **`FileWatch`**
 
 File and directory event monitoring. Up to 64 concurrent watchers per VM. Uses `inotify` on Linux, `kqueue` on macOS/BSD, and `ReadDirectoryChangesW` on Windows. The callback runs once per event, between fibers' turns - no fiber is blocked, and a sleeping fiber does not delay it. It runs as its own call with the permissions of the fiber that opened the watch and must run to completion: to wait on something (`await`, `Fiber.Sleep`), start a fiber from the callback. A callback that raises is reported on stderr and the watch carries on. An open watch alone does not keep the program running.
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **Open** | `Open(path:string, callback:fn) - int` | Watch `path` for changes using the default mode (`"write,create,delete"`). Returns a slot id (≥ 0) or `-1` on failure. | — |
-| **Open** | `Open(path:string, mode:string, callback:fn) - int` | Watch `path` with explicit mode. | — |
-| **Close** | `Close(id:int) - bool` | Stop watching and release the slot. | — |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **Open** | `Open(path:string, callback:fn) - int` | Watch `path` for changes using the default mode (`"write,create,delete"`). Returns a slot id (≥ 0) or `-1` on failure. |
+| **Open** | `Open(path:string, mode:string, callback:fn) - int` | Watch `path` with explicit mode. |
+| **Close** | `Close(id:int) - bool` | Stop watching and release the slot. |
 
 **Mode tokens** - comma-separated, any combination:
 
@@ -3220,24 +3153,24 @@ let hexB = Hash.Final(st);           // SHA-256 of header + partB
 let rawA = Hash.Final(withA, true);  // the 32 bytes of SHA-256 of header + partA
 ```
 
-| Function | Signature | Description | JIT |
-| ---------- | ----------- |------------- | --- |
-| **Adler32** | `Adler32(data:string\|block, seed?:int) - int` | Adler-32 checksum. With `seed`, an earlier result, the checksum continues over `data` as zlib's `adler32` does: `Adler32(b, Adler32(a)) == Adler32(a + b)`. | ✓ |
-| **Begin** | `Begin(algorithm:string, outLen?:int) - block` | A new streaming state for `"sha1"`, `"sha256"`, `"sha512"` or `"blake2b"` (any case). `outLen` is BLAKE2b's digest length, 1-64 bytes, default 32; the SHA algorithms take none. Any other algorithm or length raises `InvalidArguments`. | ✓ owned¹ |
-| **Blake2b** | `Blake2b(data:string\|block, outLen?:int, raw?:bool) - string\|block` | BLAKE2b hash (hex string, or a block when `raw`). `outLen` 1-64 bytes, default 32; outside that range raises `InvalidArguments`. | ✓ owned¹ |
-| **Blake2s** | `Blake2s(data:string\|block, raw?:bool) - string\|block` | BLAKE2s hash (hex string, or a block when `raw`). | ✓ owned¹ |
-| **Crc8** | `Crc8(data:string\|block) - int` | CRC-8 (poly `0x07`, init `0x00`, refin/refout false, xorout `0x00`). | ✓ |
-| **Crc16** | `Crc16(data:string\|block) - int` | CRC-16/ARC (poly `0xA001` reflected, init `0x0000`, refin/refout true, xorout `0x0000`). | ✓ |
-| **Crc32** | `Crc32(data:string\|block, seed?:int) - int` | CRC-32/ISO-HDLC (zlib/gzip; reflected poly `0xEDB88320`, init/xorout `0xFFFFFFFF`). With `seed`, an earlier result, the CRC continues over `data` as zlib's `crc32` does: `Crc32(b, Crc32(a)) == Crc32(a + b)`, so a stream is checksummed a chunk at a time. | ✓ |
-| **Crc32c** | `Crc32c(data:string\|block) - int` | CRC-32C/Castagnoli (reflected poly `0x82F63B78`, init/xorout `0xFFFFFFFF`). | ✓ |
-| **Final** | `Final(state:block, raw?:bool) - string\|block` | The digest of everything fed to `state` (hex, or a block when `raw`). The state then keeps the digest: `Final` again returns it, `Update` raises `InvalidArguments`. Writing the digest into a `const` state raises `ConstAssign`. | ✓ owned¹ |
-| **Sha1** | `Sha1(data:string\|block, raw?:bool) - string\|block` | SHA-1 hash (hex string, or the 20 bytes as a block when `raw`). Legacy; prefer SHA-256/BLAKE2 for security. | ✓ owned¹ |
-| **Sha256** | `Sha256(data:string\|block, raw?:bool) - string\|block` | SHA-256 hash (hex string, or the 32 bytes as a block when `raw`). | ✓ owned¹ |
-| **Sha512** | `Sha512(data:string\|block, raw?:bool) - string\|block` | SHA-512 hash (hex string, or the 64 bytes as a block when `raw`). | ✓ owned¹ |
-| **SipHash24** | `SipHash24(data:string\|block, key:string) - int` | SipHash-2-4 with a 16-byte key; any other key length raises `InvalidArguments`. | ✓ |
-| **Update** | `Update(state:block, data:string\|block) - int` | Feed `data` to a state from `Begin`; returns the number of bytes fed so far. Raises `InvalidArguments` after `Final`, or for a block that is not an intact state, and `ConstAssign` on a `const` state. | ✓ |
-| **Xxhash32** | `Xxhash32(data:string\|block, seed?:int) - int` | xxHash-32. Optional seed. | ✓ |
-| **Xxhash64** | `Xxhash64(data:string\|block, seed?:int) - int` | xxHash-64. Optional seed. | ✓ |
+| Function | Signature | Description |
+| ---------- | ----------- |------------- |
+| **Adler32** | `Adler32(data:string\|block, seed?:int) - int` | Adler-32 checksum. With `seed`, an earlier result, the checksum continues over `data` as zlib's `adler32` does: `Adler32(b, Adler32(a)) == Adler32(a + b)`. |
+| **Begin** | `Begin(algorithm:string, outLen?:int) - block` | A new streaming state for `"sha1"`, `"sha256"`, `"sha512"` or `"blake2b"` (any case). `outLen` is BLAKE2b's digest length, 1-64 bytes, default 32; the SHA algorithms take none. Any other algorithm or length raises `InvalidArguments`. |
+| **Blake2b** | `Blake2b(data:string\|block, outLen?:int, raw?:bool) - string\|block` | BLAKE2b hash (hex string, or a block when `raw`). `outLen` 1-64 bytes, default 32; outside that range raises `InvalidArguments`. |
+| **Blake2s** | `Blake2s(data:string\|block, raw?:bool) - string\|block` | BLAKE2s hash (hex string, or a block when `raw`). |
+| **Crc8** | `Crc8(data:string\|block) - int` | CRC-8 (poly `0x07`, init `0x00`, refin/refout false, xorout `0x00`). |
+| **Crc16** | `Crc16(data:string\|block) - int` | CRC-16/ARC (poly `0xA001` reflected, init `0x0000`, refin/refout true, xorout `0x0000`). |
+| **Crc32** | `Crc32(data:string\|block, seed?:int) - int` | CRC-32/ISO-HDLC (zlib/gzip; reflected poly `0xEDB88320`, init/xorout `0xFFFFFFFF`). With `seed`, an earlier result, the CRC continues over `data` as zlib's `crc32` does: `Crc32(b, Crc32(a)) == Crc32(a + b)`, so a stream is checksummed a chunk at a time. |
+| **Crc32c** | `Crc32c(data:string\|block) - int` | CRC-32C/Castagnoli (reflected poly `0x82F63B78`, init/xorout `0xFFFFFFFF`). |
+| **Final** | `Final(state:block, raw?:bool) - string\|block` | The digest of everything fed to `state` (hex, or a block when `raw`). The state then keeps the digest: `Final` again returns it, `Update` raises `InvalidArguments`. Writing the digest into a `const` state raises `ConstAssign`. |
+| **Sha1** | `Sha1(data:string\|block, raw?:bool) - string\|block` | SHA-1 hash (hex string, or the 20 bytes as a block when `raw`). Legacy; prefer SHA-256/BLAKE2 for security. |
+| **Sha256** | `Sha256(data:string\|block, raw?:bool) - string\|block` | SHA-256 hash (hex string, or the 32 bytes as a block when `raw`). |
+| **Sha512** | `Sha512(data:string\|block, raw?:bool) - string\|block` | SHA-512 hash (hex string, or the 64 bytes as a block when `raw`). |
+| **SipHash24** | `SipHash24(data:string\|block, key:string) - int` | SipHash-2-4 with a 16-byte key; any other key length raises `InvalidArguments`. |
+| **Update** | `Update(state:block, data:string\|block) - int` | Feed `data` to a state from `Begin`; returns the number of bytes fed so far. Raises `InvalidArguments` after `Final`, or for a block that is not an intact state, and `ConstAssign` on a `const` state. |
+| **Xxhash32** | `Xxhash32(data:string\|block, seed?:int) - int` | xxHash-32. Optional seed. |
+| **Xxhash64** | `Xxhash64(data:string\|block, seed?:int) - int` | xxHash-64. Optional seed. |
 
 CRC interoperability note:
 
@@ -3265,26 +3198,26 @@ A path with a wildcard, slice or `..` can match many nodes: `Find` and `FastSele
 
 **Frozen values.** `Set`, `Remove` and `Merge` raise `ConstAssign` when the object or array they would write is `const` or frozen with `Object.Freeze`, and leave it unchanged. `Patch` never writes its argument.
 
-| Function | Signature | Description | JIT |
-| ---------- | ----------- |------------- | --- |
-| **Canonicalize** | `Canonicalize(value:any) - string` | RFC 8785 (JCS) canonical JSON - compact, object and instance members sorted by UTF-16 code units, numbers in ECMAScript form (`1` for `1.0`, `1e+21`), lowercase `\u` escapes - so equal values give identical bytes for hashing and signing, and match other JCS implementations. Ints are written exactly, also beyond 2^53. Raises like `Stringify`. | — |
-| **Deserialize** | `Deserialize(json:string, cls:class) - instance\|array` | Parse `json` and map it onto instances of `cls` by declared field name: an object yields one instance, an array of objects yields an array of instances. Unknown keys are ignored; absent fields keep their class defaults; inherited fields are included. The `Constructor` is **not** called - values are written directly to the field slots. **Each value must fit the field's type, taken from its default:** an `int` field takes an int, a `float` field an int or float, a `string` field a string, a `bool` field a bool, an `[int]` / `[float]` field an array of ints / numbers (stored as a typed array); a field whose default is `nil` takes any value. A JSON `null` keeps the default. Nested objects stay plain objects. Returns `nil` for malformed JSON, a scalar top level, an array containing a non-object element, or a value that does not fit its field (`LastError` names the field). | — |
-| **Diff** | `Diff(a:object, b:object) - object` | Produce an RFC 7386 merge-patch such that `Merge(copy-of-a, patch)` yields `b`: changed/added keys carry b's value, removed keys map to `null`, nested objects recurse. `nil` if either argument is not an object. Cannot represent a key whose value in `b` is genuinely `null` (null means delete). Raises `NestingError` past the depth cap. | — |
-| **Exists** | `Exists(path:string, value:any) - bool` | `true` if `path` matches at least one node within `value` (a parsed object/array, or a class instance for name steps). Stops at the first match. | ✓ |
-| **FastSelect** | `FastSelect(path:string, json:string) - any` | `Find` on raw JSON text. Paths made of names, non-negative indices and wildcards are answered in one forward scan that parses only the matched values - the skipped parts are **not validated**, so malformed text elsewhere can still yield a result (use `Parse` + `Find` when the whole document must be valid). Other paths (negative index, slice, `..`) parse the whole text first. On duplicate keys a single-match path returns the last. | ✓ checked |
-| **Find** | `Find(path:string, value:any) - any` | Navigate a parsed value by path. A single-match path returns the node or `nil`; a multi-match path returns an array of the matches. Name steps descend into a class instance (by field name), and `..` visits its declared fields; wildcards and slices apply to plain objects and arrays. A `Collections` container (a `HashMap`, `Deque`, `OrderedMap`, …) is opaque to a path query - query its contents with `Json.Stringify` or a snapshot. Raises `NestingError` if `..` meets a cyclic value. | ✓ checked |
-| **Format** | `Format(json:string, indent?:int) - string` | Re-lay out JSON text with `indent` spaces per level (0-10, default 2), validating it as strictly as `Parse`. Strings and numbers are copied as written, so escapes, number spelling (`1.50`, `1e2`), key order and duplicate keys survive. `nil` for invalid input (see `LastError`). | ✓ owned¹ |
-| **IsValid** | `IsValid(json:string) - bool` | `true` if the string is exactly one well-formed JSON document. Disambiguates the case `Parse` cannot (it returns `nil` for both invalid input and a literal `null`). Sets `LastError` on `false`; returns `false` rather than raising past a size cap. | ✓ |
-| **LastError** | `LastError() - object\|nil` | Why the most recent failing `Parse`, `IsValid`, `ParseLines`, `Deserialize`, `Format`, `Minify` or `Patch` failed: `{message, line, column, offset}` - line and column 1-based (the column counts bytes), offset 0-based; all three `nil` for an error with no position (a `Deserialize` field mismatch, a `Patch` operation). `nil` after one of those functions succeeds. | — |
-| **Merge** | `Merge(target:object, patch:object) - bool` | Apply an RFC 7386 merge-patch to `target` **in place**: a `null` patch value deletes that key, an object value merges recursively, any other value (including arrays) replaces. `false` if either argument is not an object. All-or-nothing: raises `ConstAssign` (a frozen object would be written) or `NestingError` (the patch is too deep or cyclic) before changing anything. Because `null` deletes, a patch cannot set a key to `null`. | — |
-| **Minify** | `Minify(json:string) - string\|nil` | `Format` with indent 0: all insignificant whitespace removed. | ✓ owned¹ |
-| **Parse** | `Parse(json:string) - any` | Parse a JSON document into a Flaris value (object/array/string/int/float/bool/nil). `nil` on malformed input (see `LastError`); raises past the size caps. | — |
-| **ParseLines** | `ParseLines(text:string) - array` | Parse NDJSON / JSON Lines: one JSON value per line (`\n` or `\r\n`). Blank lines skipped; `nil` if any non-empty line is invalid (`LastError` gives its line in the whole text). Size caps apply per line and raise. | — |
-| **Patch** | `Patch(value:any, ops:array) - any` | Apply an RFC 6902 JSON Patch - operations `{op, path, value}` / `{op, from, path}` with `op` one of `add`, `remove`, `replace`, `move`, `copy`, `test`, paths as JSON Pointers - to a **deep copy** of `value` and return the copy; `value` itself is never changed (a frozen value can be patched). All-or-nothing: `nil` if any operation fails, with `LastError` naming it (`"operation 2: test failed"`). | — |
-| **Remove** | `Remove(root:object\|array, path:string) - bool` | Remove the value at `path` (object key or array element, in place). `false` on a missing node, a type mismatch, a multi-match path or a `nil` path. | — |
-| **Set** | `Set(root:object\|array, path:string, value:any) - bool` | Set `value` at `path` in place, creating missing intermediate objects/arrays (a created array only takes index `0`). Replaces an existing array element or appends at exactly the length (`/list/-` appends). `false` on a multi-match or `nil` path, a wrong-type intermediate (never clobbered) or an out-of-range index - and then nothing was created. | — |
-| **Stringify** | `Stringify(value:any, options?:int\|bool\|object) - string` | Serialize to JSON. A truthy int or bool indents by 2 spaces. An options object takes `indent` (0-10 spaces), `sortKeys` (members in UTF-16 key order), `escapeHtml` (`\u`-escape `<`, `>`, `&`, U+2028 and U+2029, safe inside an HTML `<script>`) and `ascii` (`\u`-escape every non-ASCII character). An invalid UTF-8 byte is always written as `\ufffd`, so the output parses back. Raises for a reference cycle, nesting past the depth cap or output over 128 MB. | — |
-| **StringifyLines** | `StringifyLines(array:array) - string\|nil` | Serialize each element as a compact JSON value on its own line, each line ending in `\n` (JSON Lines); inverse of `ParseLines`. Raises like `Stringify`. | — |
+| Function | Signature | Description |
+| ---------- | ----------- |------------- |
+| **Canonicalize** | `Canonicalize(value:any) - string` | RFC 8785 (JCS) canonical JSON - compact, object and instance members sorted by UTF-16 code units, numbers in ECMAScript form (`1` for `1.0`, `1e+21`), lowercase `\u` escapes - so equal values give identical bytes for hashing and signing, and match other JCS implementations. Ints are written exactly, also beyond 2^53. Raises like `Stringify`. |
+| **Deserialize** | `Deserialize(json:string, cls:class) - instance\|array` | Parse `json` and map it onto instances of `cls` by declared field name: an object yields one instance, an array of objects yields an array of instances. Unknown keys are ignored; absent fields keep their class defaults; inherited fields are included. The `Constructor` is **not** called - values are written directly to the field slots. **Each value must fit the field's type, taken from its default:** an `int` field takes an int, a `float` field an int or float, a `string` field a string, a `bool` field a bool, an `[int]` / `[float]` field an array of ints / numbers (stored as a typed array); a field whose default is `nil` takes any value. A JSON `null` keeps the default. Nested objects stay plain objects. Returns `nil` for malformed JSON, a scalar top level, an array containing a non-object element, or a value that does not fit its field (`LastError` names the field). |
+| **Diff** | `Diff(a:object, b:object) - object` | Produce an RFC 7386 merge-patch such that `Merge(copy-of-a, patch)` yields `b`: changed/added keys carry b's value, removed keys map to `null`, nested objects recurse. `nil` if either argument is not an object. Cannot represent a key whose value in `b` is genuinely `null` (null means delete). Raises `NestingError` past the depth cap. |
+| **Exists** | `Exists(path:string, value:any) - bool` | `true` if `path` matches at least one node within `value` (a parsed object/array, or a class instance for name steps). Stops at the first match. |
+| **FastSelect** | `FastSelect(path:string, json:string) - any` | `Find` on raw JSON text. Paths made of names, non-negative indices and wildcards are answered in one forward scan that parses only the matched values - the skipped parts are **not validated**, so malformed text elsewhere can still yield a result (use `Parse` + `Find` when the whole document must be valid). Other paths (negative index, slice, `..`) parse the whole text first. On duplicate keys a single-match path returns the last. |
+| **Find** | `Find(path:string, value:any) - any` | Navigate a parsed value by path. A single-match path returns the node or `nil`; a multi-match path returns an array of the matches. Name steps descend into a class instance (by field name), and `..` visits its declared fields; wildcards and slices apply to plain objects and arrays. A `Collections` container (a `HashMap`, `Deque`, `OrderedMap`, …) is opaque to a path query - query its contents with `Json.Stringify` or a snapshot. Raises `NestingError` if `..` meets a cyclic value. |
+| **Format** | `Format(json:string, indent?:int) - string` | Re-lay out JSON text with `indent` spaces per level (0-10, default 2), validating it as strictly as `Parse`. Strings and numbers are copied as written, so escapes, number spelling (`1.50`, `1e2`), key order and duplicate keys survive. `nil` for invalid input (see `LastError`). |
+| **IsValid** | `IsValid(json:string) - bool` | `true` if the string is exactly one well-formed JSON document. Disambiguates the case `Parse` cannot (it returns `nil` for both invalid input and a literal `null`). Sets `LastError` on `false`; returns `false` rather than raising past a size cap. |
+| **LastError** | `LastError() - object\|nil` | Why the most recent failing `Parse`, `IsValid`, `ParseLines`, `Deserialize`, `Format`, `Minify` or `Patch` failed: `{message, line, column, offset}` - line and column 1-based (the column counts bytes), offset 0-based; all three `nil` for an error with no position (a `Deserialize` field mismatch, a `Patch` operation). `nil` after one of those functions succeeds. |
+| **Merge** | `Merge(target:object, patch:object) - bool` | Apply an RFC 7386 merge-patch to `target` **in place**: a `null` patch value deletes that key, an object value merges recursively, any other value (including arrays) replaces. `false` if either argument is not an object. All-or-nothing: raises `ConstAssign` (a frozen object would be written) or `NestingError` (the patch is too deep or cyclic) before changing anything. Because `null` deletes, a patch cannot set a key to `null`. |
+| **Minify** | `Minify(json:string) - string\|nil` | `Format` with indent 0: all insignificant whitespace removed. |
+| **Parse** | `Parse(json:string) - any` | Parse a JSON document into a Flaris value (object/array/string/int/float/bool/nil). `nil` on malformed input (see `LastError`); raises past the size caps. |
+| **ParseLines** | `ParseLines(text:string) - array` | Parse NDJSON / JSON Lines: one JSON value per line (`\n` or `\r\n`). Blank lines skipped; `nil` if any non-empty line is invalid (`LastError` gives its line in the whole text). Size caps apply per line and raise. |
+| **Patch** | `Patch(value:any, ops:array) - any` | Apply an RFC 6902 JSON Patch - operations `{op, path, value}` / `{op, from, path}` with `op` one of `add`, `remove`, `replace`, `move`, `copy`, `test`, paths as JSON Pointers - to a **deep copy** of `value` and return the copy; `value` itself is never changed (a frozen value can be patched). All-or-nothing: `nil` if any operation fails, with `LastError` naming it (`"operation 2: test failed"`). |
+| **Remove** | `Remove(root:object\|array, path:string) - bool` | Remove the value at `path` (object key or array element, in place). `false` on a missing node, a type mismatch, a multi-match path or a `nil` path. |
+| **Set** | `Set(root:object\|array, path:string, value:any) - bool` | Set `value` at `path` in place, creating missing intermediate objects/arrays (a created array only takes index `0`). Replaces an existing array element or appends at exactly the length (`/list/-` appends). `false` on a multi-match or `nil` path, a wrong-type intermediate (never clobbered) or an out-of-range index - and then nothing was created. |
+| **Stringify** | `Stringify(value:any, options?:int\|bool\|object) - string` | Serialize to JSON. A truthy int or bool indents by 2 spaces. An options object takes `indent` (0-10 spaces), `sortKeys` (members in UTF-16 key order), `escapeHtml` (`\u`-escape `<`, `>`, `&`, U+2028 and U+2029, safe inside an HTML `<script>`) and `ascii` (`\u`-escape every non-ASCII character). An invalid UTF-8 byte is always written as `\ufffd`, so the output parses back. Raises for a reference cycle, nesting past the depth cap or output over 128 MB. |
+| **StringifyLines** | `StringifyLines(array:array) - string\|nil` | Serialize each element as a compact JSON value on its own line, each line ending in `\n` (JSON Lines); inverse of `ParseLines`. Raises like `Stringify`. |
 
 ---
 
@@ -3301,114 +3234,114 @@ domain errors yield `NaN` (`Sqrt(-1)`, `Log(-1)`, `Asin(2)`, `Acosh(0.5)`,
 `Csch` → `±Inf`, `Atanh(1)` → `Inf`, `LogBase(x,1)` → `Inf`). Detect them with
 `Math.IsNaN` / `Math.IsFinite`.
 
-| Function | Signature | Description | JIT |
-| ---------- | ----------- | ------------- | --- |
-| **Abs** | `Abs(x:int) - int` | Absolute value. The smallest int has no positive counterpart and is returned unchanged. For a float use `AbsF`. | ✓ |
-| **AbsF** | `AbsF(x:int\|float) - float` | Absolute value as float. | ✓ |
-| **Acos** | `Acos(x:int\|float) - float` | Arc cosine (radians). | ✓ |
-| **Acosh** | `Acosh(x:int\|float) - float` | Inverse hyperbolic cosine. | ✓ |
-| **Acot** | `Acot(x:int\|float) - float` | Arc cotangent. | ✓ |
-| **Acoth** | `Acoth(x:int\|float) - float` | Inverse hyperbolic cotangent. | ✓ |
-| **Asin** | `Asin(x:int\|float) - float` | Arc sine (radians). | ✓ |
-| **Asinh** | `Asinh(x:int\|float) - float` | Inverse hyperbolic sine. | ✓ |
-| **Atan** | `Atan(x:int\|float) - float` | Arc tangent (radians). | ✓ |
-| **Atan2** | `Atan2(y:int\|float, x:int\|float) - float` | Two-argument arc tangent. | ✓ |
-| **Atanh** | `Atanh(x:int\|float) - float` | Inverse hyperbolic tangent. | ✓ |
-| **Cbrt** | `Cbrt(x:int\|float) - float` | Cube root. | ✓ |
-| **Ceil** | `Ceil(x:int\|float) - int` | Ceiling (round up). | ✓ |
-| **Clamp** | `Clamp(x:int\|float, min:int\|float, max:int\|float) - float` | Clamp x to [min, max]. Raises `InvalidArguments` when min > max. | ✓ |
-| **CopySign** | `CopySign(x:int\|float, y:int\|float) - float` | Returns magnitude of x with sign of y. | ✓ |
-| **Cos** | `Cos(x:int\|float) - float` | Cosine. | ✓ |
-| **Cosh** | `Cosh(x:int\|float) - float` | Hyperbolic cosine. | ✓ |
-| **Cot** | `Cot(x:int\|float) - float` | Cotangent. | ✓ |
-| **Csc** | `Csc(x:int\|float) - float` | Cosecant. | ✓ |
-| **Csch** | `Csch(x:int\|float) - float` | Hyperbolic cosecant. | ✓ |
-| **Deg** | `Deg(x:int\|float) - float` | Convert radians to degrees. | ✓ |
-| **Exp** | `Exp(x:int\|float) - float` | e^x. | ✓ |
-| **Floor** | `Floor(x:int\|float) - int` | Floor (round down). | ✓ |
-| **Gcd** | `Gcd(a:int\|float, b:int\|float) - int` | Greatest common divisor (>= 0; signs ignored). Gcd(0,0)=0. | ✓ |
-| **Hypot** | `Hypot(x:int\|float, y:int\|float) - float` | Euclidean distance sqrt(x²+y²). | ✓ |
-| **IsEven** | `IsEven(x:int\|float) - bool` | `true` if x is even. | ✓ |
-| **IsFinite** | `IsFinite(x:int\|float) - bool` | `true` if x is finite (not NaN or Inf). Note: return type is float in registry; treat as bool. | ✓ |
-| **IsInteger** | `IsInteger(x:int\|float) - bool` | `true` if x has no fractional part. Note: return type is float in registry; treat as bool. | ✓ |
-| **IsNaN** | `IsNaN(x:int\|float) - bool` | `true` if x is NaN. | ✓ |
-| **IsNegative** | `IsNegative(x:int\|float) - bool` | `true` if x < 0. | ✓ |
-| **IsOdd** | `IsOdd(x:int\|float) - bool` | `true` if x is odd. | ✓ |
-| **IsPositive** | `IsPositive(x:int\|float) - bool` | `true` if x > 0. | ✓ |
-| **Lcm** | `Lcm(a:int\|float, b:int\|float) - int` | Least common multiple (>= 0). Lcm(x,0)=0. May overflow int64 for large inputs. | ✓ |
-| **Log** | `Log(x:int\|float) - float` | Natural logarithm. | ✓ |
-| **Log10** | `Log10(x:int\|float) - float` | Base-10 logarithm. | ✓ |
-| **LogBase** | `LogBase(x:int\|float, base:int\|float) - float` | Logarithm with arbitrary base. | ✓ |
-| **Max** | `Max(a:int, b:int) - int` | Larger of a, b. For floats use `MaxF`. | ✓ |
-| **MaxF** | `MaxF(a:int\|float, b:int\|float) - float` | Larger of a, b as float. | ✓ |
-| **MaxOf** | `MaxOf(arr:array) - int\|float\|nil` | Largest element of a numeric array (type preserved: an int for an `[int]`, a float for a `[float]`). `nil` if empty or non-numeric. | — |
-| **Min** | `Min(a:int, b:int) - int` | Smaller of a, b. For floats use `MinF`. | ✓ |
-| **MinF** | `MinF(a:int\|float, b:int\|float) - float` | Smaller of a, b as float. | ✓ |
-| **MinOf** | `MinOf(arr:array) - int\|float\|nil` | Smallest element of a numeric array (type preserved: an int for an `[int]`, a float for a `[float]`). `nil` if empty or non-numeric. | — |
-| **Mod** | `Mod(a:int\|float, b:int\|float) - int\|float` | Floored modulo: the result takes the sign of b, so Mod(-1,5)=4. Two ints give an exact int, otherwise a float; b=0 raises `ModByZero` either way, as `%` does. | — |
-| **Pow** | `Pow(base:int\|float, exp:int\|float) - float` | base^exp. | ✓ |
-| **Product** | `Product(arr:array) - int\|float\|nil` | Product of array elements (int if all-int, else float; an `[int]` always gives an int and a `[float]` a float, which the compiler knows). `1` if empty (`1.0` for an empty `[float]`); `nil` if non-numeric. | — |
-| **Rad** | `Rad(x:int\|float) - float` | Convert degrees to radians. | ✓ |
-| **RandBool** | `RandBool() - bool` | Random boolean. | ✓ |
-| **RandChoice** | `RandChoice(arr:array) - any` | Random element from array. | — |
-| **RandFloat** | `RandFloat(min:int\|float, max:int\|float) - float` | Random float in [min, max]; min itself when they are equal. Raises `InvalidArguments` when min > max. | ✓ |
-| **Random** | `Random() - float` | Random float in [0.0, 1.0). | ✓ |
-| **RandomInt** | `RandomInt(min:int, max:int) - int` | Random integer in [min, max], both included. Raises `InvalidArguments` when min > max. | ✓ |
-| **Round** | `Round(x:int\|float) - int` | Round to nearest integer, halves away from zero: `Round(2.5)` is 3, `Round(-2.5)` is -3. | ✓ |
-| **RoundTo** | `RoundTo(x:int\|float, decimals:int) - float` | Round to `decimals` fractional digits (clamped 0..15). | ✓ |
-| **Sec** | `Sec(x:int\|float) - float` | Secant. | ✓ |
-| **Sech** | `Sech(x:int\|float) - float` | Hyperbolic secant. | ✓ |
-| **Sign** | `Sign(x:int\|float) - int` | Returns -1, 0, or 1. | ✓ |
-| **Sin** | `Sin(x:int\|float) - float` | Sine. | ✓ |
-| **Sinh** | `Sinh(x:int\|float) - float` | Hyperbolic sine. | ✓ |
-| **Sqrt** | `Sqrt(x:int\|float) - float` | Square root. | ✓ |
-| **Sum** | `Sum(arr:array) - int\|float\|nil` | Sum of array elements (int if all-int, else float; an `[int]` always gives an int and a `[float]` a float, which the compiler knows). `0` if empty (`0.0` for an empty `[float]`); `nil` if non-numeric. | — |
-| **Tan** | `Tan(x:int\|float) - float` | Tangent. | ✓ |
-| **Tanh** | `Tanh(x:int\|float) - float` | Hyperbolic tangent. | ✓ |
-| **Trunc** | `Trunc(x:int\|float) - float` | Truncate toward zero. | ✓ |
-| **Wrap** | `Wrap(x:int\|float, min:int\|float, max:int\|float) - float` | Wrap x into [min, max] range. | ✓ |
+| Function | Signature | Description |
+| ---------- | ----------- | ------------- |
+| **Abs** | `Abs(x:int) - int` | Absolute value. The smallest int has no positive counterpart and is returned unchanged. For a float use `AbsF`. |
+| **AbsF** | `AbsF(x:int\|float) - float` | Absolute value as float. |
+| **Acos** | `Acos(x:int\|float) - float` | Arc cosine (radians). |
+| **Acosh** | `Acosh(x:int\|float) - float` | Inverse hyperbolic cosine. |
+| **Acot** | `Acot(x:int\|float) - float` | Arc cotangent. |
+| **Acoth** | `Acoth(x:int\|float) - float` | Inverse hyperbolic cotangent. |
+| **Asin** | `Asin(x:int\|float) - float` | Arc sine (radians). |
+| **Asinh** | `Asinh(x:int\|float) - float` | Inverse hyperbolic sine. |
+| **Atan** | `Atan(x:int\|float) - float` | Arc tangent (radians). |
+| **Atan2** | `Atan2(y:int\|float, x:int\|float) - float` | Two-argument arc tangent. |
+| **Atanh** | `Atanh(x:int\|float) - float` | Inverse hyperbolic tangent. |
+| **Cbrt** | `Cbrt(x:int\|float) - float` | Cube root. |
+| **Ceil** | `Ceil(x:int\|float) - int` | Ceiling (round up). |
+| **Clamp** | `Clamp(x:int\|float, min:int\|float, max:int\|float) - float` | Clamp x to [min, max]. Raises `InvalidArguments` when min > max. |
+| **CopySign** | `CopySign(x:int\|float, y:int\|float) - float` | Returns magnitude of x with sign of y. |
+| **Cos** | `Cos(x:int\|float) - float` | Cosine. |
+| **Cosh** | `Cosh(x:int\|float) - float` | Hyperbolic cosine. |
+| **Cot** | `Cot(x:int\|float) - float` | Cotangent. |
+| **Csc** | `Csc(x:int\|float) - float` | Cosecant. |
+| **Csch** | `Csch(x:int\|float) - float` | Hyperbolic cosecant. |
+| **Deg** | `Deg(x:int\|float) - float` | Convert radians to degrees. |
+| **Exp** | `Exp(x:int\|float) - float` | e^x. |
+| **Floor** | `Floor(x:int\|float) - int` | Floor (round down). |
+| **Gcd** | `Gcd(a:int\|float, b:int\|float) - int` | Greatest common divisor (>= 0; signs ignored). Gcd(0,0)=0. |
+| **Hypot** | `Hypot(x:int\|float, y:int\|float) - float` | Euclidean distance sqrt(x²+y²). |
+| **IsEven** | `IsEven(x:int\|float) - bool` | `true` if x is even. |
+| **IsFinite** | `IsFinite(x:int\|float) - bool` | `true` if x is finite (not NaN or Inf). Note: return type is float in registry; treat as bool. |
+| **IsInteger** | `IsInteger(x:int\|float) - bool` | `true` if x has no fractional part. Note: return type is float in registry; treat as bool. |
+| **IsNaN** | `IsNaN(x:int\|float) - bool` | `true` if x is NaN. |
+| **IsNegative** | `IsNegative(x:int\|float) - bool` | `true` if x < 0. |
+| **IsOdd** | `IsOdd(x:int\|float) - bool` | `true` if x is odd. |
+| **IsPositive** | `IsPositive(x:int\|float) - bool` | `true` if x > 0. |
+| **Lcm** | `Lcm(a:int\|float, b:int\|float) - int` | Least common multiple (>= 0). Lcm(x,0)=0. May overflow int64 for large inputs. |
+| **Log** | `Log(x:int\|float) - float` | Natural logarithm. |
+| **Log10** | `Log10(x:int\|float) - float` | Base-10 logarithm. |
+| **LogBase** | `LogBase(x:int\|float, base:int\|float) - float` | Logarithm with arbitrary base. |
+| **Max** | `Max(a:int, b:int) - int` | Larger of a, b. For floats use `MaxF`. |
+| **MaxF** | `MaxF(a:int\|float, b:int\|float) - float` | Larger of a, b as float. |
+| **MaxOf** | `MaxOf(arr:array) - int\|float\|nil` | Largest element of a numeric array (type preserved: an int for an `[int]`, a float for a `[float]`). `nil` if empty or non-numeric. |
+| **Min** | `Min(a:int, b:int) - int` | Smaller of a, b. For floats use `MinF`. |
+| **MinF** | `MinF(a:int\|float, b:int\|float) - float` | Smaller of a, b as float. |
+| **MinOf** | `MinOf(arr:array) - int\|float\|nil` | Smallest element of a numeric array (type preserved: an int for an `[int]`, a float for a `[float]`). `nil` if empty or non-numeric. |
+| **Mod** | `Mod(a:int\|float, b:int\|float) - int\|float` | Floored modulo: the result takes the sign of b, so Mod(-1,5)=4. Two ints give an exact int, otherwise a float; b=0 raises `ModByZero` either way, as `%` does. |
+| **Pow** | `Pow(base:int\|float, exp:int\|float) - float` | base^exp. |
+| **Product** | `Product(arr:array) - int\|float\|nil` | Product of array elements (int if all-int, else float; an `[int]` always gives an int and a `[float]` a float, which the compiler knows). `1` if empty (`1.0` for an empty `[float]`); `nil` if non-numeric. |
+| **Rad** | `Rad(x:int\|float) - float` | Convert degrees to radians. |
+| **RandBool** | `RandBool() - bool` | Random boolean. |
+| **RandChoice** | `RandChoice(arr:array) - any` | Random element from array. |
+| **RandFloat** | `RandFloat(min:int\|float, max:int\|float) - float` | Random float in [min, max]; min itself when they are equal. Raises `InvalidArguments` when min > max. |
+| **Random** | `Random() - float` | Random float in [0.0, 1.0). |
+| **RandomInt** | `RandomInt(min:int, max:int) - int` | Random integer in [min, max], both included. Raises `InvalidArguments` when min > max. |
+| **Round** | `Round(x:int\|float) - int` | Round to nearest integer, halves away from zero: `Round(2.5)` is 3, `Round(-2.5)` is -3. |
+| **RoundTo** | `RoundTo(x:int\|float, decimals:int) - float` | Round to `decimals` fractional digits (clamped 0..15). |
+| **Sec** | `Sec(x:int\|float) - float` | Secant. |
+| **Sech** | `Sech(x:int\|float) - float` | Hyperbolic secant. |
+| **Sign** | `Sign(x:int\|float) - int` | Returns -1, 0, or 1. |
+| **Sin** | `Sin(x:int\|float) - float` | Sine. |
+| **Sinh** | `Sinh(x:int\|float) - float` | Hyperbolic sine. |
+| **Sqrt** | `Sqrt(x:int\|float) - float` | Square root. |
+| **Sum** | `Sum(arr:array) - int\|float\|nil` | Sum of array elements (int if all-int, else float; an `[int]` always gives an int and a `[float]` a float, which the compiler knows). `0` if empty (`0.0` for an empty `[float]`); `nil` if non-numeric. |
+| **Tan** | `Tan(x:int\|float) - float` | Tangent. |
+| **Tanh** | `Tanh(x:int\|float) - float` | Hyperbolic tangent. |
+| **Trunc** | `Trunc(x:int\|float) - float` | Truncate toward zero. |
+| **Wrap** | `Wrap(x:int\|float, min:int\|float, max:int\|float) - float` | Wrap x into [min, max] range. |
 
 **Additional scalar functions** (less common):
 
-| Function | Signature | Description | JIT |
-| ---------- | ----------- | ------------- | --- |
-| **Clamp01** | `Clamp01(x:int\|float) - float` | Clamp to [0.0, 1.0]. | ✓ |
-| **Combination** | `Combination(n:int, r:int) - int` | Binomial coefficient C(n,r); 0 when n or r is negative or r > n. Raises `InvalidArguments` when the result does not fit in an int. | ✓ |
-| **Distance** | `Distance(x1:int\|float, y1:int\|float, x2:int\|float, y2:int\|float) - float` | 2D Euclidean distance. | ✓ |
-| **Expm1** | `Expm1(x:int\|float) - float` | e^x − 1 (accurate near zero). | ✓ |
-| **Factorial** | `Factorial(n:int) - int` | n!; 0 for a negative n. Raises `InvalidArguments` past 20!, the largest that fits in an int. | ✓ |
-| **Fma** | `Fma(a:int\|float, b:int\|float, c:int\|float) - float` | a × b + c rounded once (fused multiply-add, like C `fma`). `a * b + c` rounds the product first, so the two can differ in the last bit: `Fma(0.1, 10.0, -1.0)` is `5.551115123125783e-17`, `0.1 * 10.0 - 1.0` is `0.0`. | ✓ |
-| **Fract** | `Fract(x:int\|float) - float` | Fractional part of x. | ✓ |
-| **IEEERemainder** | `IEEERemainder(x:int\|float, y:int\|float) - float` | IEEE 754 remainder. | ✓ |
-| **IsClose** | `IsClose(a:int\|float, b:int\|float, relTol?:int\|float, absTol?:int\|float) - bool` | Approximate equality check: true when \|a - b\| ≤ max(relTol × max(\|a\|, \|b\|), absTol). `relTol` defaults to 1e-6 and `absTol` to 1e-12, also when `nil` is passed. | ✓ |
-| **Lerp** | `Lerp(a:int\|float, b:int\|float, t:int\|float) - float` | Linear interpolation. | ✓ |
-| **Log1p** | `Log1p(x:int\|float) - float` | ln(1 + x) (accurate near zero). | ✓ |
-| **Log2** | `Log2(x:int\|float) - float` | Base-2 logarithm. | ✓ |
-| **Permutation** | `Permutation(n:int, r:int) - int` | P(n,r) ordered permutations; 0 when n or r is negative or r > n. Raises `InvalidArguments` when the result does not fit in an int. | ✓ |
+| Function | Signature | Description |
+| ---------- | ----------- | ------------- |
+| **Clamp01** | `Clamp01(x:int\|float) - float` | Clamp to [0.0, 1.0]. |
+| **Combination** | `Combination(n:int, r:int) - int` | Binomial coefficient C(n,r); 0 when n or r is negative or r > n. Raises `InvalidArguments` when the result does not fit in an int. |
+| **Distance** | `Distance(x1:int\|float, y1:int\|float, x2:int\|float, y2:int\|float) - float` | 2D Euclidean distance. |
+| **Expm1** | `Expm1(x:int\|float) - float` | e^x − 1 (accurate near zero). |
+| **Factorial** | `Factorial(n:int) - int` | n!; 0 for a negative n. Raises `InvalidArguments` past 20!, the largest that fits in an int. |
+| **Fma** | `Fma(a:int\|float, b:int\|float, c:int\|float) - float` | a × b + c rounded once (fused multiply-add, like C `fma`). `a * b + c` rounds the product first, so the two can differ in the last bit: `Fma(0.1, 10.0, -1.0)` is `5.551115123125783e-17`, `0.1 * 10.0 - 1.0` is `0.0`. |
+| **Fract** | `Fract(x:int\|float) - float` | Fractional part of x. |
+| **IEEERemainder** | `IEEERemainder(x:int\|float, y:int\|float) - float` | IEEE 754 remainder. |
+| **IsClose** | `IsClose(a:int\|float, b:int\|float, relTol?:int\|float, absTol?:int\|float) - bool` | Approximate equality check: true when \|a - b\| ≤ max(relTol × max(\|a\|, \|b\|), absTol). `relTol` defaults to 1e-6 and `absTol` to 1e-12, also when `nil` is passed. |
+| **Lerp** | `Lerp(a:int\|float, b:int\|float, t:int\|float) - float` | Linear interpolation. |
+| **Log1p** | `Log1p(x:int\|float) - float` | ln(1 + x) (accurate near zero). |
+| **Log2** | `Log2(x:int\|float) - float` | Base-2 logarithm. |
+| **Permutation** | `Permutation(n:int, r:int) - int` | P(n,r) ordered permutations; 0 when n or r is negative or r > n. Raises `InvalidArguments` when the result does not fit in an int. |
 
-**Special functions** (`Gamma`, `LnGamma`, `Erf`, `Erfc` run at native speed inside JIT functions):
+**Special functions**:
 
-| Function | Signature | Description | JIT |
-| ---------- | ----------- | ------------- | --- |
-| **Gamma** | `Gamma(x:int\|float) - float` | Gamma function Γ(x). | ✓ |
-| **LnGamma** | `LnGamma(x:int\|float) - float` | Natural log of \|Γ(x)\| (no overflow for large x). | ✓ |
-| **Digamma** | `Digamma(x:int\|float) - float` | Digamma ψ(x) = Γ'(x)/Γ(x). | ✓ |
-| **Beta** | `Beta(a:int\|float, b:int\|float) - float` | Beta function B(a,b) = Γ(a)Γ(b)/Γ(a+b). | ✓ |
-| **LnBeta** | `LnBeta(a:int\|float, b:int\|float) - float` | Natural log of B(a,b). | ✓ |
-| **Erf** | `Erf(x:int\|float) - float` | Error function. | ✓ |
-| **Erfc** | `Erfc(x:int\|float) - float` | Complementary error function 1−erf(x). | ✓ |
-| **GammaP** | `GammaP(a:int\|float, x:int\|float) - float` | Regularized lower incomplete gamma P(a,x) ∈ [0,1]. Chi²/gamma CDFs. | ✓ |
-| **GammaQ** | `GammaQ(a:int\|float, x:int\|float) - float` | Regularized upper incomplete gamma Q(a,x) = 1−P(a,x). | ✓ |
-| **BetaInc** | `BetaInc(a:int\|float, b:int\|float, x:int\|float) - float` | Regularized incomplete beta Iₓ(a,b) ∈ [0,1]. Student-t/F/beta CDFs. | ✓ |
+| Function | Signature | Description |
+| ---------- | ----------- | ------------- |
+| **Gamma** | `Gamma(x:int\|float) - float` | Gamma function Γ(x). |
+| **LnGamma** | `LnGamma(x:int\|float) - float` | Natural log of \|Γ(x)\| (no overflow for large x). |
+| **Digamma** | `Digamma(x:int\|float) - float` | Digamma ψ(x) = Γ'(x)/Γ(x). |
+| **Beta** | `Beta(a:int\|float, b:int\|float) - float` | Beta function B(a,b) = Γ(a)Γ(b)/Γ(a+b). |
+| **LnBeta** | `LnBeta(a:int\|float, b:int\|float) - float` | Natural log of B(a,b). |
+| **Erf** | `Erf(x:int\|float) - float` | Error function. |
+| **Erfc** | `Erfc(x:int\|float) - float` | Complementary error function 1−erf(x). |
+| **GammaP** | `GammaP(a:int\|float, x:int\|float) - float` | Regularized lower incomplete gamma P(a,x) ∈ [0,1]. Chi²/gamma CDFs. |
+| **GammaQ** | `GammaQ(a:int\|float, x:int\|float) - float` | Regularized upper incomplete gamma Q(a,x) = 1−P(a,x). |
+| **BetaInc** | `BetaInc(a:int\|float, b:int\|float, x:int\|float) - float` | Regularized incomplete beta Iₓ(a,b) ∈ [0,1]. Student-t/F/beta CDFs. |
 
-**Bit intrinsics** (integer operands; all four run at native speed inside JIT functions):
+**Bit intrinsics** (integer operands):
 
-| Function | Signature | Description | JIT |
-| ---------- | ----------- | ------------- | --- |
-| **BitCount** | `BitCount(n:int) - int` | Number of set bits in the 64-bit two's-complement representation of n. | ✓ |
-| **BitLength** | `BitLength(n:int) - int` | Minimum bits to represent \|n\| (0 for n=0). Equivalent to Python `int.bit_length()`. | ✓ |
-| **LeadingZeros** | `LeadingZeros(n:int) - int` | Number of leading zero bits in the 64-bit representation (64 when n=0). | ✓ |
-| **TrailingZeros** | `TrailingZeros(n:int) - int` | Number of trailing zero bits in the 64-bit representation (64 when n=0). | ✓ |
+| Function | Signature | Description |
+| ---------- | ----------- | ------------- |
+| **BitCount** | `BitCount(n:int) - int` | Number of set bits in the 64-bit two's-complement representation of n. |
+| **BitLength** | `BitLength(n:int) - int` | Minimum bits to represent \|n\| (0 for n=0). Equivalent to Python `int.bit_length()`. |
+| **LeadingZeros** | `LeadingZeros(n:int) - int` | Number of leading zero bits in the 64-bit representation (64 when n=0). |
+| **TrailingZeros** | `TrailingZeros(n:int) - int` | Number of trailing zero bits in the 64-bit representation (64 when n=0). |
 
 
 **Constants:**
@@ -3456,9 +3389,9 @@ procedural generation. Each generator is an independent stream; `Math.Random`
 and friends stay on the global CSPRNG. **Not cryptographic** - use
 `Crypto.RandomBytes` for keys and tokens.
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **New** | `New(seed?:int) - object` | Create a generator. Without a seed the stream is seeded from the OS CSPRNG (fast but non-reproducible). | — |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **New** | `New(seed?:int) - object` | Create a generator. Without a seed the stream is seeded from the OS CSPRNG (fast but non-reproducible). |
 
 Generator methods:
 
@@ -3489,11 +3422,11 @@ dying object back out through a handle. Use a handle for the back-reference in
 a pair (a child's link to its parent, an observer's link to its subject) so the
 pair forms no reference cycle - see *Reference cycles are never collected*.
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **Alive** | `Alive(h:instance) - bool` | `true` while the handle's target lives. | — |
-| **Create** | `Create(v:any) - instance` | A handle on `v`. Raises `Exception.InvalidArguments` for `nil`, a number, a bool or a char - values with no lifetime to observe. | — |
-| **Get** | `Get(h:instance) - any` | The target while it lives, `nil` afterwards. The result is an ordinary owning reference: keep it only as long as needed. Raises `Exception.InvalidArguments` for an instance that is not a handle. | — |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **Alive** | `Alive(h:instance) - bool` | `true` while the handle's target lives. |
+| **Create** | `Create(v:any) - instance` | A handle on `v`. Raises `Exception.InvalidArguments` for `nil`, a number, a bool or a char - values with no lifetime to observe. |
+| **Get** | `Get(h:instance) - any` | The target while it lives, `nil` afterwards. The result is an ordinary owning reference: keep it only as long as needed. Raises `Exception.InvalidArguments` for an instance that is not a handle. |
 
 - Handles never extend a lifetime: a value reached only through handles is
   freed as soon as its last owner lets go.
@@ -3525,43 +3458,43 @@ Unsafe raw memory access. Requires `--unsafe` flag. `ptr` = `int\|string\|block\
 
 > **Region requirement.** Every access is guarded: the `[ptr, ptr+width)` span must lie inside a **registered** region, otherwise the call raises `Forbidden/Invalid memory-access` and yields `nil`/no-op. Registered regions come from `Memory.Alloc`, `Memory.Pin`, or a `block`'s backing store (`Buffer.Create`/`GetAddress`). A plain `string` address is **not** registered, so passing a bare string is rejected — copy it into a block (`Buffer.FromString`) or `Pin` its address first.
 
-| Function | Signature | Description | JIT |
-| ---------- | ----------- | ------------- | --- |
-| **Alloc** | `Alloc(size:int) - int` | Allocate `size` bytes; returns the raw address. `0` if `size <= 0` or exceeds the 2 GiB per-allocation cap. Caller must `Free`. | ✓ `--unsafe` |
-| **BitClear** | `BitClear(ptr:int\|string\|block\|pointer, bit:int, offset?:int) - nil` | Clear bit `bit & 7` of the byte at `ptr`(+`offset`). | ✓ `--unsafe` |
-| **BitSet** | `BitSet(ptr:int\|string\|block\|pointer, bit:int, offset?:int) - nil` | Set bit `bit & 7` of the byte at `ptr`(+`offset`). | ✓ `--unsafe` |
-| **BitTest** | `BitTest(ptr:int\|string\|block\|pointer, bit:int, offset?:int) - bool` | `true` if bit `bit & 7` of the byte at `ptr`(+`offset`) is set. | ✓ `--unsafe` |
-| **BitToggle** | `BitToggle(ptr:int\|string\|block\|pointer, bit:int, offset?:int) - nil` | Flip bit `bit & 7` of the byte at `ptr`(+`offset`). | ✓ `--unsafe` |
-| **Compare** | `Compare(a:int\|string\|block\|pointer, b:int\|string\|block\|pointer, len:int) - int` | `memcmp(a, b)` over `len` bytes: negative when `a` sorts first, 0 when equal, positive otherwise. Region-guarded. | ✓ `--unsafe` |
-| **Copy** | `Copy(dst:int\|string\|block\|pointer, src:int\|string\|block\|pointer, len:int) - nil` | `memcpy` `len` bytes — the spans must **not** overlap (use `Move` if they might). Region-guarded. | ✓ `--unsafe` |
-| **Move** | `Move(dst:int\|string\|block\|pointer, src:int\|string\|block\|pointer, len:int) - nil` | `memmove` `len` bytes; the `dst` and `src` spans **may** overlap. Region-guarded. | ✓ `--unsafe` |
-| **Fill** | `Fill(addr:int\|string\|block\|pointer, value:int, len:int) - nil` | Set `len` bytes at `addr` to byte `value` (0–255). Region-guarded; `nil`/no-op out of region or on a bad value. | ✓ `--unsafe` |
-| **Free** | `Free(addr:int) - nil` | Release a region returned by `Alloc`; `Free(0)` does nothing. Any other address - a block's backing store, a `Pin`ned region, an interior pointer - raises `Forbidden/Invalid memory-access` and is left untouched. | ✓ `--unsafe` |
-| **IsLittleEndian** | `IsLittleEndian() - bool` | `true` if host is little-endian. | — |
-| **Pin** | `Pin(addr:int, size:int) - int` | Register an externally-owned region (e.g. an FFI buffer) so the peek/poke guards accept it; returns `addr`. `0` for `addr <= 0`, a `size` that is not below the 2 GiB per-allocation cap, or a span that wraps around. Does not allocate or take ownership; the caller vouches for the memory (a pinned span nothing backs is a wild read). **Must be paired with `Unpin`** — a region left pinned at exit is reported as a leaked block region (and fails under `--mem`). | ✓ `--unsafe` |
-| **Process** | `Process(addr:int, len:int, elemSize:int, fn:function) - bool` | In-place map: for each of `len` elements of `elemSize` (1/2/4/8) bytes at `addr`, calls `fn(value:int, index:int)` and stores the integer it returns back, truncated to the element width. `false` on a bad size or length or an unregistered span; a `fn` that cannot take `(value, index)` raises `InvalidArguments`, as any call does; `nil` if `fn` raised. At most 128 Mi elements per call (a 1 GiB span with 8-byte elements). | — |
-| **ProcessCallback** | `ProcessCallback(fn, address:int, start:int, len:int, cb)` | Processes a raw memory range with your worker function `fn(address, start, len)` (which reads/writes it via `Memory.Read*`/`Write*`), then calls `cb(address, result)` when finished. Runs on another CPU core when `fn` is simple enough (only `Memory.Read*`/`Write*` on that address, plain number math, no calls or allocations) — otherwise runs normally, same result. **Don't allocate or free memory while the job is running.** | ✓ `--unsafe` |
-| **ProcessEvent** | `ProcessEvent(fn, address:int, start:int, len:int, eventId:int)` | Like `ProcessCallback`, but signals event `eventId` with the result instead of calling a callback. Wait for several with `Event.WaitFor([ids])`. | ✓ `--unsafe` |
-| **Read8** | `Read8(ptr:int\|string\|block\|pointer, offset?:int) - int` | Read 1 byte at ptr+offset. | ✓ `--unsafe` |
-| **Read16** | `Read16(ptr:int\|string\|block\|pointer, offset?:int) - int` | Read 2 bytes, host byte order (little-endian on every supported target). | ✓ `--unsafe` |
-| **Read32** | `Read32(ptr:int\|string\|block\|pointer, offset?:int) - int` | Read 4 bytes, host byte order (little-endian on every supported target). | ✓ `--unsafe` |
-| **Read64** | `Read64(ptr:int\|string\|block\|pointer, offset?:int) - int` | Read 8 bytes, host byte order (little-endian on every supported target). | ✓ `--unsafe` |
-| **ReadBytes** | `ReadBytes(ptr:int\|string\|block\|pointer, offset?:int) - block\|nil` | Read a NUL-terminated byte run at `ptr`(+`offset`) into a new block (excluding the terminator). The scan is bounded to the registered region. Raises `Forbidden/Invalid memory-access` outside every registered region; `nil` when no terminator lies inside it. | ✓ owned¹ `--unsafe` |
-| **ReadFloat32** | `ReadFloat32(ptr:int\|string\|block\|pointer, offset?:int) - float` | Read IEEE-754 single. | ✓ `--unsafe` |
-| **ReadFloat64** | `ReadFloat64(ptr:int\|string\|block\|pointer, offset?:int) - float` | Read IEEE-754 double. | ✓ `--unsafe` |
-| **ReadString** | `ReadString(ptr:int\|string\|block\|pointer, offset?:int) - string\|nil` | Read a NUL-terminated string from `ptr`(+`offset`). The scan is bounded to the registered region (never runs off the allocation). Raises `Forbidden/Invalid memory-access` outside every registered region; `nil` when no terminator lies inside it. | ✓ owned¹ `--unsafe` |
-| **Swap16** | `Swap16(v:int) - int` | Byte-swap 16-bit value. No `--unsafe` needed. | ✓ |
-| **Swap32** | `Swap32(v:int) - int` | Byte-swap 32-bit value. No `--unsafe` needed. | ✓ |
-| **Swap64** | `Swap64(v:int) - int` | Byte-swap 64-bit value. No `--unsafe` needed. | ✓ |
-| **Unpin** | `Unpin(addr:int) - bool` | Remove a region previously registered with `Pin`; returns `true` if it was tracked. A block's backing store or an `Alloc` region is left alone (`false`). Does not free the underlying memory. | ✓ `--unsafe` |
-| **Write8** | `Write8(ptr:int\|string\|block\|pointer, value:int, offset?:int) - nil` | Write 1 byte. | ✓ `--unsafe` |
-| **Write16** | `Write16(ptr:int\|string\|block\|pointer, value:int, offset?:int) - nil` | Write 2 bytes, host byte order. | ✓ `--unsafe` |
-| **Write32** | `Write32(ptr:int\|string\|block\|pointer, value:int, offset?:int) - nil` | Write 4 bytes, host byte order. | ✓ `--unsafe` |
-| **Write64** | `Write64(ptr:int\|string\|block\|pointer, value:int, offset?:int) - nil` | Write 8 bytes, host byte order. | ✓ `--unsafe` |
-| **WriteBytes** | `WriteBytes(ptr:int\|string\|block\|pointer, s:string, offset?:int) - nil` | Write all `len(s)` bytes of `s` (no NUL terminator) at `ptr`(+`offset`). Region-guarded. | ✓ `--unsafe` |
-| **WriteFloat32** | `WriteFloat32(ptr:int\|string\|block\|pointer, value:float, offset?:int) - nil` | Write IEEE-754 single. | ✓ `--unsafe` |
-| **WriteFloat64** | `WriteFloat64(ptr:int\|string\|block\|pointer, value:float, offset?:int) - nil` | Write IEEE-754 double. | ✓ `--unsafe` |
-| **WriteString** | `WriteString(ptr:int\|string\|block\|pointer, s:string, offset?:int) - nil` | Write all `len(s)` bytes of `s` plus a NUL terminator at `ptr`(+`offset`). Region-guarded. | ✓ `--unsafe` |
+| Function | Signature | Description |
+| ---------- | ----------- | ------------- |
+| **Alloc** | `Alloc(size:int) - int` | Allocate `size` bytes; returns the raw address. `0` if `size <= 0` or exceeds the 2 GiB per-allocation cap. Caller must `Free`. |
+| **BitClear** | `BitClear(ptr:int\|string\|block\|pointer, bit:int, offset?:int) - nil` | Clear bit `bit & 7` of the byte at `ptr`(+`offset`). |
+| **BitSet** | `BitSet(ptr:int\|string\|block\|pointer, bit:int, offset?:int) - nil` | Set bit `bit & 7` of the byte at `ptr`(+`offset`). |
+| **BitTest** | `BitTest(ptr:int\|string\|block\|pointer, bit:int, offset?:int) - bool` | `true` if bit `bit & 7` of the byte at `ptr`(+`offset`) is set. |
+| **BitToggle** | `BitToggle(ptr:int\|string\|block\|pointer, bit:int, offset?:int) - nil` | Flip bit `bit & 7` of the byte at `ptr`(+`offset`). |
+| **Compare** | `Compare(a:int\|string\|block\|pointer, b:int\|string\|block\|pointer, len:int) - int` | `memcmp(a, b)` over `len` bytes: negative when `a` sorts first, 0 when equal, positive otherwise. Region-guarded. |
+| **Copy** | `Copy(dst:int\|string\|block\|pointer, src:int\|string\|block\|pointer, len:int) - nil` | `memcpy` `len` bytes — the spans must **not** overlap (use `Move` if they might). Region-guarded. |
+| **Move** | `Move(dst:int\|string\|block\|pointer, src:int\|string\|block\|pointer, len:int) - nil` | `memmove` `len` bytes; the `dst` and `src` spans **may** overlap. Region-guarded. |
+| **Fill** | `Fill(addr:int\|string\|block\|pointer, value:int, len:int) - nil` | Set `len` bytes at `addr` to byte `value` (0–255). Region-guarded; `nil`/no-op out of region or on a bad value. |
+| **Free** | `Free(addr:int) - nil` | Release a region returned by `Alloc`; `Free(0)` does nothing. Any other address - a block's backing store, a `Pin`ned region, an interior pointer - raises `Forbidden/Invalid memory-access` and is left untouched. |
+| **IsLittleEndian** | `IsLittleEndian() - bool` | `true` if host is little-endian. |
+| **Pin** | `Pin(addr:int, size:int) - int` | Register an externally-owned region (e.g. an FFI buffer) so the peek/poke guards accept it; returns `addr`. `0` for `addr <= 0`, a `size` that is not below the 2 GiB per-allocation cap, or a span that wraps around. Does not allocate or take ownership; the caller vouches for the memory (a pinned span nothing backs is a wild read). **Must be paired with `Unpin`** — a region left pinned at exit is reported as a leaked block region (and fails under `--mem`). |
+| **Process** | `Process(addr:int, len:int, elemSize:int, fn:function) - bool` | In-place map: for each of `len` elements of `elemSize` (1/2/4/8) bytes at `addr`, calls `fn(value:int, index:int)` and stores the integer it returns back, truncated to the element width. `false` on a bad size or length or an unregistered span; a `fn` that cannot take `(value, index)` raises `InvalidArguments`, as any call does; `nil` if `fn` raised. At most 128 Mi elements per call (a 1 GiB span with 8-byte elements). |
+| **ProcessCallback** | `ProcessCallback(fn, address:int, start:int, len:int, cb)` | Processes a raw memory range with your worker function `fn(address, start, len)` (which reads/writes it via `Memory.Read*`/`Write*`), then calls `cb(address, result)`; both run before the call returns. |
+| **ProcessEvent** | `ProcessEvent(fn, address:int, start:int, len:int, eventId:int)` | Like `ProcessCallback`, but signals event `eventId` with the result instead of calling a callback. Wait for several with `Event.WaitFor([ids])`. |
+| **Read8** | `Read8(ptr:int\|string\|block\|pointer, offset?:int) - int` | Read 1 byte at ptr+offset. |
+| **Read16** | `Read16(ptr:int\|string\|block\|pointer, offset?:int) - int` | Read 2 bytes, host byte order (little-endian on every supported target). |
+| **Read32** | `Read32(ptr:int\|string\|block\|pointer, offset?:int) - int` | Read 4 bytes, host byte order (little-endian on every supported target). |
+| **Read64** | `Read64(ptr:int\|string\|block\|pointer, offset?:int) - int` | Read 8 bytes, host byte order (little-endian on every supported target). |
+| **ReadBytes** | `ReadBytes(ptr:int\|string\|block\|pointer, offset?:int) - block\|nil` | Read a NUL-terminated byte run at `ptr`(+`offset`) into a new block (excluding the terminator). The scan is bounded to the registered region. Raises `Forbidden/Invalid memory-access` outside every registered region; `nil` when no terminator lies inside it. |
+| **ReadFloat32** | `ReadFloat32(ptr:int\|string\|block\|pointer, offset?:int) - float` | Read IEEE-754 single. |
+| **ReadFloat64** | `ReadFloat64(ptr:int\|string\|block\|pointer, offset?:int) - float` | Read IEEE-754 double. |
+| **ReadString** | `ReadString(ptr:int\|string\|block\|pointer, offset?:int) - string\|nil` | Read a NUL-terminated string from `ptr`(+`offset`). The scan is bounded to the registered region (never runs off the allocation). Raises `Forbidden/Invalid memory-access` outside every registered region; `nil` when no terminator lies inside it. |
+| **Swap16** | `Swap16(v:int) - int` | Byte-swap 16-bit value. No `--unsafe` needed. |
+| **Swap32** | `Swap32(v:int) - int` | Byte-swap 32-bit value. No `--unsafe` needed. |
+| **Swap64** | `Swap64(v:int) - int` | Byte-swap 64-bit value. No `--unsafe` needed. |
+| **Unpin** | `Unpin(addr:int) - bool` | Remove a region previously registered with `Pin`; returns `true` if it was tracked. A block's backing store or an `Alloc` region is left alone (`false`). Does not free the underlying memory. |
+| **Write8** | `Write8(ptr:int\|string\|block\|pointer, value:int, offset?:int) - nil` | Write 1 byte. |
+| **Write16** | `Write16(ptr:int\|string\|block\|pointer, value:int, offset?:int) - nil` | Write 2 bytes, host byte order. |
+| **Write32** | `Write32(ptr:int\|string\|block\|pointer, value:int, offset?:int) - nil` | Write 4 bytes, host byte order. |
+| **Write64** | `Write64(ptr:int\|string\|block\|pointer, value:int, offset?:int) - nil` | Write 8 bytes, host byte order. |
+| **WriteBytes** | `WriteBytes(ptr:int\|string\|block\|pointer, s:string, offset?:int) - nil` | Write all `len(s)` bytes of `s` (no NUL terminator) at `ptr`(+`offset`). Region-guarded. |
+| **WriteFloat32** | `WriteFloat32(ptr:int\|string\|block\|pointer, value:float, offset?:int) - nil` | Write IEEE-754 single. |
+| **WriteFloat64** | `WriteFloat64(ptr:int\|string\|block\|pointer, value:float, offset?:int) - nil` | Write IEEE-754 double. |
+| **WriteString** | `WriteString(ptr:int\|string\|block\|pointer, s:string, offset?:int) - nil` | Write all `len(s)` bytes of `s` plus a NUL terminator at `ptr`(+`offset`). Region-guarded. |
 
 ---
 
@@ -3571,32 +3504,32 @@ Namespace: **`Net`**
 
 Network utility functions: DNS resolution, IP parsing/conversion, address classification, CIDR math, and connectivity checks. Available on all platforms. Synchronous resolvers (`ResolveDNS`, `ResolveIPv4`, `ResolveIPv6`, `ReverseDNS`) block the single-threaded VM for the duration of the lookup — prefer the `*Async` forms on hot/UI paths.
 
-| Function | Signature | Description | JIT |
-| ---------- | ----------- |------------- | --- |
-| **BytesToIP** | `BytesToIP(bytes:array) - string\|nil` | Convert a 4- (IPv4) or 16-element (IPv6) byte array to an IP string. `nil` for any other length. | — |
-| **GetHostname** | `GetHostname() - string\|nil` | Returns machine hostname, or `nil` on error. | — |
-| **GetLocalIP** | `GetLocalIP() - string\|nil` | Returns primary local IP address (IPv4 preferred; falls back to IPv6). `nil` if fully offline. | — |
-| **IpInRange** | `IpInRange(ip:string, cidr:string) - bool` | `true` if `ip` falls inside `cidr` (e.g. `"10.1.2.3", "10.0.0.0/8"`). A v4 address is never inside a v6 range. `false` on malformed input. | — |
-| **IpToBytes** | `IpToBytes(ip:string) - array\|nil` | Convert an IP string to its byte array (4 or 16 ints). `nil` if not a valid literal. | — |
-| **IPVersion** | `IPVersion(ip:string) - int` | `4`, `6`, or `0` if `ip` is not a valid literal. | — |
-| **IsLinkLocal** | `IsLinkLocal(ip:string) - bool` | `true` for `169.254.0.0/16` or `fe80::/10`. | — |
-| **IsLoopback** | `IsLoopback(ip:string) - bool` | `true` for `127.0.0.0/8` or `::1`. | — |
-| **IsMulticast** | `IsMulticast(ip:string) - bool` | `true` for `224.0.0.0/4` or `ff00::/8`. | — |
-| **IsPrivate** | `IsPrivate(ip:string) - bool` | `true` for RFC1918 (`10/8`, `172.16/12`, `192.168/16`) or IPv6 ULA `fc00::/7`. IPv4-mapped IPv6 is unwrapped first. | — |
-| **IsReachable** | `IsReachable(host:string, port:int, timeoutMs?:int) - bool` | TCP reachability check. Resolves both IPv4 and IPv6 and tries each under one total deadline. `timeoutMs` defaults to 1000 (clamped to a sane range). | — |
-| **IsReachableAsync** | `IsReachableAsync(host:string, port:int, timeoutMs?:int) - fiber` | Non-blocking `IsReachable`. Use with `await`; resolves to a bool. | — |
-| **IsValidIP** | `IsValidIP(s:string) - bool` | `true` if string is a valid IPv4 or IPv6 literal. | — |
-| **IsValidIPv4** | `IsValidIPv4(s:string) - bool` | `true` only for a valid IPv4 literal. | — |
-| **IsValidIPv6** | `IsValidIPv6(s:string) - bool` | `true` only for a valid IPv6 literal. | — |
-| **ParseCIDR** | `ParseCIDR(cidr:string) - object\|nil` | Parse `addr/prefix` into `{ network, prefix, version }` (plus `netmask`, `broadcast` for IPv4). `nil` on malformed input or out-of-range prefix. | — |
-| **ResolveDNS** | `ResolveDNS(host:string) - array` | Resolve hostname to array of IP strings (IPv4 and IPv6), capped at 32. Empty array on failure. | — |
-| **ResolveDNSAsync** | `ResolveDNSAsync(host:string) - fiber` | Non-blocking `ResolveDNS`. Use with `await`. Other fibers run during the DNS lookup. | — |
-| **ResolveIPv4** | `ResolveIPv4(host:string) - array` | Resolve to array of IPv4 address strings. | — |
-| **ResolveIPv4Async** | `ResolveIPv4Async(host:string) - fiber` | Non-blocking `ResolveIPv4`. Use with `await`. Other fibers run during the DNS lookup. | — |
-| **ResolveIPv6** | `ResolveIPv6(host:string) - array` | Resolve to array of IPv6 address strings. | — |
-| **ResolveIPv6Async** | `ResolveIPv6Async(host:string) - fiber` | Non-blocking `ResolveIPv6`. Use with `await`. Other fibers run during the DNS lookup. | — |
-| **ReverseDNS** | `ReverseDNS(ip:string) - string\|nil` | Reverse lookup: IP → hostname. `nil` on a bad literal / no PTR record. | — |
-| **ReverseDNSAsync** | `ReverseDNSAsync(ip:string) - fiber` | Non-blocking `ReverseDNS`. Use with `await`; resolves to the hostname string, or `nil` on a bad literal / no PTR record. | — |
+| Function | Signature | Description |
+| ---------- | ----------- |------------- |
+| **BytesToIP** | `BytesToIP(bytes:array) - string\|nil` | Convert a 4- (IPv4) or 16-element (IPv6) byte array to an IP string. `nil` for any other length. |
+| **GetHostname** | `GetHostname() - string\|nil` | Returns machine hostname, or `nil` on error. |
+| **GetLocalIP** | `GetLocalIP() - string\|nil` | Returns primary local IP address (IPv4 preferred; falls back to IPv6). `nil` if fully offline. |
+| **IpInRange** | `IpInRange(ip:string, cidr:string) - bool` | `true` if `ip` falls inside `cidr` (e.g. `"10.1.2.3", "10.0.0.0/8"`). A v4 address is never inside a v6 range. `false` on malformed input. |
+| **IpToBytes** | `IpToBytes(ip:string) - array\|nil` | Convert an IP string to its byte array (4 or 16 ints). `nil` if not a valid literal. |
+| **IPVersion** | `IPVersion(ip:string) - int` | `4`, `6`, or `0` if `ip` is not a valid literal. |
+| **IsLinkLocal** | `IsLinkLocal(ip:string) - bool` | `true` for `169.254.0.0/16` or `fe80::/10`. |
+| **IsLoopback** | `IsLoopback(ip:string) - bool` | `true` for `127.0.0.0/8` or `::1`. |
+| **IsMulticast** | `IsMulticast(ip:string) - bool` | `true` for `224.0.0.0/4` or `ff00::/8`. |
+| **IsPrivate** | `IsPrivate(ip:string) - bool` | `true` for RFC1918 (`10/8`, `172.16/12`, `192.168/16`) or IPv6 ULA `fc00::/7`. IPv4-mapped IPv6 is unwrapped first. |
+| **IsReachable** | `IsReachable(host:string, port:int, timeoutMs?:int) - bool` | TCP reachability check. Resolves both IPv4 and IPv6 and tries each under one total deadline. `timeoutMs` defaults to 1000 (clamped to a sane range). |
+| **IsReachableAsync** | `IsReachableAsync(host:string, port:int, timeoutMs?:int) - fiber` | Non-blocking `IsReachable`. Use with `await`; resolves to a bool. |
+| **IsValidIP** | `IsValidIP(s:string) - bool` | `true` if string is a valid IPv4 or IPv6 literal. |
+| **IsValidIPv4** | `IsValidIPv4(s:string) - bool` | `true` only for a valid IPv4 literal. |
+| **IsValidIPv6** | `IsValidIPv6(s:string) - bool` | `true` only for a valid IPv6 literal. |
+| **ParseCIDR** | `ParseCIDR(cidr:string) - object\|nil` | Parse `addr/prefix` into `{ network, prefix, version }` (plus `netmask`, `broadcast` for IPv4). `nil` on malformed input or out-of-range prefix. |
+| **ResolveDNS** | `ResolveDNS(host:string) - array` | Resolve hostname to array of IP strings (IPv4 and IPv6), capped at 32. Empty array on failure. |
+| **ResolveDNSAsync** | `ResolveDNSAsync(host:string) - fiber` | Non-blocking `ResolveDNS`. Use with `await`. Other fibers run during the DNS lookup. |
+| **ResolveIPv4** | `ResolveIPv4(host:string) - array` | Resolve to array of IPv4 address strings. |
+| **ResolveIPv4Async** | `ResolveIPv4Async(host:string) - fiber` | Non-blocking `ResolveIPv4`. Use with `await`. Other fibers run during the DNS lookup. |
+| **ResolveIPv6** | `ResolveIPv6(host:string) - array` | Resolve to array of IPv6 address strings. |
+| **ResolveIPv6Async** | `ResolveIPv6Async(host:string) - fiber` | Non-blocking `ResolveIPv6`. Use with `await`. Other fibers run during the DNS lookup. |
+| **ReverseDNS** | `ReverseDNS(ip:string) - string\|nil` | Reverse lookup: IP → hostname. `nil` on a bad literal / no PTR record. |
+| **ReverseDNSAsync** | `ReverseDNSAsync(ip:string) - fiber` | Non-blocking `ReverseDNS`. Use with `await`; resolves to the hostname string, or `nil` on a bad literal / no PTR record. |
 
 ---
 
@@ -3619,32 +3552,32 @@ reflection order is the class's declaration order. A `foreach` over an object
 may delete members as it goes but must not add any; loop over `Object.Keys(obj)`
 to add (see *Foreach* in the guide).
 
-| Function | Signature | Description | JIT |
-| ---------- | ----------- | ------------- | --- |
-| **Clear** | `Clear(obj:object) - bool\|nil` | Remove all properties from `obj`. Mutates. Raises if `obj` is frozen. | — |
-| **Clone** | `Clone(value:any) - any` | Deep clone: scalars, strings, arrays, objects, classes and instances are copied recursively, and a buffer's bytes are copied; functions (bound and FFI ones too), builtins, modules, exceptions, fibers and streams are shared (ref-counted, not copied). A **cyclic** value (or nesting past the clone-depth limit) raises `Exception.NestingError` rather than looping forever. | — |
-| **Count** | `Count(obj:object\|instance\|class) - int` | Number of properties (object) or declared fields (instance/class); `0` for anything else. | ✓ |
-| **Delete** | `Delete(obj:object, key:string\|int\|char) - bool` | Delete property `key`. Returns `true` if existed. Raises if `obj` is frozen. | — |
-| **Entries** | `Entries(obj:object\|instance\|class) - array` | Array of `[key, value]` pairs (object properties, or field name → value). | — |
-| **Freeze** | `Freeze(obj:object) - bool` | Makes `obj` read-only. Any subsequent write throws — including via `Merge`/`Delete`/`Clear`. Shallow only. Returns `false` for a non-object. Query with `IsFrozen`. | — |
-| **FromEntries** | `FromEntries(pairs:array) - object` | Inverse of `Entries`: builds an object from an array of `[key, value]` pairs. A key is a string, or an int or char standing for its text. A later duplicate key overwrites the earlier. Raises `InvalidArguments` for a malformed entry or any other key. | — |
-| **FromKeys** | `FromKeys(arr:array, value:any) - object` | Creates new object from an array of keys, all set to `value`. A key is a string, or an int or char standing for its text (`[1, 2]` gives the properties `"1"` and `"2"`). `nil` if `arr` is nil or holds any other key. | — |
-| **All** | `All(obj:object, func:fn) - bool` | Returns `true` if `fn(key, value)` is truthy for every entry. Returns `true` for an empty object. | — |
-| **Any** | `Any(obj:object, func:fn) - bool` | Returns `true` if `fn(key, value)` is truthy for at least one entry. Returns `false` for an empty object. | — |
-| **HasKey** | `HasKey(obj:object, key:string\|int\|char) - bool` | `true` if property `key` exists; `false` for anything that is not an object. | ✓ |
-| **Invert** | `Invert(obj:object) - object` | Returns a new object with keys and values swapped. Values are coerced to string to become keys. | — |
-| **IsFrozen** | `IsFrozen(obj:object) - bool` | `true` if `obj` was frozen by `Freeze`. `false` for an unfrozen object or a non-object. | ✓ |
-| **IsNil** | `IsNil(val:any) - bool` | `true` if `val` is `nil`. Single-arg; usable as a fast-path callback to `Array.Where`, `Array.Find`, `Array.Count`, etc. | ✓ |
-| **Keys** | `Keys(obj:object\|instance\|class) - array` | Array of property names (object) or field names (instance/class). | — |
-| **MapKeys** | `MapKeys(obj:object, func:fn) - object` | Returns a new object with keys transformed by `fn(key)`. Values are kept; new keys are coerced to string. Builtin functions (e.g. `String.ToUpper`) use the fast path. | — |
-| **Merge** | `Merge(dst:object, src:object) - bool` | Copy all `src` properties into `dst`. Mutates `dst`. Shallow. Raises if `dst` is frozen. | — |
-| **NotNil** | `NotNil(val:any) - bool` | `true` if `val` is not `nil`. Single-arg; usable as a fast-path callback to `Array.Where`, `Array.Find`, `Array.Count`, etc. | ✓ |
-| **Pick** | `Pick(obj:object, keys:array) - object` | Returns new object with only the listed keys: strings, or ints or chars standing for their text. `nil` if `keys` holds any other key. | — |
-| **Reduce** | `Reduce(obj:object, func:fn, initial:any) - any` | Folds over entries: `acc = fn(acc, key, value)` starting from `initial`. | — |
-| **Select** | `Select(obj:object, func:fn ) - object` | Returns new object with values transformed by `fn(key, value)`. | — |
-| **TryGet** | `TryGet(obj:object, key:string\|int\|char, default:any) - any` | Returns `obj[key]` if present, otherwise `default`. | — |
-| **Values** | `Values(obj:object\|instance\|class) - array` | Array of property values (object) or field values (instance/class). | — |
-| **Where** | `Where(obj:object, func:fn ) - object` | Returns new object containing only keys where `fn(key, value)` is truthy. | — |
+| Function | Signature | Description |
+| ---------- | ----------- | ------------- |
+| **Clear** | `Clear(obj:object) - bool\|nil` | Remove all properties from `obj`. Mutates. Raises if `obj` is frozen. |
+| **Clone** | `Clone(value:any) - any` | Deep clone: scalars, strings, arrays, objects, classes and instances are copied recursively, and a buffer's bytes are copied; functions (bound and FFI ones too), builtins, modules, exceptions, fibers and streams are shared (ref-counted, not copied). A **cyclic** value (or nesting past the clone-depth limit) raises `Exception.NestingError` rather than looping forever. |
+| **Count** | `Count(obj:object\|instance\|class) - int` | Number of properties (object) or declared fields (instance/class); `0` for anything else. |
+| **Delete** | `Delete(obj:object, key:string\|int\|char) - bool` | Delete property `key`. Returns `true` if existed. Raises if `obj` is frozen. |
+| **Entries** | `Entries(obj:object\|instance\|class) - array` | Array of `[key, value]` pairs (object properties, or field name → value). |
+| **Freeze** | `Freeze(obj:object) - bool` | Makes `obj` read-only. Any subsequent write throws — including via `Merge`/`Delete`/`Clear`. Shallow only. Returns `false` for a non-object. Query with `IsFrozen`. |
+| **FromEntries** | `FromEntries(pairs:array) - object` | Inverse of `Entries`: builds an object from an array of `[key, value]` pairs. A key is a string, or an int or char standing for its text. A later duplicate key overwrites the earlier. Raises `InvalidArguments` for a malformed entry or any other key. |
+| **FromKeys** | `FromKeys(arr:array, value:any) - object` | Creates new object from an array of keys, all set to `value`. A key is a string, or an int or char standing for its text (`[1, 2]` gives the properties `"1"` and `"2"`). `nil` if `arr` is nil or holds any other key. |
+| **All** | `All(obj:object, func:fn) - bool` | Returns `true` if `fn(key, value)` is truthy for every entry. Returns `true` for an empty object. |
+| **Any** | `Any(obj:object, func:fn) - bool` | Returns `true` if `fn(key, value)` is truthy for at least one entry. Returns `false` for an empty object. |
+| **HasKey** | `HasKey(obj:object, key:string\|int\|char) - bool` | `true` if property `key` exists; `false` for anything that is not an object. |
+| **Invert** | `Invert(obj:object) - object` | Returns a new object with keys and values swapped. Values are coerced to string to become keys. |
+| **IsFrozen** | `IsFrozen(obj:object) - bool` | `true` if `obj` was frozen by `Freeze`. `false` for an unfrozen object or a non-object. |
+| **IsNil** | `IsNil(val:any) - bool` | `true` if `val` is `nil`. Single-arg; usable as a fast-path callback to `Array.Where`, `Array.Find`, `Array.Count`, etc. |
+| **Keys** | `Keys(obj:object\|instance\|class) - array` | Array of property names (object) or field names (instance/class). |
+| **MapKeys** | `MapKeys(obj:object, func:fn) - object` | Returns a new object with keys transformed by `fn(key)`. Values are kept; new keys are coerced to string. Builtin functions (e.g. `String.ToUpper`) use the fast path. |
+| **Merge** | `Merge(dst:object, src:object) - bool` | Copy all `src` properties into `dst`. Mutates `dst`. Shallow. Raises if `dst` is frozen. |
+| **NotNil** | `NotNil(val:any) - bool` | `true` if `val` is not `nil`. Single-arg; usable as a fast-path callback to `Array.Where`, `Array.Find`, `Array.Count`, etc. |
+| **Pick** | `Pick(obj:object, keys:array) - object` | Returns new object with only the listed keys: strings, or ints or chars standing for their text. `nil` if `keys` holds any other key. |
+| **Reduce** | `Reduce(obj:object, func:fn, initial:any) - any` | Folds over entries: `acc = fn(acc, key, value)` starting from `initial`. |
+| **Select** | `Select(obj:object, func:fn ) - object` | Returns new object with values transformed by `fn(key, value)`. |
+| **TryGet** | `TryGet(obj:object, key:string\|int\|char, default:any) - any` | Returns `obj[key]` if present, otherwise `default`. |
+| **Values** | `Values(obj:object\|instance\|class) - array` | Array of property values (object) or field values (instance/class). |
+| **Where** | `Where(obj:object, func:fn ) - object` | Returns new object containing only keys where `fn(key, value)` is truthy. |
 
 #### Object instance method syntax
 
@@ -3692,31 +3625,31 @@ Type.Assert(x, Type.Number, "expected a number");
 
 #### Functions
 
-| Function | Signature | Description | JIT |
-| ---------- | ----------- | ------------- | --- |
-| **Assert** | `Assert(x:any, mask:int, msg?:string) - bool` | Throws `InvalidArguments` if `type(x)` does not match `mask`. Optional custom message. Returns `true` on success. | ✓ |
-| **Is** | `Is(x:any, mask:int) - bool` | Returns `true` if `type(x)` matches any bit in `mask`. Use with composite constants. | ✓ |
-| **IsArray** | `IsArray(x:any) - bool` | `true` if `x` is an array. Single-arg; usable as a fast-path callback to `Array.Where`, `Array.Select`, `Array.Count`, etc. | ✓ |
-| **IsBlock** | `IsBlock(x:any) - bool` | `true` if `x` is a memory block/typed buffer. | ✓ |
-| **IsBool** | `IsBool(x:any) - bool` | `true` if `x` is a bool. | ✓ |
-| **IsCallable** | `IsCallable(x:any) - bool` | `true` if `x` is any callable: function, builtin, **bound method**, or FFI. Superset of `IsFunction`. | ✓ |
-| **IsChar** | `IsChar(x:any) - bool` | `true` if `x` is a character. | ✓ |
-| **IsClass** | `IsClass(x:any) - bool` | `true` if `x` is a class definition. For "is `x` an instance of class `C`" use `Class.InstanceOf`. | ✓ |
-| **IsException** | `IsException(x:any) - bool` | `true` if `x` is an exception object. | ✓ |
-| **IsFiber** | `IsFiber(x:any) - bool` | `true` if `x` is a fiber. | ✓ |
-| **IsFloat** | `IsFloat(x:any) - bool` | `true` if `x` is a float. | ✓ |
-| **IsFunction** | `IsFunction(x:any) - bool` | `true` if `x` is a plain function, builtin, or FFI function. Does **not** include bound methods - use `IsCallable` for those. | ✓ |
-| **IsInstance** | `IsInstance(x:any) - bool` | `true` if `x` is a class instance (of any class). For a specific class use `Class.InstanceOf`. | ✓ |
-| **IsInt** | `IsInt(x:any) - bool` | `true` if `x` is an integer. | ✓ |
-| **IsModule** | `IsModule(x:any) - bool` | `true` if `x` is a built-in module. | ✓ |
-| **IsNil** | `IsNil(x:any) - bool` | `true` if `x` is `nil`. | ✓ |
-| **IsNumber** | `IsNumber(x:any) - bool` | `true` if `x` is an integer or float. | ✓ |
-| **IsObject** | `IsObject(x:any) - bool` | `true` if `x` is a plain object. | ✓ |
-| **IsStream** | `IsStream(x:any) - bool` | `true` if `x` is a file/network stream. | ✓ |
-| **IsString** | `IsString(x:any) - bool` | `true` if `x` is a string. | ✓ |
-| **Name** | `Name(x:any) - string` | Returns the type as a human-readable string: `"int"`, `"array"`, `"fiber"`, etc. Single-arg; usable as a callback. | ✓ owned¹ |
-| **NameOf** | `NameOf(code:int) - string` | Returns the readable name of a `Type.*` code or a composite mask, e.g. `NameOf(Type.Number)` - `"int\|float"`. The inverse of `Of`. | ✓ owned¹ |
-| **Of** | `Of(x:any) - int` | Returns the type bitmask of `x` - the referenceable equivalent of the `type()` built-in. Single-arg; usable as a callback (e.g. `Array.SortBy(items, Type.Of)`). | ✓ |
+| Function | Signature | Description |
+| ---------- | ----------- | ------------- |
+| **Assert** | `Assert(x:any, mask:int, msg?:string) - bool` | Throws `InvalidArguments` if `type(x)` does not match `mask`. Optional custom message. Returns `true` on success. |
+| **Is** | `Is(x:any, mask:int) - bool` | Returns `true` if `type(x)` matches any bit in `mask`. Use with composite constants. |
+| **IsArray** | `IsArray(x:any) - bool` | `true` if `x` is an array. Single-arg; usable as a fast-path callback to `Array.Where`, `Array.Select`, `Array.Count`, etc. |
+| **IsBlock** | `IsBlock(x:any) - bool` | `true` if `x` is a memory block/typed buffer. |
+| **IsBool** | `IsBool(x:any) - bool` | `true` if `x` is a bool. |
+| **IsCallable** | `IsCallable(x:any) - bool` | `true` if `x` is any callable: function, builtin, **bound method**, or FFI. Superset of `IsFunction`. |
+| **IsChar** | `IsChar(x:any) - bool` | `true` if `x` is a character. |
+| **IsClass** | `IsClass(x:any) - bool` | `true` if `x` is a class definition. For "is `x` an instance of class `C`" use `Class.InstanceOf`. |
+| **IsException** | `IsException(x:any) - bool` | `true` if `x` is an exception object. |
+| **IsFiber** | `IsFiber(x:any) - bool` | `true` if `x` is a fiber. |
+| **IsFloat** | `IsFloat(x:any) - bool` | `true` if `x` is a float. |
+| **IsFunction** | `IsFunction(x:any) - bool` | `true` if `x` is a plain function, builtin, or FFI function. Does **not** include bound methods - use `IsCallable` for those. |
+| **IsInstance** | `IsInstance(x:any) - bool` | `true` if `x` is a class instance (of any class). For a specific class use `Class.InstanceOf`. |
+| **IsInt** | `IsInt(x:any) - bool` | `true` if `x` is an integer. |
+| **IsModule** | `IsModule(x:any) - bool` | `true` if `x` is a built-in module. |
+| **IsNil** | `IsNil(x:any) - bool` | `true` if `x` is `nil`. |
+| **IsNumber** | `IsNumber(x:any) - bool` | `true` if `x` is an integer or float. |
+| **IsObject** | `IsObject(x:any) - bool` | `true` if `x` is a plain object. |
+| **IsStream** | `IsStream(x:any) - bool` | `true` if `x` is a file/network stream. |
+| **IsString** | `IsString(x:any) - bool` | `true` if `x` is a string. |
+| **Name** | `Name(x:any) - string` | Returns the type as a human-readable string: `"int"`, `"array"`, `"fiber"`, etc. Single-arg; usable as a callback. |
+| **NameOf** | `NameOf(code:int) - string` | Returns the readable name of a `Type.*` code or a composite mask, e.g. `NameOf(Type.Number)` - `"int\|float"`. The inverse of `Of`. |
+| **Of** | `Of(x:any) - int` | Returns the type bitmask of `x` - the referenceable equivalent of the `type()` built-in. Single-arg; usable as a callback (e.g. `Array.SortBy(items, Type.Of)`). |
 
 
 > The numeric values below are implementation-defined bit flags. Always compare
@@ -3785,46 +3718,46 @@ Namespace: **`Os`**
 
 Process, environment, and system interface. None of it needs `--unsafe`: an embedding host that must not let a script start or signal processes withholds the whole module.
 
-| Function | Signature | Description | JIT |
-| ---------- | ----------- | ------------- | --- |
-| **Arch** | `Arch() - string` | Returns the CPU architecture: `"x86_64"`, `"x86"`, `"mips"`, `"arm64"`, `"arm"`, or `"unknown"`. | — |
-| **Args** | `Args() - array` | Returns the argument strings passed to the script: those after the script name on the command line, every argument of a self-contained executable, or what an embedding host set. | — |
-| **Bits** | `Bits() - int` | Returns the pointer width of the platform in bits. Flaris ships 64-bit-only, so this always returns `64`. | — |
-| **Chdir** | `Chdir(path:string) - bool` | Change working directory. Process-global - affects every fiber. | — |
-| **GetCwd** | `GetCwd() - string` | Returns the current working directory, or `nil` if it cannot be read (e.g. the directory was removed, or its path exceeds 4096 bytes). Pairs with `Chdir`. | — |
-| **Exec** | `Exec(path:string, args?:array) - nil` | Replace the current process image with `path` via `execvp` (searched on `PATH`). Buffered output is flushed first. Only returns on error. Does not require `--unsafe`. | — |
-| **Execute** | `Execute(cmd:string, sha256?:string) - string` | Run `cmd` as `sh -c cmd` (`cmd.exe /d /s /c "cmd"` on Windows, where line endings come back as `\n`); returns stdout and stderr merged into one string. Binary-safe. Returns `nil` when the shell cannot be started, the output exceeds 16 MB, the `sha256` gate rejects the command, or `cmd` is `nil`; the command's own non-zero exit status does **not** map to `nil` (the captured output is returned regardless). Does **not** require `--unsafe`. **The command string is passed directly to the shell with no escaping or sanitization - never pass untrusted or externally-supplied input** (command-injection risk). Pass `sha256` (64-char hex, case-insensitive) to run the command only if its leading binary matches that digest - see [Verifying the binary before it runs](#verifying-the-binary-before-it-runs). To run a program with separate arguments and no shell, use `Os.Spawn`/`Os.RunEx` (which capture output via `execvp`) or `Os.Exec` (which replaces the image). | — |
-| **ExecuteAsync** | `ExecuteAsync(cmd:string, sha256?:string) - fiber` | Non-blocking `Execute`. Use with `await`. Other fibers run while the command runs. Same security warning and the same optional `sha256` gate as `Execute`; a rejected gate resolves the await to `nil`. | — |
-| **GetEnv** | `GetEnv(name:string) - string` | Read environment variable. Returns `nil` if not set, or for a `nil` name. | — |
-| **Getenv** | `Getenv(name:string) - string` | Alias of `GetEnv`. | — |
-| **GetArgValue** | `GetArgValue(name:string, default?:string) - string` | Value of the first script argument of the form `name=value`. Leading dashes are ignored on both sides and a trailing `=` on `name` is optional, so `"port"`, `"--port"` and `"--port="` all find `--port=8080` — but none of them matches `--report=1`. Returns `default` (or `nil`) if not found. | — |
-| **Gid** | `Gid() - int` | Returns the real group ID of the process; `0` on Windows. | — |
-| **IsRoot** | `IsRoot() - bool` | `true` if the process is running as root (UID 0); on Windows, if it runs elevated (as administrator). | — |
-| **Kill** | `Kill(pid:int, signal:int) - bool` | Send a signal to any process. Use standard signal numbers (e.g. `15` for SIGTERM, `9` for SIGKILL); `0` only tests that the process exists. On Linux and macOS a `pid` of `0` or below addresses a process group, as `kill(2)` does. To signal only processes this VM started, use `KillChild`. | — |
-| **Name** | `Name() - string` | Returns OS name: `"Windows"`, `"Linux"` or `"macOS"`. | — |
-| **Pid** | `Pid() - int` | Returns the current process ID. | — |
-| **Ppid** | `Ppid() - int` | Returns the parent process ID; `0` on Windows. | — |
-| **SetEnv** | `SetEnv(name:string, value:string) - bool` | Set environment variable. Process-wide: child processes started afterwards inherit it. `false` for a `nil` name or value. | — |
-| **Setenv** | `Setenv(name:string, value:string) - bool` | Alias of `SetEnv`. | — |
-| **UnsetEnv** | `UnsetEnv(name:string) - bool` | Remove an environment variable. `true` once it is not set (also when it never was); `false` for an empty or `nil` name or one containing `=`. | — |
-| **ShellQuote** | `ShellQuote(s:string) - string` | Quote `s` as a single word for `Execute`'s shell, so untrusted text can be passed as one argument: `Os.Execute("grep -- " + Os.ShellQuote(pattern) + " log.txt")`. On Linux and macOS a safe word comes back unchanged and anything else is single-quoted. On Windows `cmd.exe` expands `%VAR%` even inside quotes and cannot escape `"` there, so a string containing `%`, `"`, CR or LF returns `nil` - pass such values with `RunEx` instead. A `nil` string returns `nil`. | — |
-| **Which** | `Which(name:string) - string` | Full path of the program `name` would start, or `nil`. A name containing a path separator is checked as given; otherwise each absolute directory on `PATH` is searched (plus the `PATHEXT` extensions on Windows). Relative `PATH` entries, including an empty one, are skipped, so a program planted in the working directory is never picked. | — |
-| **Sleep** | `Sleep(ms:int) - bool` | Sleep current OS thread for `ms` milliseconds. Blocks all fibers - prefer `Fiber.Sleep`. | — |
-| **TempDir** | `TempDir() - string` | Returns path to system temp directory. | — |
-| **Uid** | `Uid() - int` | Returns the real user ID of the process; `0` on Windows. | — |
-| **Wait** | `Wait(pid:int) - int\|nil` | Wait (blocking) for child process to exit. Returns its exit code, the negative signal number if killed by a signal, or `nil` when `pid` is not an unreaped child of this process (`0` and negative values included - they never select a process group). | — |
-| **WaitTimeout** | `WaitTimeout(pid:int, timeoutMs:int) - object` | Wait (blocking) up to `timeoutMs` milliseconds for a child process to exit. Returns `{Alive:bool, Exit:int, TimedOut:bool}`; when the deadline expires first, `Alive` stays `true`, `Exit` is `nil` and `TimedOut` is `true`. `timeoutMs <= 0` checks once. `Exit` is `nil` when `pid` is not an unreaped child of this process. | — |
-| **WaitAsync** | `WaitAsync(pid:int, timeoutMs?:int) - fiber` | Wait for a child to exit without blocking other fibers: `await` resolves to `{Alive:bool, Exit:int, TimedOut:bool}`, as `WaitTimeout` returns, and reaps the child once it has exited. Without `timeoutMs` it waits for the exit; `timeoutMs <= 0` checks once. On Linux and macOS the wait costs no thread and `Fiber.CancelIo` abandons it (`nil`, `Stream.LastError()` 7); on Windows it runs on the I/O pool in short slices, where `Fiber.CancelIo` cannot interrupt it - pass a timeout there. | — |
-| **Spawn** | `Spawn(cmd:string, args?:array, options?:object) - object\|nil` | Start `cmd` (searched on `PATH`, no shell) with separate stdin/stdout/stderr pipes. Returns `{Pid:int, Stdin:stream, Stdout:stream, Stderr:stream}`: read and write them with `Stream.ReadLine`, `Stream.ReadLineAsync`, `Stream.WriteString` and friends, and `Stream.Close` them yourself. They are ordinary pipes, so a synchronous read waits for the child and holds up every fiber meanwhile - use the `*Async` calls to wait on the child alone. Accepts `Cwd`, `Env`, `MergeStderr` (then `Stderr` is `nil`) and `Streams`, which is still accepted and changes nothing. Returns `nil` when the program cannot be started, or while 256 spawned children are still unreaped. The child is never reaped for you - `TryWait`/`Wait` it, or it stays a zombie. | — |
-| **ReadPipe** | `ReadPipe(pipe:stream) - string` | Deprecated, kept for this release: use `Stream.ReadBytes` or `Stream.ReadLine`. Reads up to 4 KB of what has arrived on a pipe from `Spawn`, without waiting. Binary-safe. Returns `nil` when nothing has arrived yet, at end of file, or for a closed stream - use `TryWait` to tell "not yet" from "finished". | — |
-| **WritePipe** | `WritePipe(pipe:stream, data:string) - int` | Deprecated, kept for this release: use `Stream.WriteString`. Writes all of `data` to a spawned process's `Stdin` and returns the byte count, or `-1` on an error (the child has gone) or for a closed stream. Blocks every fiber while the pipe is full. | — |
-| **ClosePipe** | `ClosePipe(pipe:stream) - bool` | Deprecated, kept for this release: use `Stream.Close`. Closes a pipe from `Spawn`; on `Stdin` the child sees end of file. `false` for a stream that is already closed. | — |
-| **IsAlive** | `IsAlive(pid:int) - bool` | Returns `true` if the process with `pid` is still running. Non-blocking. Does not reap the child: a child that has exited reports `false` while its exit code stays available to `TryWait`/`Wait`. | — |
-| **TryWait** | `TryWait(pid:int) - object` | Non-blocking wait. Returns `{Alive:bool, Exit:int}`. While `Alive` is `true`, `Exit` is `nil`. When `Alive` is `false` the child has been reaped and `Exit` holds the exit code - or `nil` when `pid` is not an unreaped child of this process (never spawned, or already reaped). | — |
-| **KillChild** | `KillChild(pid:int, signal:int) - bool` | Send `signal` to a process previously spawned via `Os.Spawn`. Does **not** require `--unsafe`. Returns `false` if `pid` was not spawned by this VM instance or has already been reaped. For sending signals to arbitrary PIDs use `Os.Kill`. | — |
-| **RunEx** | `RunEx(cmd:string, args?:array, options?:object) - object\|nil` | Run `cmd` (searched on `PATH`, no shell) and wait for it to finish. Returns `{Exit:int, Stdout:string, Stderr:string}` with stdout and stderr captured separately; stdin is inherited unless `Stdin` is given. Accepts `Cwd`, `Env`, `Stdin`, `MergeStderr` and `Timeout` (see [Launch options](#launch-options)); with `Timeout` the result also carries `TimedOut`. Returns `nil` when the program cannot be started (not found, not executable). Each stream keeps its first 16 MB; after that the pipe is closed, so a child that keeps writing receives `SIGPIPE`. | — |
-| **RunExTimeout** | `RunExTimeout(cmd:string, timeoutMs:int, args?:array, options?:object) - object\|nil` | Takes the same options as `RunEx` except `Timeout`. Run `cmd` with separate stdout/stderr capture and wait up to `timeoutMs` milliseconds. Returns `{Exit:int, Stdout:string, Stderr:string, TimedOut:bool}`. If the timeout expires first, the child is terminated and `TimedOut` is `true` with `Exit` set to `124`. The child runs in its own process group (a Job Object on Windows) and the whole group is killed, so a grandchild cannot outlive the deadline or stretch the call past it. `timeoutMs <= 0` means no limit. | — |
-| **GetEnvAll** | `GetEnvAll() - object` | Returns all environment variables as an object `{NAME: "value", ...}`; `Object.Keys` lists the names. | — |
+| Function | Signature | Description |
+| ---------- | ----------- | ------------- |
+| **Arch** | `Arch() - string` | Returns the CPU architecture: `"x86_64"`, `"x86"`, `"mips"`, `"arm64"`, `"arm"`, or `"unknown"`. |
+| **Args** | `Args() - array` | Returns the argument strings passed to the script: those after the script name on the command line, every argument of a self-contained executable, or what an embedding host set. |
+| **Bits** | `Bits() - int` | Returns the pointer width of the platform in bits. Flaris ships 64-bit-only, so this always returns `64`. |
+| **Chdir** | `Chdir(path:string) - bool` | Change working directory. Process-global - affects every fiber. |
+| **GetCwd** | `GetCwd() - string` | Returns the current working directory, or `nil` if it cannot be read (e.g. the directory was removed, or its path exceeds 4096 bytes). Pairs with `Chdir`. |
+| **Exec** | `Exec(path:string, args?:array) - nil` | Replace the current process image with `path` via `execvp` (searched on `PATH`). Buffered output is flushed first. Only returns on error. Does not require `--unsafe`. |
+| **Execute** | `Execute(cmd:string, sha256?:string) - string` | Run `cmd` as `sh -c cmd` (`cmd.exe /d /s /c "cmd"` on Windows, where line endings come back as `\n`); returns stdout and stderr merged into one string. Binary-safe. Returns `nil` when the shell cannot be started, the output exceeds 16 MB, the `sha256` gate rejects the command, or `cmd` is `nil`; the command's own non-zero exit status does **not** map to `nil` (the captured output is returned regardless). Does **not** require `--unsafe`. **The command string is passed directly to the shell with no escaping or sanitization - never pass untrusted or externally-supplied input** (command-injection risk). Pass `sha256` (64-char hex, case-insensitive) to run the command only if its leading binary matches that digest - see [Verifying the binary before it runs](#verifying-the-binary-before-it-runs). To run a program with separate arguments and no shell, use `Os.Spawn`/`Os.RunEx` (which capture output via `execvp`) or `Os.Exec` (which replaces the image). |
+| **ExecuteAsync** | `ExecuteAsync(cmd:string, sha256?:string) - fiber` | Non-blocking `Execute`. Use with `await`. Other fibers run while the command runs. Same security warning and the same optional `sha256` gate as `Execute`; a rejected gate resolves the await to `nil`. |
+| **GetEnv** | `GetEnv(name:string) - string` | Read environment variable. Returns `nil` if not set, or for a `nil` name. |
+| **Getenv** | `Getenv(name:string) - string` | Alias of `GetEnv`. |
+| **GetArgValue** | `GetArgValue(name:string, default?:string) - string` | Value of the first script argument of the form `name=value`. Leading dashes are ignored on both sides and a trailing `=` on `name` is optional, so `"port"`, `"--port"` and `"--port="` all find `--port=8080` — but none of them matches `--report=1`. Returns `default` (or `nil`) if not found. |
+| **Gid** | `Gid() - int` | Returns the real group ID of the process; `0` on Windows. |
+| **IsRoot** | `IsRoot() - bool` | `true` if the process is running as root (UID 0); on Windows, if it runs elevated (as administrator). |
+| **Kill** | `Kill(pid:int, signal:int) - bool` | Send a signal to any process. Use standard signal numbers (e.g. `15` for SIGTERM, `9` for SIGKILL); `0` only tests that the process exists. On Linux and macOS a `pid` of `0` or below addresses a process group, as `kill(2)` does. To signal only processes this VM started, use `KillChild`. |
+| **Name** | `Name() - string` | Returns OS name: `"Windows"`, `"Linux"` or `"macOS"`. |
+| **Pid** | `Pid() - int` | Returns the current process ID. |
+| **Ppid** | `Ppid() - int` | Returns the parent process ID; `0` on Windows. |
+| **SetEnv** | `SetEnv(name:string, value:string) - bool` | Set environment variable. Process-wide: child processes started afterwards inherit it. `false` for a `nil` name or value. |
+| **Setenv** | `Setenv(name:string, value:string) - bool` | Alias of `SetEnv`. |
+| **UnsetEnv** | `UnsetEnv(name:string) - bool` | Remove an environment variable. `true` once it is not set (also when it never was); `false` for an empty or `nil` name or one containing `=`. |
+| **ShellQuote** | `ShellQuote(s:string) - string` | Quote `s` as a single word for `Execute`'s shell, so untrusted text can be passed as one argument: `Os.Execute("grep -- " + Os.ShellQuote(pattern) + " log.txt")`. On Linux and macOS a safe word comes back unchanged and anything else is single-quoted. On Windows `cmd.exe` expands `%VAR%` even inside quotes and cannot escape `"` there, so a string containing `%`, `"`, CR or LF returns `nil` - pass such values with `RunEx` instead. A `nil` string returns `nil`. |
+| **Which** | `Which(name:string) - string` | Full path of the program `name` would start, or `nil`. A name containing a path separator is checked as given; otherwise each absolute directory on `PATH` is searched (plus the `PATHEXT` extensions on Windows). Relative `PATH` entries, including an empty one, are skipped, so a program planted in the working directory is never picked. |
+| **Sleep** | `Sleep(ms:int) - bool` | Sleep current OS thread for `ms` milliseconds. Blocks all fibers - prefer `Fiber.Sleep`. |
+| **TempDir** | `TempDir() - string` | Returns path to system temp directory. |
+| **Uid** | `Uid() - int` | Returns the real user ID of the process; `0` on Windows. |
+| **Wait** | `Wait(pid:int) - int\|nil` | Wait (blocking) for child process to exit. Returns its exit code, the negative signal number if killed by a signal, or `nil` when `pid` is not an unreaped child of this process (`0` and negative values included - they never select a process group). |
+| **WaitTimeout** | `WaitTimeout(pid:int, timeoutMs:int) - object` | Wait (blocking) up to `timeoutMs` milliseconds for a child process to exit. Returns `{Alive:bool, Exit:int, TimedOut:bool}`; when the deadline expires first, `Alive` stays `true`, `Exit` is `nil` and `TimedOut` is `true`. `timeoutMs <= 0` checks once. `Exit` is `nil` when `pid` is not an unreaped child of this process. |
+| **WaitAsync** | `WaitAsync(pid:int, timeoutMs?:int) - fiber` | Wait for a child to exit without blocking other fibers: `await` resolves to `{Alive:bool, Exit:int, TimedOut:bool}`, as `WaitTimeout` returns, and reaps the child once it has exited. Without `timeoutMs` it waits for the exit; `timeoutMs <= 0` checks once. On Linux and macOS the wait costs no thread and `Fiber.CancelIo` abandons it (`nil`, `Stream.LastError()` 7); on Windows it runs on the I/O pool in short slices, where `Fiber.CancelIo` cannot interrupt it - pass a timeout there. |
+| **Spawn** | `Spawn(cmd:string, args?:array, options?:object) - object\|nil` | Start `cmd` (searched on `PATH`, no shell) with separate stdin/stdout/stderr pipes. Returns `{Pid:int, Stdin:stream, Stdout:stream, Stderr:stream}`: read and write them with `Stream.ReadLine`, `Stream.ReadLineAsync`, `Stream.WriteString` and friends, and `Stream.Close` them yourself. They are ordinary pipes, so a synchronous read waits for the child and holds up every fiber meanwhile - use the `*Async` calls to wait on the child alone. Accepts `Cwd`, `Env`, `MergeStderr` (then `Stderr` is `nil`) and `Streams`, which is still accepted and changes nothing. Returns `nil` when the program cannot be started, or while 256 spawned children are still unreaped. The child is never reaped for you - `TryWait`/`Wait` it, or it stays a zombie. |
+| **ReadPipe** | `ReadPipe(pipe:stream) - string` | Deprecated, kept for this release: use `Stream.ReadBytes` or `Stream.ReadLine`. Reads up to 4 KB of what has arrived on a pipe from `Spawn`, without waiting. Binary-safe. Returns `nil` when nothing has arrived yet, at end of file, or for a closed stream - use `TryWait` to tell "not yet" from "finished". |
+| **WritePipe** | `WritePipe(pipe:stream, data:string) - int` | Deprecated, kept for this release: use `Stream.WriteString`. Writes all of `data` to a spawned process's `Stdin` and returns the byte count, or `-1` on an error (the child has gone) or for a closed stream. Blocks every fiber while the pipe is full. |
+| **ClosePipe** | `ClosePipe(pipe:stream) - bool` | Deprecated, kept for this release: use `Stream.Close`. Closes a pipe from `Spawn`; on `Stdin` the child sees end of file. `false` for a stream that is already closed. |
+| **IsAlive** | `IsAlive(pid:int) - bool` | Returns `true` if the process with `pid` is still running. Non-blocking. Does not reap the child: a child that has exited reports `false` while its exit code stays available to `TryWait`/`Wait`. |
+| **TryWait** | `TryWait(pid:int) - object` | Non-blocking wait. Returns `{Alive:bool, Exit:int}`. While `Alive` is `true`, `Exit` is `nil`. When `Alive` is `false` the child has been reaped and `Exit` holds the exit code - or `nil` when `pid` is not an unreaped child of this process (never spawned, or already reaped). |
+| **KillChild** | `KillChild(pid:int, signal:int) - bool` | Send `signal` to a process previously spawned via `Os.Spawn`. Does **not** require `--unsafe`. Returns `false` if `pid` was not spawned by this VM instance or has already been reaped. For sending signals to arbitrary PIDs use `Os.Kill`. |
+| **RunEx** | `RunEx(cmd:string, args?:array, options?:object) - object\|nil` | Run `cmd` (searched on `PATH`, no shell) and wait for it to finish. Returns `{Exit:int, Stdout:string, Stderr:string}` with stdout and stderr captured separately; stdin is inherited unless `Stdin` is given. Accepts `Cwd`, `Env`, `Stdin`, `MergeStderr` and `Timeout` (see [Launch options](#launch-options)); with `Timeout` the result also carries `TimedOut`. Returns `nil` when the program cannot be started (not found, not executable). Each stream keeps its first 16 MB; after that the pipe is closed, so a child that keeps writing receives `SIGPIPE`. |
+| **RunExTimeout** | `RunExTimeout(cmd:string, timeoutMs:int, args?:array, options?:object) - object\|nil` | Takes the same options as `RunEx` except `Timeout`. Run `cmd` with separate stdout/stderr capture and wait up to `timeoutMs` milliseconds. Returns `{Exit:int, Stdout:string, Stderr:string, TimedOut:bool}`. If the timeout expires first, the child is terminated and `TimedOut` is `true` with `Exit` set to `124`. The child runs in its own process group (a Job Object on Windows) and the whole group is killed, so a grandchild cannot outlive the deadline or stretch the call past it. `timeoutMs <= 0` means no limit. |
+| **GetEnvAll** | `GetEnvAll() - object` | Returns all environment variables as an object `{NAME: "value", ...}`; `Object.Keys` lists the names. |
 
 #### Launch options
 
@@ -3916,23 +3849,23 @@ Namespace: **`Path`**
 
 Cross-platform path string manipulation. A `nil` path argument follows the String policy: the transforms return `nil`, and `IsAbsolute` and `HasExtension` return `false`.
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **ChangeExtension** | `ChangeExtension(path:string, ext:string) - string` | Replace file extension. | — |
-| **Combine** | `Combine(part1:string, part2:string, ...more) - string` | Join the parts with exactly one `/` between neighbours (none added where either side already has one); `\` becomes `/`. A plain string join: a later rooted part does not discard earlier ones and `..` is kept - use `Resolve` on the result before trusting it to stay inside a directory. Up to 16 parts. | — |
-| **GetCurrentDir** | `GetCurrentDir() - string` | Current working directory (any length), or `nil` if it can't be read. | — |
-| **GetDirectoryName** | `GetDirectoryName(path:string) - string` | Returns directory portion of path. | — |
-| **GetExtension** | `GetExtension(path:string) - string` | Returns extension including dot (e.g. `".txt"`). | — |
-| **GetFileName** | `GetFileName(path:string) - string` | Returns filename with extension. | — |
-| **GetFileNameWithoutExtension** | `GetFileNameWithoutExtension(path:string) - string` | Returns filename without extension. | — |
-| **GetFullPath** | `GetFullPath(path:string) - string` | Same as `Resolve`: the absolute path with `.` and `..` resolved. | — |
-| **GetRelativePath** | `GetRelativePath(from:string, to:string) - string` | Relative path that reaches `to` when walked from directory `from` (using `../` to climb). Both are resolved to absolute canonical form first. `"."` when equal; `to` itself (resolved) when the two have different roots, such as two drives. Pure lexical; `nil` if the working directory can't be read. | — |
-| **GetRoot** | `GetRoot(path:string) - string` | The root `IsAbsolute` recognizes, with `/` separators: `"/"`, `"C:/"` or `"//server/share/"`; `""` for a relative path. | — |
-| **HasExtension** | `HasExtension(path:string) - bool` | `true` if path has an extension. | — |
-| **IsAbsolute** | `IsAbsolute(path:string) - bool` | `true` for a POSIX root (`/`), a leading backslash, a Windows drive root (`C:\` / `C:/`) or a UNC path (`\\server\share`) - on every host. `C:x` (drive-relative) is not absolute. Pure lexical test - no filesystem access. | — |
-| **Normalize** | `Normalize(path:string) - string` | Convert `\` to `/`, collapse `//` runs, drop `.` segments and any trailing `/`; `"."` when nothing is left. Keeps `..` (use `Resolve`) and never touches the filesystem. | — |
-| **Resolve** | `Resolve(path:string) - string` | Absolute path with `.` and `..` resolved (relative inputs anchored to the current directory); `..` never climbs above the root (`/`, `C:/` or a UNC share). The canonical form for containment checks. Purely lexical - does not resolve symlinks or require the path to exist. `nil` if the working directory can't be read. | — |
-| **TempFile** | `TempFile(prefix?:string) - string` | Create a unique empty file in the system temp dir (`mkstemp`) and return its path. Optional name prefix (default `"flaris"`) must not contain path separators. The file is not auto-deleted. `nil` on failure. | — |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **ChangeExtension** | `ChangeExtension(path:string, ext:string) - string` | Replace file extension. |
+| **Combine** | `Combine(part1:string, part2:string, ...more) - string` | Join the parts with exactly one `/` between neighbours (none added where either side already has one); `\` becomes `/`. A plain string join: a later rooted part does not discard earlier ones and `..` is kept - use `Resolve` on the result before trusting it to stay inside a directory. Up to 16 parts. |
+| **GetCurrentDir** | `GetCurrentDir() - string` | Current working directory (any length), or `nil` if it can't be read. |
+| **GetDirectoryName** | `GetDirectoryName(path:string) - string` | Returns directory portion of path. |
+| **GetExtension** | `GetExtension(path:string) - string` | Returns extension including dot (e.g. `".txt"`). |
+| **GetFileName** | `GetFileName(path:string) - string` | Returns filename with extension. |
+| **GetFileNameWithoutExtension** | `GetFileNameWithoutExtension(path:string) - string` | Returns filename without extension. |
+| **GetFullPath** | `GetFullPath(path:string) - string` | Same as `Resolve`: the absolute path with `.` and `..` resolved. |
+| **GetRelativePath** | `GetRelativePath(from:string, to:string) - string` | Relative path that reaches `to` when walked from directory `from` (using `../` to climb). Both are resolved to absolute canonical form first. `"."` when equal; `to` itself (resolved) when the two have different roots, such as two drives. Pure lexical; `nil` if the working directory can't be read. |
+| **GetRoot** | `GetRoot(path:string) - string` | The root `IsAbsolute` recognizes, with `/` separators: `"/"`, `"C:/"` or `"//server/share/"`; `""` for a relative path. |
+| **HasExtension** | `HasExtension(path:string) - bool` | `true` if path has an extension. |
+| **IsAbsolute** | `IsAbsolute(path:string) - bool` | `true` for a POSIX root (`/`), a leading backslash, a Windows drive root (`C:\` / `C:/`) or a UNC path (`\\server\share`) - on every host. `C:x` (drive-relative) is not absolute. Pure lexical test - no filesystem access. |
+| **Normalize** | `Normalize(path:string) - string` | Convert `\` to `/`, collapse `//` runs, drop `.` segments and any trailing `/`; `"."` when nothing is left. Keeps `..` (use `Resolve`) and never touches the filesystem. |
+| **Resolve** | `Resolve(path:string) - string` | Absolute path with `.` and `..` resolved (relative inputs anchored to the current directory); `..` never climbs above the root (`/`, `C:/` or a UNC share). The canonical form for containment checks. Purely lexical - does not resolve symlinks or require the path to exist. `nil` if the working directory can't be read. |
+| **TempFile** | `TempFile(prefix?:string) - string` | Create a unique empty file in the system temp dir (`mkstemp`) and return its path. Optional name prefix (default `"flaris"`) must not contain path separators. The file is not auto-deleted. `nil` on failure. |
 
 ---
 
@@ -3950,18 +3883,18 @@ A pattern that cannot be compiled raises `InvalidArguments` in every function th
 
 #### Functions
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **IsMatch** | `IsMatch(input:string, pattern:string) - bool` | `true` if pattern matches anywhere in input. | ✓ |
-| **Match** | `Match(input:string, pattern:string) - string\|nil` | Returns first match substring, or `nil`. | ✓ owned¹ |
-| **Matches** | `Matches(input:string, pattern:string) - array` | Returns all non-overlapping match substrings, empty matches included (see [Matching semantics](#matching-semantics)). | — |
-| **Count** | `Count(input:string, pattern:string) - int` | The number of matches `Matches` would return, without building the array. | ✓ |
-| **MatchAll** | `MatchAll(input:string, pattern:string) - array` | Every match as `{Index:int, Text:string, Groups:array}`: the byte offset where it starts, the matched text, and the capture groups from group 1 on (`nil` for a group that did not participate). | — |
-| **Capture** | `Capture(input:string, pattern:string) - array` | Returns `[fullMatch, group1, group2, ...]` for the first match, or `nil` if no match. Element 0 is the whole match; subsequent elements are the capture groups in order of their opening `(`. A group that did not participate in the match (e.g. an unmatched optional group) is `nil`. | — |
-| **Replace** | `Replace(input:string, pattern:string, replacement:string) - string` | Replace all matches. In `replacement`, `$0`-`$31` or `${n}` insert a capture group (empty if it did not participate), `$&` the whole match and `$$` a literal `$`; a `$` that forms none of these - including a group the pattern does not have - stays literal, so `"costs $5"` needs no escaping. | ✓ owned¹ |
-| **ReplaceFn** | `ReplaceFn(input:string, pattern:string, fn:fn) - string\|nil` | Replace each match with the result of `fn(match)`. The callback receives the matched substring and must return a string (`nil` deletes the match). If the callback raises, or returns a value that is neither a string nor `nil`, the exception propagates to the caller (wrap the call in `try`/`catch` to handle it). | — |
-| **Split** | `Split(input:string, pattern:string) - array` | Split input at the matches. The text after the last match is kept (`Split("a,b,", ",")` is `["a", "b", ""]`); an empty match at the very start or end adds no empty element, so `Split("a1b2c", "[0-9]*")` is `["a", "b", "c"]`. An empty input gives `[""]`. | — |
-| **Escape** | `Escape(s:string) - string` | `s` with every metacharacter backslash-escaped, so the result used as a pattern matches `s` literally: `Regex.Split(line, Regex.Escape(sep))`. | ✓ owned¹ |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **IsMatch** | `IsMatch(input:string, pattern:string) - bool` | `true` if pattern matches anywhere in input. |
+| **Match** | `Match(input:string, pattern:string) - string\|nil` | Returns first match substring, or `nil`. |
+| **Matches** | `Matches(input:string, pattern:string) - array` | Returns all non-overlapping match substrings, empty matches included (see [Matching semantics](#matching-semantics)). |
+| **Count** | `Count(input:string, pattern:string) - int` | The number of matches `Matches` would return, without building the array. |
+| **MatchAll** | `MatchAll(input:string, pattern:string) - array` | Every match as `{Index:int, Text:string, Groups:array}`: the byte offset where it starts, the matched text, and the capture groups from group 1 on (`nil` for a group that did not participate). |
+| **Capture** | `Capture(input:string, pattern:string) - array` | Returns `[fullMatch, group1, group2, ...]` for the first match, or `nil` if no match. Element 0 is the whole match; subsequent elements are the capture groups in order of their opening `(`. A group that did not participate in the match (e.g. an unmatched optional group) is `nil`. |
+| **Replace** | `Replace(input:string, pattern:string, replacement:string) - string` | Replace all matches. In `replacement`, `$0`-`$31` or `${n}` insert a capture group (empty if it did not participate), `$&` the whole match and `$$` a literal `$`; a `$` that forms none of these - including a group the pattern does not have - stays literal, so `"costs $5"` needs no escaping. |
+| **ReplaceFn** | `ReplaceFn(input:string, pattern:string, fn:fn) - string\|nil` | Replace each match with the result of `fn(match)`. The callback receives the matched substring and must return a string (`nil` deletes the match). If the callback raises, or returns a value that is neither a string nor `nil`, the exception propagates to the caller (wrap the call in `try`/`catch` to handle it). |
+| **Split** | `Split(input:string, pattern:string) - array` | Split input at the matches. The text after the last match is kept (`Split("a,b,", ",")` is `["a", "b", ""]`); an empty match at the very start or end adds no empty element, so `Split("a1b2c", "[0-9]*")` is `["a", "b", "c"]`. An empty input gives `[""]`. |
+| **Escape** | `Escape(s:string) - string` | `s` with every metacharacter backslash-escaped, so the result used as a pattern matches `s` literally: `Regex.Split(line, Regex.Escape(sep))`. |
 
 #### Supported syntax
 
@@ -4189,10 +4122,10 @@ Namespace: **`Scheduler`**
 
 Low-level fiber scheduling primitives.
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **HasReadyFibers** | `HasReadyFibers() - bool` | `true` if any fiber is ready to run. | — |
-| **Schedule** | `Schedule(f:fiber) - nil` | Enqueue fiber `f` for next scheduler tick. `nil` or a finished fiber is ignored; at the [fiber limit](#fibers-and-scheduling) it raises `OutOfFibers`. | — |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **HasReadyFibers** | `HasReadyFibers() - bool` | `true` if any fiber is ready to run. |
+| **Schedule** | `Schedule(f:fiber) - nil` | Enqueue fiber `f` for next scheduler tick. `nil` or a finished fiber is ignored; at the [fiber limit](#fibers-and-scheduling) it raises `OutOfFibers`. |
 
 ---
 
@@ -4335,75 +4268,75 @@ writes nothing.
 also when it would have completed at once. Either way the bytes it had taken
 from the stream stay there, so a later read still gets them.
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **Accept** | `Accept(s:stream) - stream` | Accept an incoming connection on a listening socket. Returns `nil` if no connection is pending (`LastError()` `0`), or for anything but a listening TCP socket (`5`). The new socket is blocking on every platform, like one from `Connect`, so `SetTimeout` applies to it. | — |
-| **Close** | `Close(s:stream) - bool` | Close the stream. Pending output is delivered first, as `Flush` would; it does not wait for storage (see `Sync`). `false` when that output could not be delivered or the operating system reported an error closing - the stream is closed either way, and closing it again returns `true`. An async operation still pending on the stream - in this fiber's `await` or another's - resolves to `nil` with `LastError()` `2`. A stream that is dropped without being closed is flushed and closed when it is collected, so nothing written is lost either way; a pending async operation keeps its stream alive until it finishes. | ✓ |
-| **Connect** | `Connect(proto:string, host:string, port:int, timeoutMs?:int) - stream\|nil` | Open socket. `proto`: `"tcp"` or `"udp"`. `host`: hostname or IP (v4/v6); every address it resolves to is tried in turn. Returns `nil` on failure, with `LastError()` `1` when `timeoutMs` passed and `6` otherwise (refused, unreachable, a name that does not resolve). `timeoutMs` bounds the connect - all the addresses together, not the name lookup - and then each later read and write, as `SetTimeout` would (call `SetTimeout` afterwards to change or remove that part). Omitted, `nil` or `<= 0`, the connect waits as long as the operating system lets it, which can be over a minute for a host that does not answer. Synchronous - like every blocking call it parks all fibers until it returns; `ConnectAsync` waits on the calling fiber alone. | — |
-| **ConnectAsync** | `ConnectAsync(proto:string, host:string, port:int, timeoutMs?:int) - fiber` | Non-blocking `Connect`: the DNS lookup and TCP handshake are offloaded to the io pool, so the fiber suspends instead of stalling the VM. Use with `await`; resolves to a socket stream, or `nil` on failure with `LastError()` as for `Connect`. The socket comes back non-blocking, like every socket an `*Async` call has used, so a synchronous read or write on it parks only the calling fiber instead of the VM. `timeoutMs` means what it does for `Connect`. Raises on a bad `proto`/`port`. | — |
-| **AcceptTls** | `AcceptTls(s:stream, options:object) - stream` | Terminate TLS on a socket `Accept` already returned. Upgrades `s` in place and returns it: on success `s` is a TLS stream over the same socket, on failure it is closed. A memory stream is refused (`5`). `options`: `pkcs12File` + `password` (all platforms) or `certFile` + `keyFile` (PEM, OpenSSL only); `handshakeTimeoutMs` (default 10000) bounds the wait for the client's first bytes, the handshake *and* every later read/write; `requireClientCert` demands a client certificate, validated against the system trust store. The handshake parks only the calling fiber, which gets the stream back when it resumes. `nil` on failure, with `LastError()` `1` when the handshake timed out, `6` for any other failure, `2` for a closed stream and `5` for one that is already TLS; the reason as text via `TlsLastError()`. | — |
-| **StartTls** | `StartTls(s:stream, options:object) - stream` | Switch a plain socket the program is already talking over to client TLS - the STARTTLS step of SMTP, IMAP or LDAP: negotiate the switch in the protocol, then call this once the server has said go ahead. Upgrades `s` in place and returns it: on success `s` is a TLS stream over the same socket, on failure it is closed. `options`: `sni` (the host name verified against the certificate, required unless `insecure`), `insecure`, `timeoutMs` (default 30000) bounds the handshake and each later read/write. The handshake parks only the calling fiber. Refused (`nil`, `LastError()` `5`) without `sni` or `insecure`, for anything but an open plain socket (`2` when closed), and when the stream still holds unread buffered input, i.e. the protocol exchange was not finished. `nil` on a failed handshake, with `LastError()` `1` when it timed out and `6` otherwise; the reason as text via `TlsLastError()`. | — |
-| **ConnectTlsAsync** | `ConnectTlsAsync(host:string, port:int, options?:object) - fiber` | Async `ConnectTls`: DNS, the TCP handshake **and** the TLS handshake run on the I/O pool, so only the calling fiber suspends. `await` resolves to a stream, or `nil` on failure with `LastError()` and `TlsLastError()` as for `ConnectTls`. Same `options` as `ConnectTls`. Prefer this in any client that must stay responsive - a TLS handshake is far more expensive than a plain connect. | — |
-| **ConnectTls** | `ConnectTls(host:string, port:int, options?:object) - stream\|nil` | Open a TLS connection as an ordinary stream. `options`: `insecure` skips certificate/hostname verification (trusted hosts only), `timeoutMs` (default 30000) bounds the connect - every address the host resolves to, together - the handshake and each later read/write, `sni` overrides the name sent and verified against the certificate. `nil` on failure, with `LastError()` `1` when the connect or the handshake ran out of time and `6` for any other failure; the reason as text via `TlsLastError()`. | — |
-| **Copy** | `Copy(src:stream, dst:stream, limit?:int) - bool` | Copy from `src` to `dst` until `src` ends, or at most `limit` bytes when `limit` is given (`0` copies nothing; omitted, `nil` or negative means no limit). Nothing past the limit is taken from `src`, so the next read starts right after the copied bytes. There is no size cap: a copy of any length works, since only one 64 KB chunk is held at a time. `false` if either stream is closed (`LastError()` `2`) or a read or write fails (`LastError()` says why). A source socket with nothing more there yet parks the calling fiber, as a read does, until more arrives or its receive timeout passes (`LastError()` `1`); the destination is written as the bytes come. | — |
-| **Flush** | `Flush(s:stream) - bool` | Deliver pending output to the operating system, so another handle, another process or a reader that outlives a crash of this one sees it. Cheap - one write of whatever has accumulated - so it is fine after every record where visibility matters, as a logger does. Only a file stream holds output back at all; sockets, pipes, serial ports and the console write through, and `Flush` on them is a no-op. Does not wait for the device: that is `Sync`. `false` when the output could not be delivered, or on a closed stream (`LastError()` `2`). | ✓ |
-| **Sync** | `Sync(s:stream) - bool` | `Flush`, then wait until the bytes are on the device - `fsync` for a file, `tcdrain` for a serial port, nothing for a socket or pipe. Milliseconds, a storage barrier: use it at a checkpoint, not after every write. `false` when either step fails, or on a closed stream (`LastError()` `2`). | ✓ |
-| **IsOpen** | `IsOpen(s:stream) - bool` | `true` if stream is still open. | ✓ |
-| **LastError** | `LastError() - int` | Why the calling fiber's most recent async operation (`ReadAsync`, `ReadLineAsync`, `WriteAsync`, `WaitReadable`) - or a synchronous `ReadLine` - resolved to `nil` — or, where the call reports partial progress, why it stopped short. A `nil` with `LastError() == 0` means a clean end-of-file, not a failure. Read it right after the call that returned `nil` or a short result: after a call that succeeded it may still hold an earlier reason. Per-fiber, so concurrent fibers never overwrite each other's reason. A failed synchronous write sets it too (see **Write failures**), and so does a failed `File.*` call (see **File**). Codes: `1` timeout, `2` stream closed/invalid, `3` connection reset or a reader that is gone, `4` the read hit its size limit (2 GiB for a byte read, 256 MB for a line), or an async call found no memory, `6` other OS error, `7` cancelled by `Fiber.CancelIo`. `5` the operation does not apply to this kind of stream (see **Operations a stream does not support**). The numbering is stable, so handle codes you do not know by falling through rather than by position. | — |
-| **Listen** | `Listen(proto:string, port:int, backlog?:int, host?:string) - stream` | Create a listening socket. `proto`: `"tcp"` or `"udp"`. Without `host` it binds every interface: a dual-stack IPv6 socket (`IPV6_V6ONLY=0`, so IPv4 clients connect too), falling back to IPv4-only if v6 is unavailable. `host` binds one address instead - `"127.0.0.1"` or `"::1"` for a server only this machine can reach, or the address of one interface; a name binds the first address it resolves to, so give an IP to choose between IPv4 and IPv6 (`"localhost"` is often `::1` alone). `nil` or `""` is every interface. `nil` with `LastError()` `6` when `host` does not resolve or is not an address of this machine, or when another socket already listens on that TCP port - a restarted server can still bind a port its old connections leave in `TIME_WAIT`. UDP ports are shared, so several receivers can bind one multicast port. `port` `0` picks a free port (read it back with `LocalAddr`); one outside `0`-`65535` raises. `backlog` defaults to `128`. | — |
-| **LocalAddr** | `LocalAddr(s:stream) - string` | Local endpoint of a socket as `"ip:port"` (`"[ip]:port"` for IPv6). `nil` for a non-socket (`LastError()` `5`) or on error. | — |
-| **TlsLastError** | `TlsLastError() - string\|nil` | Why the last `ConnectTls`/`StartTls`/`AcceptTls` failed (bad certificate, wrong password, handshake refused), as text. `LastError()` gives the same failure as a code. `nil` if none. | — |
-| **TlsPeerCert** | `TlsPeerCert(s:stream) - object\|nil` | The peer's leaf certificate as `{ sha256, subject }` (`sha256` = lowercase hex fingerprint of the DER cert). Use for pinning / trust-on-first-use. `nil` for a non-TLS stream or when unavailable. | — |
-| **TlsServerAvailable** | `TlsServerAvailable() - bool` | `true` if this build can terminate TLS (`AcceptTls`). Narrower than having TLS at all: an old or stripped `libssl` may support clients but not servers. | — |
-| **Open** | `Open(path:string, mode:string) - stream` | Open file stream. Mode: `"r"` (read-only), `"w"` (write/create/truncate), `"a"` (append/create) or `"rw"` (read-write/create). Returns `nil` with `LastError()` `6` on failure, for a directory, or for a `nil` path; a mode other than these four raises. Reads are buffered ahead and writes are held back, 4 KB each way, so reading or writing a byte at a time costs no more than reading or writing a chunk; see `Flush` for when held-back output becomes visible to others. | — |
-| **Open** | `Open(data:block, mode:string) - stream` | A memory stream over a byte block (element size 1): every stream call works on the block's own bytes, at a position of the stream's own. The modes are as for a file - `"r"` reads only, `"w"` empties the block first, `"a"` writes at its end wherever the position points, `"rw"` reads and writes - and writes grow the block at once, so it holds them without a `Flush`. `Seek`, `Tell`, `Size` and `Truncate` work; a write past the end fills the gap with zeros. A memory stream never waits, and `Close` releases the block. Returns `nil` with `LastError()` `5` for a block of wider elements, or for a write mode on a constant block. | — |
-| **OpenSerial** | `OpenSerial(port:string, baud:int, format?:string, flow?:string) - stream` | Open serial port in raw mode. Returns `nil` if the port cannot be opened. `format` is `[7\|8][N\|E\|O][1\|2]`, default `"8N1"` (databits, parity, stopbits). `flow` is `"none"` (default), `"rtscts"` (hardware RTS/CTS) or `"xonxoff"` (software). Flow control is always applied explicitly, so a port left in RTS/CTS by a previous opener is reset by `"none"`. **Baud:** on Linux any rate the C library names, `50`–`4000000` – including `230400`, `460800` and `921600` for LTE/PPP; on macOS/BSD any rate the driver accepts; on Windows any rate the driver accepts. An unsupported rate raises rather than silently running at the wrong speed. | — |
-| **Peek** | `Peek(s:stream) - int\|nil` | Return the next byte (0–255) without consuming it, on any kind of stream. Waits for a byte exactly as a read would, and returns `nil` at EOF or on error - `LastError()` tells them apart. | — |
-| **PeerAddr** | `PeerAddr(s:stream) - string` | Remote endpoint of a connected socket as `"ip:port"` (`"[ip]:port"` for IPv6). `nil` for anything but a connected socket (`LastError()` `5`) or on error. | — |
-| **Pipe** | `Pipe() - array` | Create a pipe. Returns `[readStream, writeStream]`. | — |
-| **ReadAll** | `ReadAll(s:stream, limit?:int, timeout?:int) - block` | Read until EOF or `limit` bytes and return a `block`. A file is read to its end; a socket or pipe until the peer closes (EOF) or, for a socket or a serial port, the `timeout` fires (seconds of silence, default 3; `0` waits without one) — bytes already read are returned, not discarded. The timeout applies to this call only: a timeout set with `SetTimeout` is back in force afterwards. `nil` for `limit` or `timeout` means the default; a negative `limit` means no limit, as for `Copy`, and `0` reads nothing. Returns `nil` on a hard I/O error, and for a closed stream (`LastError()` `2`). | — |
-| **ReadAsync** | `ReadAsync(s:stream, count?:int, timeout?:int, cb?:fn) - fiber` | Async read. `count > 0` completes once exactly `count` bytes have arrived; `count` omitted, `0` or negative reads until EOF. A closed stream resolves to `nil` with `LastError()` `2`. `await` resolves to a `block`, or `nil`. A block can be shorter than `count` - empty when the stream had already ended - when EOF arrives first **or when the deadline fires after some bytes have arrived** — a timeout hands over what it already has rather than discarding it, so always check `len()`, and call `Stream.LastError()` (`1` = timed out) to tell a short block from a complete one. `nil` means a timeout with nothing received, or a hard error. A read that is not bounded by `count` stops at 2 GiB and reports `Stream.LastError() == 4`, so a peer that never closes cannot grow it without limit. `timeout` in ms; `<= 0` (default) = no deadline. With `cb`, `cb(block)` is invoked on completion and the awaited result is `nil`; a `cb` that raises is reported on stderr and the exception dropped. | — |
-| **ReadByte** | `ReadByte(s:stream) - int\|nil` | Read one byte as integer (0–255). `nil` on EOF. | — |
-| **ReadBytes** | `ReadBytes(s:stream, count:int) - block\|nil` | Read up to `count` bytes into a block. A short block is not an error: a peer close or a `SetTimeout` firing part-way keeps the bytes already read, and on a socket it returns what has arrived, so check `len()` and loop until you have `count`. `nil` only when nothing at all was read: `LastError()` is `0` at end of file, `1` on a timeout - and for a `count` of `0` or less. | — |
-| **ReadLine** | `ReadLine(s:stream, delim?:string\|int) - string` | Read until `\n`, stripping a preceding `\r` (so `\r\n` and `\n` both work). A lone `\r` - also one right before the end of the stream - and an embedded NUL are data, not terminators. `delim` ends the line at another byte instead - a one-character string such as `"\r"` (a device that ends lines with CR alone) or `";"`, or a byte value `0`-`255` (`0` for NUL-separated records, which a string literal cannot hold); with it nothing else is stripped, so a CR before it stays part of the line. Anything else as `delim` raises. Nothing past the terminator is consumed, so a byte-oriented read may follow one directly. A blank line is `""`; end of file is `nil`, as it is for `ReadLineAsync`, so `while (line != nil)` terminates and a blank line inside the file does not end the loop. `nil` also comes back on error, on a read timeout and if the line passes 256 MB - `Stream.LastError()` tells them apart (`0` = clean end of file, `1` = the timeout set with `SetTimeout` or `Connect` passed, `4` = over the line cap, `6` = an OS error). A line cut off by a timeout stays buffered, so the next read starts at the beginning of it. On a serial port (Linux and macOS), and on a socket that has been used with `WaitReadable` or an `*Async` call, a line that has not fully arrived parks the calling fiber - other fibers run - until it does or until the read timeout set with `SetTimeout` passes. | — |
-| **ReadLineAsync** | `ReadLineAsync(s:stream, timeout?:int, cb?:fn, delim?:string\|int) - fiber` | Async counterpart of `ReadLine`, with the same `delim` (pass `nil` for `timeout` and `cb` to give only a terminator). `await` resolves to one line with the terminator (and a preceding `\r`) stripped, or `nil` at EOF, on timeout, or on error. Like the synchronous call it consumes nothing past the terminator, so consecutive calls stay in step on a line protocol and a byte-oriented read may follow one directly. `timeout` in ms; `<= 0` (default) = no deadline. A stream that ends mid-line hands over the unterminated remainder (a trailing `\r` included), and the call after that is the `nil` for EOF - check `Stream.LastError()` (`0` = clean EOF, `1` = timed out, `4` = the line exceeded 256 MB). A line that times out, or is abandoned with `Fiber.CancelIo`, gives back what it had read, so the next read starts at the beginning of that line. With `cb`, `cb(line)` is invoked on completion and the awaited result is `nil`; a `cb` that raises is reported on stderr and the exception dropped. A closed stream resolves to `nil` with `LastError()` `2`. | — |
-| **ReadString** | `ReadString(s:stream, count:int) - string\|nil` | Read `count` bytes as string - fewer, like `ReadBytes`, at end of file, on a timeout or from a socket that has not received them all yet. Binary-safe: an embedded NUL is data, so the result is as long as what was read. `nil` with nothing read, with `LastError()` saying why, and for a `count` of `0` or less, as for `ReadBytes`. | — |
-| **Seek** | `Seek(s:stream, pos:int, whence?:int) - bool` | Seek a file stream. `whence`: `0` from start (default), `1` from the current position, `2` from the end (`pos` may be negative); any other `whence` raises. Returns `true` on success, `false` for a position before the start (`LastError()` `6`) or a stream that cannot seek (`5`). | ✓ |
-| **SendFile** | `SendFile(s:stream, path:string, offset?:int, count?:int) - int\|nil` | Zero-copy file-to-socket transfer (`sendfile` on Linux and macOS/BSD); what the kernel path cannot take - a TLS stream, a file or pipe on macOS, targets without it such as OpenWrt - is copied instead. Returns the bytes sent: all of them on a blocking socket; on a non-blocking one that fills, what fit, so call again from `offset` plus that count (with nothing sent yet it waits for room, like a write). `count` defaults to the rest of the file, as does a negative `count`; `0` - or an `offset` at or past the end - sends nothing and returns `0`. `nil` when nothing could be sent: a missing file or a negative `offset` (`LastError()` `6`), a closed stream (`2`), a reader that is gone (`3`), a write timeout with nothing sent (`1`). | — |
-| **SetKeepAlive** | `SetKeepAlive(s:stream, on:bool) - bool` | Enable/disable TCP keep-alive probes (`SO_KEEPALIVE`) on a TCP socket. Returns `true` if set; `false` for anything but a TCP socket (`LastError()` `5`). | — |
-| **SetNoDelay** | `SetNoDelay(s:stream, on:bool) - bool` | Enable/disable `TCP_NODELAY` (disable Nagle) so small writes go out immediately. Returns `true` if set; `false` for anything but a TCP socket (`LastError()` `5`). | — |
-| **SetTimeout** | `SetTimeout(s:stream, readMs:int, writeMs?:int) - bool\|nil` | Set read and write timeouts in milliseconds on a socket, or on a serial port (Linux and macOS): a read or write that waits longer ends with `nil` and `LastError()` `1`. If `writeMs` is omitted, both directions use `readMs`; `0` removes a timeout, and a value above the 32-bit int range counts as its maximum. A timeout counts silence: it restarts whenever bytes move. `true`, or `nil` for a stream that cannot wait with a deadline - a file, a pipe, the console, a serial port on Windows (`LastError()` `5`) - a closed stream (`2`) or a negative time (`6`). On a pipe, `ReadLineAsync` and `ReadAsync` take a timeout of their own. | — |
-| **Shutdown** | `Shutdown(s:stream, how:string) - bool` | Half-close a socket. `how`: `"r"` stops reads, `"w"` stops writes (sends EOF to the peer while the read side stays open), anything else shuts both. Returns `true` on success; `false` for anything but a connected TCP socket - a listener or a UDP socket included (`LastError()` `5`). | — |
-| **Size** | `Size(s:stream) - int\|nil` | Byte length of the underlying file, including output the stream still holds back (it is delivered first). `nil` for anything but a regular file - a socket, pipe or terminal (`LastError()` `5`) - or on error (`6`). | — |
-| **Stderr** | `Stderr() - stream` | A `dup()` of the process stderr as a writable stream; its writes go through the same buffer as `Console.Error`, so the two keep their order. Closing it (or its GC) leaves the real stderr open. | — |
-| **Stdin** | `Stdin() - stream` | The process stdin as a readable stream: the same stream on every call, shared with `Console`'s reads, so neither loses what the other read ahead. Closing it leaves the real stdin open; the next call opens a fresh one, and what the closed one had read ahead is gone. Redirected from a file it has an offset: `Seek` and `Tell` work, and what was read ahead is given back before a seek and at exit, so a process sharing the file continues where this one stopped. | — |
-| **Stdout** | `Stdout() - stream` | A `dup()` of the process stdout as a writable stream; its writes go through the same buffer as `Console.WriteLine`, so the two keep their order, and each write is flushed at once. Closing it leaves the real stdout open. | — |
-| **Tell** | `Tell(s:stream) - int` | Current byte offset, or `-1` when the stream cannot seek - a pipe, socket or TLS session (`LastError()` `5`). | ✓ |
-| **Truncate** | `Truncate(s:stream, size:int) - bool` | Grow or shrink the file to exactly `size` bytes. Returns `true` on success, `false` for a negative `size` (`LastError()` `6`) or a stream that is not a file (`5`). | ✓ |
-| **WaitReadable** | `WaitReadable(s:stream, timeoutMs?:int) - bool\|nil` | Park the calling fiber until `s` (typically a listen socket from `Listen`) becomes readable. Resumes with `true` on readiness, `nil` on timeout. `timeoutMs <= 0` (default `-1`) waits without a deadline. Suspends without `await` — callable from a plain function, so a server loop is `while (Stream.WaitReadable(srv, -1)) { let c = Stream.Accept(srv); ... }`. A synchronous read or write on a socket parks the same way, so `WaitReadable` is for its deadline and for a listener. On Windows only a socket can be waited on: a pipe or a file raises. A closed stream gives `nil` with `LastError()` `2`. | — |
-| **WriteAll** | `WriteAll(s:stream, data:string\|block) - bool` | Write all bytes, retrying on partial writes. A block writes all of its bytes: element count × element size. `false` on a write error, a write timeout or a closed stream; `LastError()` says which. | ✓ |
-| **WriteAsync** | `WriteAsync(s:stream, data:string\|block, timeout?:int) - fiber` | Async write of all of `data`. `await` resolves to the bytes written (int). **A deadline that fires part-way still resolves to a count** - the bytes already delivered - so compare it with the size of `data` in bytes (`len(data)` for a string or a buffer of 1-byte elements) rather than treating any int as success, and resume from that offset if you need the rest; `Stream.LastError()` reports `1` for the short case and `0` for a complete one. `nil` means nothing was delivered at all, or a hard I/O error, where no resume is possible; a closed stream resolves to `nil` with `LastError()` `2`. The write is tried at once and waits only for what does not fit. `timeout` in ms; `<= 0` (default) = no deadline. `data` is retained while the write is in flight. | — |
-| **WriteByte** | `WriteByte(s:stream, value:int) - bool` | Write single byte: the low 8 bits of `value`. Returns `true` on success, `false` on a write error (`LastError()` says why). | ✓ |
-| **WriteBytes** | `WriteBytes(s:stream, buf:block, count:int) - int` | Write `count` bytes from block, at most its size in bytes (element count × element size); returns bytes written - fewer only when a `SetTimeout` write timeout cut it off - or `-1` on failure (`LastError()` says why). A `count` of `0` or less writes nothing and returns `0`. | ✓ |
-| **WriteString** | `WriteString(s:stream, s:string) - bool` | Write the string's bytes — all of them, including any embedded NUL. `false` on a write error, a write timeout or a closed stream; `LastError()` says which. A file holds output back, so an error delivering it can also surface later, at `Flush` or `Close`. | ✓ |
-| **ReadU8** | `ReadU8(s:stream) - int\|nil` | Read one unsigned byte (0–255). Returns `nil` on EOF. | ✓ |
-| **ReadU16** | `ReadU16(s:stream, bigEndian?:bool) - int\|nil` | Read 2 bytes as unsigned 16-bit integer. Default little-endian. `nil` on EOF. | ✓ |
-| **ReadU32** | `ReadU32(s:stream, bigEndian?:bool) - int\|nil` | Read 4 bytes as unsigned 32-bit integer. Default little-endian. `nil` on EOF. | ✓ |
-| **ReadU64** | `ReadU64(s:stream, bigEndian?:bool) - int\|nil` | Read 8 bytes as 64-bit integer (all bits set reads as `-1`). Default little-endian. `nil` on EOF. | ✓ |
-| **WriteU8** | `WriteU8(s:stream, value:int) - bool` | Write one byte. Returns `true` on success. | ✓ |
-| **WriteU16** | `WriteU16(s:stream, value:int, bigEndian?:bool) - bool` | Write 2 bytes. Default little-endian. Returns `true` on success. | ✓ |
-| **WriteU32** | `WriteU32(s:stream, value:int, bigEndian?:bool) - bool` | Write 4 bytes. Default little-endian. Returns `true` on success. | ✓ |
-| **WriteU64** | `WriteU64(s:stream, value:int, bigEndian?:bool) - bool` | Write 8 bytes. Default little-endian. Returns `true` on success. | ✓ |
-| **ReadI8** | `ReadI8(s:stream) - int\|nil` | Read one signed byte (−128…127). `nil` on EOF. | ✓ |
-| **ReadI16** | `ReadI16(s:stream, bigEndian?:bool) - int\|nil` | Read a signed 16-bit integer. Default little-endian. `nil` on EOF. | ✓ |
-| **ReadI32** | `ReadI32(s:stream, bigEndian?:bool) - int\|nil` | Read a signed 32-bit integer. Default little-endian. `nil` on EOF. | ✓ |
-| **ReadI64** | `ReadI64(s:stream, bigEndian?:bool) - int\|nil` | Read a signed 64-bit integer. Default little-endian. `nil` on EOF. | ✓ |
-| **ReadF32** | `ReadF32(s:stream, bigEndian?:bool) - float\|nil` | Read a 32-bit IEEE-754 float. Default little-endian. `nil` on EOF. | — |
-| **ReadF64** | `ReadF64(s:stream, bigEndian?:bool) - float\|nil` | Read a 64-bit IEEE-754 double. Default little-endian. `nil` on EOF. | — |
-| **WriteF32** | `WriteF32(s:stream, value:float, bigEndian?:bool) - bool` | Write a 32-bit IEEE-754 float. Default little-endian. | ✓ |
-| **WriteF64** | `WriteF64(s:stream, value:float, bigEndian?:bool) - bool` | Write a 64-bit IEEE-754 double. Default little-endian. | ✓ |
-| **ReadVarint** | `ReadVarint(s:stream) - int\|nil` | Decode an unsigned LEB128 varint (1–10 bytes). `nil` on EOF/truncation or an over-long encoding. | — |
-| **WriteVarint** | `WriteVarint(s:stream, value:int) - bool` | Encode `value` as an unsigned LEB128 varint. Returns `true` on success. | ✓ |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **Accept** | `Accept(s:stream) - stream` | Accept an incoming connection on a listening socket. Returns `nil` if no connection is pending (`LastError()` `0`), or for anything but a listening TCP socket (`5`). The new socket is blocking on every platform, like one from `Connect`, so `SetTimeout` applies to it. |
+| **Close** | `Close(s:stream) - bool` | Close the stream. Pending output is delivered first, as `Flush` would; it does not wait for storage (see `Sync`). `false` when that output could not be delivered or the operating system reported an error closing - the stream is closed either way, and closing it again returns `true`. An async operation still pending on the stream - in this fiber's `await` or another's - resolves to `nil` with `LastError()` `2`. A stream that is dropped without being closed is flushed and closed when it is collected, so nothing written is lost either way; a pending async operation keeps its stream alive until it finishes. |
+| **Connect** | `Connect(proto:string, host:string, port:int, timeoutMs?:int) - stream\|nil` | Open socket. `proto`: `"tcp"` or `"udp"`. `host`: hostname or IP (v4/v6); every address it resolves to is tried in turn. Returns `nil` on failure, with `LastError()` `1` when `timeoutMs` passed and `6` otherwise (refused, unreachable, a name that does not resolve). `timeoutMs` bounds the connect - all the addresses together, not the name lookup - and then each later read and write, as `SetTimeout` would (call `SetTimeout` afterwards to change or remove that part). Omitted, `nil` or `<= 0`, the connect waits as long as the operating system lets it, which can be over a minute for a host that does not answer. Synchronous - like every blocking call it parks all fibers until it returns; `ConnectAsync` waits on the calling fiber alone. |
+| **ConnectAsync** | `ConnectAsync(proto:string, host:string, port:int, timeoutMs?:int) - fiber` | Non-blocking `Connect`: the DNS lookup and TCP handshake are offloaded to the io pool, so the fiber suspends instead of stalling the VM. Use with `await`; resolves to a socket stream, or `nil` on failure with `LastError()` as for `Connect`. The socket comes back non-blocking, like every socket an `*Async` call has used, so a synchronous read or write on it parks only the calling fiber instead of the VM. `timeoutMs` means what it does for `Connect`. Raises on a bad `proto`/`port`. |
+| **AcceptTls** | `AcceptTls(s:stream, options:object) - stream` | Terminate TLS on a socket `Accept` already returned. Upgrades `s` in place and returns it: on success `s` is a TLS stream over the same socket, on failure it is closed. A memory stream is refused (`5`). `options`: `pkcs12File` + `password` (all platforms) or `certFile` + `keyFile` (PEM, OpenSSL only); `handshakeTimeoutMs` (default 10000) bounds the wait for the client's first bytes, the handshake *and* every later read/write; `requireClientCert` demands a client certificate, validated against the system trust store. The handshake parks only the calling fiber, which gets the stream back when it resumes. `nil` on failure, with `LastError()` `1` when the handshake timed out, `6` for any other failure, `2` for a closed stream and `5` for one that is already TLS; the reason as text via `TlsLastError()`. |
+| **StartTls** | `StartTls(s:stream, options:object) - stream` | Switch a plain socket the program is already talking over to client TLS - the STARTTLS step of SMTP, IMAP or LDAP: negotiate the switch in the protocol, then call this once the server has said go ahead. Upgrades `s` in place and returns it: on success `s` is a TLS stream over the same socket, on failure it is closed. `options`: `sni` (the host name verified against the certificate, required unless `insecure`), `insecure`, `timeoutMs` (default 30000) bounds the handshake and each later read/write. The handshake parks only the calling fiber. Refused (`nil`, `LastError()` `5`) without `sni` or `insecure`, for anything but an open plain socket (`2` when closed), and when the stream still holds unread buffered input, i.e. the protocol exchange was not finished. `nil` on a failed handshake, with `LastError()` `1` when it timed out and `6` otherwise; the reason as text via `TlsLastError()`. |
+| **ConnectTlsAsync** | `ConnectTlsAsync(host:string, port:int, options?:object) - fiber` | Async `ConnectTls`: DNS, the TCP handshake **and** the TLS handshake run on the I/O pool, so only the calling fiber suspends. `await` resolves to a stream, or `nil` on failure with `LastError()` and `TlsLastError()` as for `ConnectTls`. Same `options` as `ConnectTls`. Prefer this in any client that must stay responsive - a TLS handshake is far more expensive than a plain connect. |
+| **ConnectTls** | `ConnectTls(host:string, port:int, options?:object) - stream\|nil` | Open a TLS connection as an ordinary stream. `options`: `insecure` skips certificate/hostname verification (trusted hosts only), `timeoutMs` (default 30000) bounds the connect - every address the host resolves to, together - the handshake and each later read/write, `sni` overrides the name sent and verified against the certificate. `nil` on failure, with `LastError()` `1` when the connect or the handshake ran out of time and `6` for any other failure; the reason as text via `TlsLastError()`. |
+| **Copy** | `Copy(src:stream, dst:stream, limit?:int) - bool` | Copy from `src` to `dst` until `src` ends, or at most `limit` bytes when `limit` is given (`0` copies nothing; omitted, `nil` or negative means no limit). Nothing past the limit is taken from `src`, so the next read starts right after the copied bytes. There is no size cap: a copy of any length works, since only one 64 KB chunk is held at a time. `false` if either stream is closed (`LastError()` `2`) or a read or write fails (`LastError()` says why). A source socket with nothing more there yet parks the calling fiber, as a read does, until more arrives or its receive timeout passes (`LastError()` `1`); the destination is written as the bytes come. |
+| **Flush** | `Flush(s:stream) - bool` | Deliver pending output to the operating system, so another handle, another process or a reader that outlives a crash of this one sees it. Cheap - one write of whatever has accumulated - so it is fine after every record where visibility matters, as a logger does. Only a file stream holds output back at all; sockets, pipes, serial ports and the console write through, and `Flush` on them is a no-op. Does not wait for the device: that is `Sync`. `false` when the output could not be delivered, or on a closed stream (`LastError()` `2`). |
+| **Sync** | `Sync(s:stream) - bool` | `Flush`, then wait until the bytes are on the device - `fsync` for a file, `tcdrain` for a serial port, nothing for a socket or pipe. Milliseconds, a storage barrier: use it at a checkpoint, not after every write. `false` when either step fails, or on a closed stream (`LastError()` `2`). |
+| **IsOpen** | `IsOpen(s:stream) - bool` | `true` if stream is still open. |
+| **LastError** | `LastError() - int` | Why the calling fiber's most recent async operation (`ReadAsync`, `ReadLineAsync`, `WriteAsync`, `WaitReadable`) - or a synchronous `ReadLine` - resolved to `nil` — or, where the call reports partial progress, why it stopped short. A `nil` with `LastError() == 0` means a clean end-of-file, not a failure. Read it right after the call that returned `nil` or a short result: after a call that succeeded it may still hold an earlier reason. Per-fiber, so concurrent fibers never overwrite each other's reason. A failed synchronous write sets it too (see **Write failures**), and so does a failed `File.*` call (see **File**). Codes: `1` timeout, `2` stream closed/invalid, `3` connection reset or a reader that is gone, `4` the read hit its size limit (2 GiB for a byte read, 256 MB for a line), or an async call found no memory, `6` other OS error, `7` cancelled by `Fiber.CancelIo`. `5` the operation does not apply to this kind of stream (see **Operations a stream does not support**). The numbering is stable, so handle codes you do not know by falling through rather than by position. |
+| **Listen** | `Listen(proto:string, port:int, backlog?:int, host?:string) - stream` | Create a listening socket. `proto`: `"tcp"` or `"udp"`. Without `host` it binds every interface: a dual-stack IPv6 socket (`IPV6_V6ONLY=0`, so IPv4 clients connect too), falling back to IPv4-only if v6 is unavailable. `host` binds one address instead - `"127.0.0.1"` or `"::1"` for a server only this machine can reach, or the address of one interface; a name binds the first address it resolves to, so give an IP to choose between IPv4 and IPv6 (`"localhost"` is often `::1` alone). `nil` or `""` is every interface. `nil` with `LastError()` `6` when `host` does not resolve or is not an address of this machine, or when another socket already listens on that TCP port - a restarted server can still bind a port its old connections leave in `TIME_WAIT`. UDP ports are shared, so several receivers can bind one multicast port. `port` `0` picks a free port (read it back with `LocalAddr`); one outside `0`-`65535` raises. `backlog` defaults to `128`. |
+| **LocalAddr** | `LocalAddr(s:stream) - string` | Local endpoint of a socket as `"ip:port"` (`"[ip]:port"` for IPv6). `nil` for a non-socket (`LastError()` `5`) or on error. |
+| **TlsLastError** | `TlsLastError() - string\|nil` | Why the last `ConnectTls`/`StartTls`/`AcceptTls` failed (bad certificate, wrong password, handshake refused), as text. `LastError()` gives the same failure as a code. `nil` if none. |
+| **TlsPeerCert** | `TlsPeerCert(s:stream) - object\|nil` | The peer's leaf certificate as `{ sha256, subject }` (`sha256` = lowercase hex fingerprint of the DER cert). Use for pinning / trust-on-first-use. `nil` for a non-TLS stream or when unavailable. |
+| **TlsServerAvailable** | `TlsServerAvailable() - bool` | `true` if this build can terminate TLS (`AcceptTls`). Narrower than having TLS at all: an old or stripped `libssl` may support clients but not servers. |
+| **Open** | `Open(path:string, mode:string) - stream` | Open file stream. Mode: `"r"` (read-only), `"w"` (write/create/truncate), `"a"` (append/create) or `"rw"` (read-write/create). Returns `nil` with `LastError()` `6` on failure, for a directory, or for a `nil` path; a mode other than these four raises. Reads are buffered ahead and writes are held back, 4 KB each way, so reading or writing a byte at a time costs no more than reading or writing a chunk; see `Flush` for when held-back output becomes visible to others. |
+| **Open** | `Open(data:block, mode:string) - stream` | A memory stream over a byte block (element size 1): every stream call works on the block's own bytes, at a position of the stream's own. The modes are as for a file - `"r"` reads only, `"w"` empties the block first, `"a"` writes at its end wherever the position points, `"rw"` reads and writes - and writes grow the block at once, so it holds them without a `Flush`. `Seek`, `Tell`, `Size` and `Truncate` work; a write past the end fills the gap with zeros. A memory stream never waits, and `Close` releases the block. Returns `nil` with `LastError()` `5` for a block of wider elements, or for a write mode on a constant block. |
+| **OpenSerial** | `OpenSerial(port:string, baud:int, format?:string, flow?:string) - stream` | Open serial port in raw mode. Returns `nil` if the port cannot be opened. `format` is `[7\|8][N\|E\|O][1\|2]`, default `"8N1"` (databits, parity, stopbits). `flow` is `"none"` (default), `"rtscts"` (hardware RTS/CTS) or `"xonxoff"` (software). Flow control is always applied explicitly, so a port left in RTS/CTS by a previous opener is reset by `"none"`. **Baud:** on Linux any rate the C library names, `50`–`4000000` – including `230400`, `460800` and `921600` for LTE/PPP; on macOS/BSD any rate the driver accepts; on Windows any rate the driver accepts. An unsupported rate raises rather than silently running at the wrong speed. |
+| **Peek** | `Peek(s:stream) - int\|nil` | Return the next byte (0–255) without consuming it, on any kind of stream. Waits for a byte exactly as a read would, and returns `nil` at EOF or on error - `LastError()` tells them apart. |
+| **PeerAddr** | `PeerAddr(s:stream) - string` | Remote endpoint of a connected socket as `"ip:port"` (`"[ip]:port"` for IPv6). `nil` for anything but a connected socket (`LastError()` `5`) or on error. |
+| **Pipe** | `Pipe() - array` | Create a pipe. Returns `[readStream, writeStream]`. |
+| **ReadAll** | `ReadAll(s:stream, limit?:int, timeout?:int) - block` | Read until EOF or `limit` bytes and return a `block`. A file is read to its end; a socket or pipe until the peer closes (EOF) or, for a socket or a serial port, the `timeout` fires (seconds of silence, default 3; `0` waits without one) — bytes already read are returned, not discarded. The timeout applies to this call only: a timeout set with `SetTimeout` is back in force afterwards. `nil` for `limit` or `timeout` means the default; a negative `limit` means no limit, as for `Copy`, and `0` reads nothing. Returns `nil` on a hard I/O error, and for a closed stream (`LastError()` `2`). |
+| **ReadAsync** | `ReadAsync(s:stream, count?:int, timeout?:int, cb?:fn) - fiber` | Async read. `count > 0` completes once exactly `count` bytes have arrived; `count` omitted, `0` or negative reads until EOF. A closed stream resolves to `nil` with `LastError()` `2`. `await` resolves to a `block`, or `nil`. A block can be shorter than `count` - empty when the stream had already ended - when EOF arrives first **or when the deadline fires after some bytes have arrived** — a timeout hands over what it already has rather than discarding it, so always check `len()`, and call `Stream.LastError()` (`1` = timed out) to tell a short block from a complete one. `nil` means a timeout with nothing received, or a hard error. A read that is not bounded by `count` stops at 2 GiB and reports `Stream.LastError() == 4`, so a peer that never closes cannot grow it without limit. `timeout` in ms; `<= 0` (default) = no deadline. With `cb`, `cb(block)` is invoked on completion and the awaited result is `nil`; a `cb` that raises is reported on stderr and the exception dropped. |
+| **ReadByte** | `ReadByte(s:stream) - int\|nil` | Read one byte as integer (0–255). `nil` on EOF. |
+| **ReadBytes** | `ReadBytes(s:stream, count:int) - block\|nil` | Read up to `count` bytes into a block. A short block is not an error: a peer close or a `SetTimeout` firing part-way keeps the bytes already read, and on a socket it returns what has arrived, so check `len()` and loop until you have `count`. `nil` only when nothing at all was read: `LastError()` is `0` at end of file, `1` on a timeout - and for a `count` of `0` or less. |
+| **ReadLine** | `ReadLine(s:stream, delim?:string\|int) - string` | Read until `\n`, stripping a preceding `\r` (so `\r\n` and `\n` both work). A lone `\r` - also one right before the end of the stream - and an embedded NUL are data, not terminators. `delim` ends the line at another byte instead - a one-character string such as `"\r"` (a device that ends lines with CR alone) or `";"`, or a byte value `0`-`255` (`0` for NUL-separated records, which a string literal cannot hold); with it nothing else is stripped, so a CR before it stays part of the line. Anything else as `delim` raises. Nothing past the terminator is consumed, so a byte-oriented read may follow one directly. A blank line is `""`; end of file is `nil`, as it is for `ReadLineAsync`, so `while (line != nil)` terminates and a blank line inside the file does not end the loop. `nil` also comes back on error, on a read timeout and if the line passes 256 MB - `Stream.LastError()` tells them apart (`0` = clean end of file, `1` = the timeout set with `SetTimeout` or `Connect` passed, `4` = over the line cap, `6` = an OS error). A line cut off by a timeout stays buffered, so the next read starts at the beginning of it. On a serial port (Linux and macOS), and on a socket that has been used with `WaitReadable` or an `*Async` call, a line that has not fully arrived parks the calling fiber - other fibers run - until it does or until the read timeout set with `SetTimeout` passes. |
+| **ReadLineAsync** | `ReadLineAsync(s:stream, timeout?:int, cb?:fn, delim?:string\|int) - fiber` | Async counterpart of `ReadLine`, with the same `delim` (pass `nil` for `timeout` and `cb` to give only a terminator). `await` resolves to one line with the terminator (and a preceding `\r`) stripped, or `nil` at EOF, on timeout, or on error. Like the synchronous call it consumes nothing past the terminator, so consecutive calls stay in step on a line protocol and a byte-oriented read may follow one directly. `timeout` in ms; `<= 0` (default) = no deadline. A stream that ends mid-line hands over the unterminated remainder (a trailing `\r` included), and the call after that is the `nil` for EOF - check `Stream.LastError()` (`0` = clean EOF, `1` = timed out, `4` = the line exceeded 256 MB). A line that times out, or is abandoned with `Fiber.CancelIo`, gives back what it had read, so the next read starts at the beginning of that line. With `cb`, `cb(line)` is invoked on completion and the awaited result is `nil`; a `cb` that raises is reported on stderr and the exception dropped. A closed stream resolves to `nil` with `LastError()` `2`. |
+| **ReadString** | `ReadString(s:stream, count:int) - string\|nil` | Read `count` bytes as string - fewer, like `ReadBytes`, at end of file, on a timeout or from a socket that has not received them all yet. Binary-safe: an embedded NUL is data, so the result is as long as what was read. `nil` with nothing read, with `LastError()` saying why, and for a `count` of `0` or less, as for `ReadBytes`. |
+| **Seek** | `Seek(s:stream, pos:int, whence?:int) - bool` | Seek a file stream. `whence`: `0` from start (default), `1` from the current position, `2` from the end (`pos` may be negative); any other `whence` raises. Returns `true` on success, `false` for a position before the start (`LastError()` `6`) or a stream that cannot seek (`5`). |
+| **SendFile** | `SendFile(s:stream, path:string, offset?:int, count?:int) - int\|nil` | Zero-copy file-to-socket transfer (`sendfile` on Linux and macOS/BSD); what the kernel path cannot take - a TLS stream, a file or pipe on macOS, targets without it such as OpenWrt - is copied instead. Returns the bytes sent: all of them on a blocking socket; on a non-blocking one that fills, what fit, so call again from `offset` plus that count (with nothing sent yet it waits for room, like a write). `count` defaults to the rest of the file, as does a negative `count`; `0` - or an `offset` at or past the end - sends nothing and returns `0`. `nil` when nothing could be sent: a missing file or a negative `offset` (`LastError()` `6`), a closed stream (`2`), a reader that is gone (`3`), a write timeout with nothing sent (`1`). |
+| **SetKeepAlive** | `SetKeepAlive(s:stream, on:bool) - bool` | Enable/disable TCP keep-alive probes (`SO_KEEPALIVE`) on a TCP socket. Returns `true` if set; `false` for anything but a TCP socket (`LastError()` `5`). |
+| **SetNoDelay** | `SetNoDelay(s:stream, on:bool) - bool` | Enable/disable `TCP_NODELAY` (disable Nagle) so small writes go out immediately. Returns `true` if set; `false` for anything but a TCP socket (`LastError()` `5`). |
+| **SetTimeout** | `SetTimeout(s:stream, readMs:int, writeMs?:int) - bool\|nil` | Set read and write timeouts in milliseconds on a socket, or on a serial port (Linux and macOS): a read or write that waits longer ends with `nil` and `LastError()` `1`. If `writeMs` is omitted, both directions use `readMs`; `0` removes a timeout, and a value above the 32-bit int range counts as its maximum. A timeout counts silence: it restarts whenever bytes move. `true`, or `nil` for a stream that cannot wait with a deadline - a file, a pipe, the console, a serial port on Windows (`LastError()` `5`) - a closed stream (`2`) or a negative time (`6`). On a pipe, `ReadLineAsync` and `ReadAsync` take a timeout of their own. |
+| **Shutdown** | `Shutdown(s:stream, how:string) - bool` | Half-close a socket. `how`: `"r"` stops reads, `"w"` stops writes (sends EOF to the peer while the read side stays open), anything else shuts both. Returns `true` on success; `false` for anything but a connected TCP socket - a listener or a UDP socket included (`LastError()` `5`). |
+| **Size** | `Size(s:stream) - int\|nil` | Byte length of the underlying file, including output the stream still holds back (it is delivered first). `nil` for anything but a regular file - a socket, pipe or terminal (`LastError()` `5`) - or on error (`6`). |
+| **Stderr** | `Stderr() - stream` | A `dup()` of the process stderr as a writable stream; its writes go through the same buffer as `Console.Error`, so the two keep their order. Closing it (or its GC) leaves the real stderr open. |
+| **Stdin** | `Stdin() - stream` | The process stdin as a readable stream: the same stream on every call, shared with `Console`'s reads, so neither loses what the other read ahead. Closing it leaves the real stdin open; the next call opens a fresh one, and what the closed one had read ahead is gone. Redirected from a file it has an offset: `Seek` and `Tell` work, and what was read ahead is given back before a seek and at exit, so a process sharing the file continues where this one stopped. |
+| **Stdout** | `Stdout() - stream` | A `dup()` of the process stdout as a writable stream; its writes go through the same buffer as `Console.WriteLine`, so the two keep their order, and each write is flushed at once. Closing it leaves the real stdout open. |
+| **Tell** | `Tell(s:stream) - int` | Current byte offset, or `-1` when the stream cannot seek - a pipe, socket or TLS session (`LastError()` `5`). |
+| **Truncate** | `Truncate(s:stream, size:int) - bool` | Grow or shrink the file to exactly `size` bytes. Returns `true` on success, `false` for a negative `size` (`LastError()` `6`) or a stream that is not a file (`5`). |
+| **WaitReadable** | `WaitReadable(s:stream, timeoutMs?:int) - bool\|nil` | Park the calling fiber until `s` (typically a listen socket from `Listen`) becomes readable. Resumes with `true` on readiness, `nil` on timeout. `timeoutMs <= 0` (default `-1`) waits without a deadline. Suspends without `await` — callable from a plain function, so a server loop is `while (Stream.WaitReadable(srv, -1)) { let c = Stream.Accept(srv); ... }`. A synchronous read or write on a socket parks the same way, so `WaitReadable` is for its deadline and for a listener. On Windows only a socket can be waited on: a pipe or a file raises. A closed stream gives `nil` with `LastError()` `2`. |
+| **WriteAll** | `WriteAll(s:stream, data:string\|block) - bool` | Write all bytes, retrying on partial writes. A block writes all of its bytes: element count × element size. `false` on a write error, a write timeout or a closed stream; `LastError()` says which. |
+| **WriteAsync** | `WriteAsync(s:stream, data:string\|block, timeout?:int) - fiber` | Async write of all of `data`. `await` resolves to the bytes written (int). **A deadline that fires part-way still resolves to a count** - the bytes already delivered - so compare it with the size of `data` in bytes (`len(data)` for a string or a buffer of 1-byte elements) rather than treating any int as success, and resume from that offset if you need the rest; `Stream.LastError()` reports `1` for the short case and `0` for a complete one. `nil` means nothing was delivered at all, or a hard I/O error, where no resume is possible; a closed stream resolves to `nil` with `LastError()` `2`. The write is tried at once and waits only for what does not fit. `timeout` in ms; `<= 0` (default) = no deadline. `data` is retained while the write is in flight. |
+| **WriteByte** | `WriteByte(s:stream, value:int) - bool` | Write single byte: the low 8 bits of `value`. Returns `true` on success, `false` on a write error (`LastError()` says why). |
+| **WriteBytes** | `WriteBytes(s:stream, buf:block, count:int) - int` | Write `count` bytes from block, at most its size in bytes (element count × element size); returns bytes written - fewer only when a `SetTimeout` write timeout cut it off - or `-1` on failure (`LastError()` says why). A `count` of `0` or less writes nothing and returns `0`. |
+| **WriteString** | `WriteString(s:stream, s:string) - bool` | Write the string's bytes — all of them, including any embedded NUL. `false` on a write error, a write timeout or a closed stream; `LastError()` says which. A file holds output back, so an error delivering it can also surface later, at `Flush` or `Close`. |
+| **ReadU8** | `ReadU8(s:stream) - int\|nil` | Read one unsigned byte (0–255). Returns `nil` on EOF. |
+| **ReadU16** | `ReadU16(s:stream, bigEndian?:bool) - int\|nil` | Read 2 bytes as unsigned 16-bit integer. Default little-endian. `nil` on EOF. |
+| **ReadU32** | `ReadU32(s:stream, bigEndian?:bool) - int\|nil` | Read 4 bytes as unsigned 32-bit integer. Default little-endian. `nil` on EOF. |
+| **ReadU64** | `ReadU64(s:stream, bigEndian?:bool) - int\|nil` | Read 8 bytes as 64-bit integer (all bits set reads as `-1`). Default little-endian. `nil` on EOF. |
+| **WriteU8** | `WriteU8(s:stream, value:int) - bool` | Write one byte. Returns `true` on success. |
+| **WriteU16** | `WriteU16(s:stream, value:int, bigEndian?:bool) - bool` | Write 2 bytes. Default little-endian. Returns `true` on success. |
+| **WriteU32** | `WriteU32(s:stream, value:int, bigEndian?:bool) - bool` | Write 4 bytes. Default little-endian. Returns `true` on success. |
+| **WriteU64** | `WriteU64(s:stream, value:int, bigEndian?:bool) - bool` | Write 8 bytes. Default little-endian. Returns `true` on success. |
+| **ReadI8** | `ReadI8(s:stream) - int\|nil` | Read one signed byte (−128…127). `nil` on EOF. |
+| **ReadI16** | `ReadI16(s:stream, bigEndian?:bool) - int\|nil` | Read a signed 16-bit integer. Default little-endian. `nil` on EOF. |
+| **ReadI32** | `ReadI32(s:stream, bigEndian?:bool) - int\|nil` | Read a signed 32-bit integer. Default little-endian. `nil` on EOF. |
+| **ReadI64** | `ReadI64(s:stream, bigEndian?:bool) - int\|nil` | Read a signed 64-bit integer. Default little-endian. `nil` on EOF. |
+| **ReadF32** | `ReadF32(s:stream, bigEndian?:bool) - float\|nil` | Read a 32-bit IEEE-754 float. Default little-endian. `nil` on EOF. |
+| **ReadF64** | `ReadF64(s:stream, bigEndian?:bool) - float\|nil` | Read a 64-bit IEEE-754 double. Default little-endian. `nil` on EOF. |
+| **WriteF32** | `WriteF32(s:stream, value:float, bigEndian?:bool) - bool` | Write a 32-bit IEEE-754 float. Default little-endian. |
+| **WriteF64** | `WriteF64(s:stream, value:float, bigEndian?:bool) - bool` | Write a 64-bit IEEE-754 double. Default little-endian. |
+| **ReadVarint** | `ReadVarint(s:stream) - int\|nil` | Decode an unsigned LEB128 varint (1–10 bytes). `nil` on EOF/truncation or an over-long encoding. |
+| **WriteVarint** | `WriteVarint(s:stream, value:int) - bool` | Encode `value` as an unsigned LEB128 varint. Returns `true` on success. |
 
 #### Stream instance method syntax
 
@@ -4464,73 +4397,73 @@ Searches and predicates are byte-exact over the whole string: text read from a f
 
 A `nil` argument in a string position never crashes and follows one policy: transforms and formatters return `nil`, predicates return `false`, index searches return `-1`, `Count` returns `0`; `Length` and `CharAt` treat `nil` as the empty string. The exceptions are `IsNullOrEmpty` and `IsNullOrWhitespace`, which exist to test for `nil` and return `true` for it.
 
-| Function | Signature | Description | JIT |
-| ---------- | ----------- | ------------- | --- |
-| **CharAt** | `CharAt(s:string, pos:int) - char` | Character at byte position `pos` as a `char` immediate. Returns `'\0'` if `pos` is out of range. Zero allocation - prefer over `Substr(s, pos, 1)` in tight loops. | ✓ |
-| **Contains** | `Contains(s:string, sub:str\|char) - bool` | `true` if `sub` appears anywhere in `s`. A char matches its UTF-8 bytes, as `c in s` does. | ✓ |
-| **Count** | `Count(s:string, sub:string) - int` | Returns the number of non-overlapping occurrences of `sub` in `s`. Returns `0` if `sub` is empty. | ✓ |
-| **Create** | `Create(n:int, fill?:int\|char) - string` | Create a mutable string of length `n` filled with `fill` (default space). Returns `""` for `n ≤ 0`. Raises `InvalidArguments` for `fill` outside 1–255 (a NUL fill would embed `'\0'` bytes and corrupt length bookkeeping) and `SizeLimit` for `n` over the string size limit. Intended for use with JIT functions that write characters in-place via `s[i] = ch`. | ✓ owned¹ |
-| **Empty** | `Empty - string` | Property: the empty string constant `""`. Not a function. | — |
-| **EndsWith** | `EndsWith(s:string, suffix:string) - bool` | `true` if `s` ends with `suffix`. | ✓ |
-| **EqualsIgnoreCase** | `EqualsIgnoreCase(a:string, b:string) - bool` | Case-insensitive equality. ASCII only (`A-Z` folds to `a-z`) and locale-independent, matching `ToLower`/`ToUpper`; non-ASCII bytes compare exactly, so `"Å"` and `"å"` are **not** equal. | ✓ |
-| **Format** | `Format(fmt:string, ...args) - string` | C#-style positional formatting: `{0}`, `{1,width}` (negative width = left-align), `{0:X4}`/`{0:x}` hex, `{0:D3}` zero-padded decimal, `{0:F2}` or `{0:.2f}` fixed-point (ints included: `{0:F2}` of `5` is `"5.00"`). `{{` and `}}` emit literal braces. The template is used **literally** - a source literal's escapes are already expanded by the compiler, so `fmt` is never unescaped again and a `\t` in e.g. a Windows path survives. `:X`/`:x`/`:D`/`:d` require an int and yield `nil` otherwise; `:F` on a non-number falls back to the value's default rendering. A plain `{0}` renders every value exactly as `str()` does. Returns `nil` on a malformed template, including an unknown spec letter such as `{0:N}`. At least 1 arg required. Interpolated `$"...{x}..."` literals compile to this call; a spec such as `{x:X4}` in a hole is not valid source - pass the spec to `Format` directly. | — |
-| **FormatArray** | `FormatArray(fmt:string, values:array) - string` | Like `Format`, but placeholder indices `{0}`, `{1}`, … refer to elements of `values`. Identical grammar and rendering - both share one engine. Returns `nil` on a malformed template or out-of-range index. | ✓ owned¹ |
-| **IndexOf** | `IndexOf(s:string, sub:str\|char) - int` | Byte index of first occurrence of `sub`, or `-1`. A char matches its UTF-8 bytes: `IndexOf("aeiou", c)`. | ✓ |
-| **IndexOfAnyFrom** | `IndexOfAnyFrom(s:string, charset:string, start:int) - int` | Byte index of the first byte of `s` (starting from `start`) that appears anywhere in `charset`, or `-1`. One linear scan with a constant-time membership test - efficient for finding the first of several possible delimiter characters. | ✓ |
-| **IndexOfFrom** | `IndexOfFrom(s:string, sub:str\|char, start:int) - int` | Byte index of first occurrence of `sub` at or after byte offset `start`, or `-1`. An empty `sub` returns `start` (up to `Length(s)`). Avoids allocating a substring; use instead of `IndexOf(Substr(s, start))` in parsing loops. | ✓ |
-| **LastIndexOf** | `LastIndexOf(s:string, sub:str\|char) - int` | Byte index of the **last** occurrence of `sub`, or `-1`. An empty `sub` returns `Length(s)` (as `IndexOf` returns `0`). | ✓ |
-| **LastIndexOfAny** | `LastIndexOfAny(s:string, charset:string) - int` | Byte index of the last character of `s` that appears anywhere in `charset`, or `-1`. Use to split on the last of several delimiters, e.g. `LastIndexOfAny(path, "/\\")`. | ✓ |
-| **Insert** | `Insert(s:string, pos:int, sub:string) - string` | Insert `sub` at byte position `pos`. | ✓ owned¹ |
-| **IsAlnum** | `IsAlnum(s:string) - bool` | `true` if all characters are alphanumeric. `false` for `""`. | ✓ |
-| **IsAlpha** | `IsAlpha(s:string) - bool` | `true` if all characters are alphabetic. `false` for `""`. | ✓ |
-| **IsEmpty** | `IsEmpty(s:string) - bool` | `true` if `s` is `""`. `false` for `nil`; use `IsNullOrEmpty` to accept both. Constant time. | ✓ |
-| **IsUpper** | `IsUpper(s:string) - bool` | `true` if all alphabetic characters are uppercase and at least one alphabetic character is present, so `"A1"` is `true` but `"123"` and `""` are `false`. | ✓ |
-| **IsLower** | `IsLower(s:string) - bool` | `true` if all alphabetic characters are lowercase and at least one alphabetic character is present, so `"a1"` is `true` but `"123"` and `""` are `false`. | ✓ |
-| **IsNullOrEmpty** | `IsNullOrEmpty(s:string) - bool` | `true` if `s` is `nil` or `""`. | ✓ |
-| **IsNullOrWhitespace** | `IsNullOrWhitespace(s:string) - bool` | `true` if `s` is `nil`, `""`, or only whitespace - the same answer as `s == nil \|\| Trim(s) == ""`, without allocating. Whitespace is the ASCII set `Trim` strips (space, `\t`, `\n`, `\v`, `\f`, `\r`); a non-breaking space (U+00A0) is not whitespace. | ✓ |
-| **IsNumeric** | `IsNumeric(s:string) - bool` | `true` if all characters are numeric digits. `false` for `""`. | ✓ |
-| **IsWhitespace** | `IsWhitespace(s:string) - bool` | `true` if all characters are whitespace. `false` for `""`; `IsNullOrWhitespace` counts it as blank. | ✓ |
-| **Join** | `Join(arr:array, sep:str\|char) - string` | Concatenate array elements with separator. Raises `SizeLimit` when the result would pass the string size limit. | ✓ owned¹ |
-| **JsonPretty** | `JsonPretty(json:string) - string` | Pretty-print JSON with 2-space indent (same as `Json.Format(json)`); input that is not valid JSON is returned unchanged. | ✓ owned¹ |
-| **Left** | `Left(s:string, n:int) - string` | Return first `n` bytes. | ✓ owned¹ |
-| **Length** | `Length(s:string) - int` | Byte length of string. | ✓ |
-| **Levenshtein** | `Levenshtein(a:string, b:string) - int` | Edit distance (insert/delete/substitute) between the strings. Byte-based (equals character distance for ASCII). O(n·m) in C - use for "did you mean", fuzzy matching, dedup. Raises if `n*m` exceeds 100M rather than stalling the VM on huge inputs. `nil` counts as `""`. | ✓ |
-| **NaturalCompare** | `NaturalCompare(a:string, b:string) - int` | Three-way compare with digit runs compared numerically, so `"file2" < "file10"`. ASCII case-insensitive with a byte-wise tiebreak (total, deterministic order). Sort naturally: `Array.Sort(arr, fn(x,y) { return String.NaturalCompare(x,y) < 0; })`. `nil` counts as `""`. | ✓ |
-| **ProcessCallback** | `ProcessCallback(fn:function, s:string, len:int, cb:function) - nil` | Processes a string with your worker function `fn(s, len)`, then calls `cb(s, result)` when finished. A **read-only** kernel (reads `s[i]`, returns an `int`/`float` — a hash, checksum, count, or scan) runs on another CPU core when simple enough; a kernel that **writes** to the string runs normally (inline) so the string stays correct. Returns immediately. See `Buffer.ProcessCallback`. | ✓ |
-| **ProcessEvent** | `ProcessEvent(fn:function, s:string, len:int, eventId:int) - nil` | Like `ProcessCallback`, but signals event `eventId` with the result instead of calling a callback. Wait for several with `Event.WaitFor([ids])`. | ✓ |
-| **PadLeft** | `PadLeft(s:string, width:int, fill?:str\|char) - string` | Left-pad to `width` bytes with `fill` (default space; a string fill uses its first byte). `fill` must be ASCII: a NUL or non-ASCII fill raises `InvalidArguments`, and a `width` past the string size limit raises `SizeLimit`. | ✓ owned¹ |
-| **PadRight** | `PadRight(s:string, width:int, fill?:str\|char) - string` | Right-pad to `width` bytes with `fill`; same `fill` rules as `PadLeft`. | ✓ owned¹ |
-| **Repeat** | `Repeat(s:string, n:int) - string` | Concatenate `s` with itself `n` times. Returns `""` for `n ≤ 0`; raises `SizeLimit` if the result would exceed the string size limit. | ✓ owned¹ |
-| **Replace** | `Replace(s:string, old:string, new:string, count?:int) - string` | Replace occurrences of `old` with `new`, left to right. Without `count` (or with a negative one) every occurrence is replaced; `0` replaces none. Matching is non-overlapping, so `Replace("aaa", "aa", "b")` is `"ba"`. | ✓ owned¹ |
-| **Reverse** | `Reverse(s:string) - string` | Reverse the characters of a string. A multi-byte UTF-8 character keeps its bytes in order, so valid text stays valid: `Reverse("héj")` is `"jéh"`. A byte that is not part of a valid UTF-8 character moves on its own. | ✓ owned¹ |
-| **Right** | `Right(s:string, n:int) - string` | Return last `n` bytes. | ✓ owned¹ |
-| **Sanitize** | `Sanitize(s:string) - string` | Keep only ASCII letters, digits and `_`; every other character (spaces, punctuation, non-ASCII) is removed. Useful for identifiers/filenames. | ✓ owned¹ |
-| **Fields** | `Fields(s:string) - array` | Split around **runs** of whitespace, discarding empty parts, so leading/trailing/repeated spaces are absorbed: `Fields("  a   b ")` is `["a","b"]` where `Split(s, " ")` would yield empty parts. The usual way to tokenise a line. | — |
-| **Split** | `Split(s:string, sep:str\|char, limit?:int) - array` | Split by separator; returns array of strings. With a positive `limit` the result holds at most that many parts and the last keeps the unsplit remainder (`Split("a,b,c", ",", 2)` is `["a","b,c"]`); `limit ≤ 0` means no limit. | — |
-| **SplitLines** | `SplitLines(s:string) - array` | Split by newlines; returns array of strings. | — |
-| **StartsWith** | `StartsWith(s:string, prefix:string) - bool` | `true` if `s` starts with `prefix`. | ✓ |
-| **Substr** | `Substr(s:string, start:int, len?:int) - string` | Byte substring from `start`, `len` bytes long, or to the end when `len` is left out. A negative `start` counts as 0 and a `len` past the end stops there; a negative `len` or a `start` past the end gives `""`. | ✓ owned¹ |
-| **ToAscii** | `ToAscii(s:string, replacement?:str\|char\|int) - string` | Replace every non-ASCII codepoint with `replacement` (default `'?'`; an empty string keeps the default, as a pad fill does). The replacement must be ASCII 1-127, else `InvalidArguments` is raised; `nil` on invalid UTF-8. | ✓ owned¹ |
-| **ToLower** | `ToLower(s:string) - string` | Lowercase ASCII characters. Non-ASCII is left untouched - use `Utf8ToLower` for Unicode. | ✓ owned¹ |
-| **ToUpper** | `ToUpper(s:string) - string` | Uppercase ASCII characters. Non-ASCII is left untouched - use `Utf8ToUpper` for Unicode. | ✓ owned¹ |
-| **Trim** | `Trim(s:string, cutset?:str\|char) - string` | Remove leading and trailing whitespace, or every leading/trailing character present in `cutset` when given. An empty `cutset` trims nothing. | ✓ owned¹ |
-| **TrimLeft** | `TrimLeft(s:string, cutset?:str\|char) - string` | Remove leading whitespace, or leading `cutset` characters. | ✓ owned¹ |
-| **TrimRight** | `TrimRight(s:string, cutset?:str\|char) - string` | Remove trailing whitespace, or trailing `cutset` characters. | ✓ owned¹ |
-| **Truncate** | `Truncate(s:string, maxLen:int) - string` | Shorten to at most `maxLen` bytes, ending in `"..."` when cut (`Truncate("hello world", 5)` is `"he..."`). A `maxLen` of 3 or less cuts without the ellipsis; a string that fits comes back as an unchanged copy. | ✓ owned¹ |
+| Function | Signature | Description |
+| ---------- | ----------- | ------------- |
+| **CharAt** | `CharAt(s:string, pos:int) - char` | Character at byte position `pos` as a `char` immediate. Returns `'\0'` if `pos` is out of range. Zero allocation - prefer over `Substr(s, pos, 1)` in tight loops. |
+| **Contains** | `Contains(s:string, sub:str\|char) - bool` | `true` if `sub` appears anywhere in `s`. A char matches its UTF-8 bytes, as `c in s` does. |
+| **Count** | `Count(s:string, sub:string) - int` | Returns the number of non-overlapping occurrences of `sub` in `s`. Returns `0` if `sub` is empty. |
+| **Create** | `Create(n:int, fill?:int\|char) - string` | Create a mutable string of length `n` filled with `fill` (default space). Returns `""` for `n ≤ 0`. Raises `InvalidArguments` for `fill` outside 1–255 (a NUL fill would embed `'\0'` bytes and corrupt length bookkeeping) and `SizeLimit` for `n` over the string size limit. Intended for code that writes characters in place via `s[i] = ch`. |
+| **Empty** | `Empty - string` | Property: the empty string constant `""`. Not a function. |
+| **EndsWith** | `EndsWith(s:string, suffix:string) - bool` | `true` if `s` ends with `suffix`. |
+| **EqualsIgnoreCase** | `EqualsIgnoreCase(a:string, b:string) - bool` | Case-insensitive equality. ASCII only (`A-Z` folds to `a-z`) and locale-independent, matching `ToLower`/`ToUpper`; non-ASCII bytes compare exactly, so `"Å"` and `"å"` are **not** equal. |
+| **Format** | `Format(fmt:string, ...args) - string` | C#-style positional formatting: `{0}`, `{1,width}` (negative width = left-align), `{0:X4}`/`{0:x}` hex, `{0:D3}` zero-padded decimal, `{0:F2}` or `{0:.2f}` fixed-point (ints included: `{0:F2}` of `5` is `"5.00"`). `{{` and `}}` emit literal braces. The template is used **literally** - a source literal's escapes are already expanded by the compiler, so `fmt` is never unescaped again and a `\t` in e.g. a Windows path survives. `:X`/`:x`/`:D`/`:d` require an int and yield `nil` otherwise; `:F` on a non-number falls back to the value's default rendering. A plain `{0}` renders every value exactly as `str()` does. Returns `nil` on a malformed template, including an unknown spec letter such as `{0:N}`. At least 1 arg required. Interpolated `$"...{x}..."` literals compile to this call; a spec such as `{x:X4}` in a hole is not valid source - pass the spec to `Format` directly. |
+| **FormatArray** | `FormatArray(fmt:string, values:array) - string` | Like `Format`, but placeholder indices `{0}`, `{1}`, … refer to elements of `values`. Identical grammar and rendering - both share one engine. Returns `nil` on a malformed template or out-of-range index. |
+| **IndexOf** | `IndexOf(s:string, sub:str\|char) - int` | Byte index of first occurrence of `sub`, or `-1`. A char matches its UTF-8 bytes: `IndexOf("aeiou", c)`. |
+| **IndexOfAnyFrom** | `IndexOfAnyFrom(s:string, charset:string, start:int) - int` | Byte index of the first byte of `s` (starting from `start`) that appears anywhere in `charset`, or `-1`. One linear scan with a constant-time membership test - efficient for finding the first of several possible delimiter characters. |
+| **IndexOfFrom** | `IndexOfFrom(s:string, sub:str\|char, start:int) - int` | Byte index of first occurrence of `sub` at or after byte offset `start`, or `-1`. An empty `sub` returns `start` (up to `Length(s)`). Avoids allocating a substring; use instead of `IndexOf(Substr(s, start))` in parsing loops. |
+| **LastIndexOf** | `LastIndexOf(s:string, sub:str\|char) - int` | Byte index of the **last** occurrence of `sub`, or `-1`. An empty `sub` returns `Length(s)` (as `IndexOf` returns `0`). |
+| **LastIndexOfAny** | `LastIndexOfAny(s:string, charset:string) - int` | Byte index of the last character of `s` that appears anywhere in `charset`, or `-1`. Use to split on the last of several delimiters, e.g. `LastIndexOfAny(path, "/\\")`. |
+| **Insert** | `Insert(s:string, pos:int, sub:string) - string` | Insert `sub` at byte position `pos`. |
+| **IsAlnum** | `IsAlnum(s:string) - bool` | `true` if all characters are alphanumeric. `false` for `""`. |
+| **IsAlpha** | `IsAlpha(s:string) - bool` | `true` if all characters are alphabetic. `false` for `""`. |
+| **IsEmpty** | `IsEmpty(s:string) - bool` | `true` if `s` is `""`. `false` for `nil`; use `IsNullOrEmpty` to accept both. Constant time. |
+| **IsUpper** | `IsUpper(s:string) - bool` | `true` if all alphabetic characters are uppercase and at least one alphabetic character is present, so `"A1"` is `true` but `"123"` and `""` are `false`. |
+| **IsLower** | `IsLower(s:string) - bool` | `true` if all alphabetic characters are lowercase and at least one alphabetic character is present, so `"a1"` is `true` but `"123"` and `""` are `false`. |
+| **IsNullOrEmpty** | `IsNullOrEmpty(s:string) - bool` | `true` if `s` is `nil` or `""`. |
+| **IsNullOrWhitespace** | `IsNullOrWhitespace(s:string) - bool` | `true` if `s` is `nil`, `""`, or only whitespace - the same answer as `s == nil \|\| Trim(s) == ""`, without allocating. Whitespace is the ASCII set `Trim` strips (space, `\t`, `\n`, `\v`, `\f`, `\r`); a non-breaking space (U+00A0) is not whitespace. |
+| **IsNumeric** | `IsNumeric(s:string) - bool` | `true` if all characters are numeric digits. `false` for `""`. |
+| **IsWhitespace** | `IsWhitespace(s:string) - bool` | `true` if all characters are whitespace. `false` for `""`; `IsNullOrWhitespace` counts it as blank. |
+| **Join** | `Join(arr:array, sep:str\|char) - string` | Concatenate array elements with separator. Raises `SizeLimit` when the result would pass the string size limit. |
+| **JsonPretty** | `JsonPretty(json:string) - string` | Pretty-print JSON with 2-space indent (same as `Json.Format(json)`); input that is not valid JSON is returned unchanged. |
+| **Left** | `Left(s:string, n:int) - string` | Return first `n` bytes. |
+| **Length** | `Length(s:string) - int` | Byte length of string. |
+| **Levenshtein** | `Levenshtein(a:string, b:string) - int` | Edit distance (insert/delete/substitute) between the strings. Byte-based (equals character distance for ASCII). O(n·m) in C - use for "did you mean", fuzzy matching, dedup. Raises if `n*m` exceeds 100M rather than stalling the VM on huge inputs. `nil` counts as `""`. |
+| **NaturalCompare** | `NaturalCompare(a:string, b:string) - int` | Three-way compare with digit runs compared numerically, so `"file2" < "file10"`. ASCII case-insensitive with a byte-wise tiebreak (total, deterministic order). Sort naturally: `Array.Sort(arr, fn(x,y) { return String.NaturalCompare(x,y) < 0; })`. `nil` counts as `""`. |
+| **ProcessCallback** | `ProcessCallback(fn:function, s:string, len:int, cb:function) - nil` | Processes a string with your worker function `fn(s, len)`, then calls `cb(s, result)`; both run before the call returns. The kernel returns an `int`/`float` — a hash, checksum, count, or scan. See `Buffer.ProcessCallback`. |
+| **ProcessEvent** | `ProcessEvent(fn:function, s:string, len:int, eventId:int) - nil` | Like `ProcessCallback`, but signals event `eventId` with the result instead of calling a callback. Wait for several with `Event.WaitFor([ids])`. |
+| **PadLeft** | `PadLeft(s:string, width:int, fill?:str\|char) - string` | Left-pad to `width` bytes with `fill` (default space; a string fill uses its first byte). `fill` must be ASCII: a NUL or non-ASCII fill raises `InvalidArguments`, and a `width` past the string size limit raises `SizeLimit`. |
+| **PadRight** | `PadRight(s:string, width:int, fill?:str\|char) - string` | Right-pad to `width` bytes with `fill`; same `fill` rules as `PadLeft`. |
+| **Repeat** | `Repeat(s:string, n:int) - string` | Concatenate `s` with itself `n` times. Returns `""` for `n ≤ 0`; raises `SizeLimit` if the result would exceed the string size limit. |
+| **Replace** | `Replace(s:string, old:string, new:string, count?:int) - string` | Replace occurrences of `old` with `new`, left to right. Without `count` (or with a negative one) every occurrence is replaced; `0` replaces none. Matching is non-overlapping, so `Replace("aaa", "aa", "b")` is `"ba"`. |
+| **Reverse** | `Reverse(s:string) - string` | Reverse the characters of a string. A multi-byte UTF-8 character keeps its bytes in order, so valid text stays valid: `Reverse("héj")` is `"jéh"`. A byte that is not part of a valid UTF-8 character moves on its own. |
+| **Right** | `Right(s:string, n:int) - string` | Return last `n` bytes. |
+| **Sanitize** | `Sanitize(s:string) - string` | Keep only ASCII letters, digits and `_`; every other character (spaces, punctuation, non-ASCII) is removed. Useful for identifiers/filenames. |
+| **Fields** | `Fields(s:string) - array` | Split around **runs** of whitespace, discarding empty parts, so leading/trailing/repeated spaces are absorbed: `Fields("  a   b ")` is `["a","b"]` where `Split(s, " ")` would yield empty parts. The usual way to tokenise a line. |
+| **Split** | `Split(s:string, sep:str\|char, limit?:int) - array` | Split by separator; returns array of strings. With a positive `limit` the result holds at most that many parts and the last keeps the unsplit remainder (`Split("a,b,c", ",", 2)` is `["a","b,c"]`); `limit ≤ 0` means no limit. |
+| **SplitLines** | `SplitLines(s:string) - array` | Split by newlines; returns array of strings. |
+| **StartsWith** | `StartsWith(s:string, prefix:string) - bool` | `true` if `s` starts with `prefix`. |
+| **Substr** | `Substr(s:string, start:int, len?:int) - string` | Byte substring from `start`, `len` bytes long, or to the end when `len` is left out. A negative `start` counts as 0 and a `len` past the end stops there; a negative `len` or a `start` past the end gives `""`. |
+| **ToAscii** | `ToAscii(s:string, replacement?:str\|char\|int) - string` | Replace every non-ASCII codepoint with `replacement` (default `'?'`; an empty string keeps the default, as a pad fill does). The replacement must be ASCII 1-127, else `InvalidArguments` is raised; `nil` on invalid UTF-8. |
+| **ToLower** | `ToLower(s:string) - string` | Lowercase ASCII characters. Non-ASCII is left untouched - use `Utf8ToLower` for Unicode. |
+| **ToUpper** | `ToUpper(s:string) - string` | Uppercase ASCII characters. Non-ASCII is left untouched - use `Utf8ToUpper` for Unicode. |
+| **Trim** | `Trim(s:string, cutset?:str\|char) - string` | Remove leading and trailing whitespace, or every leading/trailing character present in `cutset` when given. An empty `cutset` trims nothing. |
+| **TrimLeft** | `TrimLeft(s:string, cutset?:str\|char) - string` | Remove leading whitespace, or leading `cutset` characters. |
+| **TrimRight** | `TrimRight(s:string, cutset?:str\|char) - string` | Remove trailing whitespace, or trailing `cutset` characters. |
+| **Truncate** | `Truncate(s:string, maxLen:int) - string` | Shorten to at most `maxLen` bytes, ending in `"..."` when cut (`Truncate("hello world", 5)` is `"he..."`). A `maxLen` of 3 or less cuts without the ellipsis; a string that fits comes back as an unchanged copy. |
 
 **UTF-8 helpers:**
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **Utf8ByteIndexOf** | `Utf8ByteIndexOf(s:string, cpIndex:int) - int` | Byte offset of codepoint at index `cpIndex`. | ✓ |
-| **Utf8Concat** | `Utf8Concat(...parts:str\|char\|int) - string` | Concatenate strings, chars, or codepoints. 1–5 args; `nil` parts are skipped. A codepoint of 0, a surrogate or one above U+10FFFF returns `nil`. | ✓ owned¹ |
-| **Utf8CpAt** | `Utf8CpAt(s:string, bytePos:int) - char` | Codepoint at byte position `bytePos`: `'\0'` outside the string, U+FFFD for an invalid byte. | ✓ |
-| **Utf8CpNext** | `Utf8CpNext(s:string, bytePos:int) - int` | Byte offset of the codepoint after the one at `bytePos`: the length at the end, `0` for a negative `bytePos`. An invalid byte is one codepoint wide, so a walk from `0` takes exactly `Utf8Length` steps. | ✓ |
-| **Utf8GetCharAt** | `Utf8GetCharAt(s:string, cpIndex:int) - char` | Character at codepoint index `cpIndex`: `'\0'` outside the string, U+FFFD for an invalid byte. | ✓ |
-| **Utf8Length** | `Utf8Length(s:string) - int` | Number of Unicode codepoints; an invalid byte counts as one (U+FFFD). | ✓ |
-| **Utf8Substr** | `Utf8Substr(s:string, cpStart:int, cpLen:int) - string` | Substring by codepoint indices. `nil` when the range falls outside the string (unlike the clamping `Substr`). Codepoints are counted as `Utf8Length` counts them, so invalid UTF-8 does not make it `nil`. | ✓ owned¹ |
-| **Utf8ToLower** | `Utf8ToLower(s:string) - string` | Unicode-aware lowercase: `Utf8ToLower("ÅÄÖ")` is `"åäö"`, where the ASCII-only `ToLower` leaves it unchanged. Uses the same tables as `Char.ToLower`; uncased codepoints pass through. Returns `nil` on invalid UTF-8. | ✓ owned¹ |
-| **Utf8ToUpper** | `Utf8ToUpper(s:string) - string` | Unicode-aware uppercase: `Utf8ToUpper("åäö")` is `"ÅÄÖ"`. Returns `nil` on invalid UTF-8. | ✓ owned¹ |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **Utf8ByteIndexOf** | `Utf8ByteIndexOf(s:string, cpIndex:int) - int` | Byte offset of codepoint at index `cpIndex`. |
+| **Utf8Concat** | `Utf8Concat(...parts:str\|char\|int) - string` | Concatenate strings, chars, or codepoints. 1–5 args; `nil` parts are skipped. A codepoint of 0, a surrogate or one above U+10FFFF returns `nil`. |
+| **Utf8CpAt** | `Utf8CpAt(s:string, bytePos:int) - char` | Codepoint at byte position `bytePos`: `'\0'` outside the string, U+FFFD for an invalid byte. |
+| **Utf8CpNext** | `Utf8CpNext(s:string, bytePos:int) - int` | Byte offset of the codepoint after the one at `bytePos`: the length at the end, `0` for a negative `bytePos`. An invalid byte is one codepoint wide, so a walk from `0` takes exactly `Utf8Length` steps. |
+| **Utf8GetCharAt** | `Utf8GetCharAt(s:string, cpIndex:int) - char` | Character at codepoint index `cpIndex`: `'\0'` outside the string, U+FFFD for an invalid byte. |
+| **Utf8Length** | `Utf8Length(s:string) - int` | Number of Unicode codepoints; an invalid byte counts as one (U+FFFD). |
+| **Utf8Substr** | `Utf8Substr(s:string, cpStart:int, cpLen:int) - string` | Substring by codepoint indices. `nil` when the range falls outside the string (unlike the clamping `Substr`). Codepoints are counted as `Utf8Length` counts them, so invalid UTF-8 does not make it `nil`. |
+| **Utf8ToLower** | `Utf8ToLower(s:string) - string` | Unicode-aware lowercase: `Utf8ToLower("ÅÄÖ")` is `"åäö"`, where the ASCII-only `ToLower` leaves it unchanged. Uses the same tables as `Char.ToLower`; uncased codepoints pass through. Returns `nil` on invalid UTF-8. |
+| **Utf8ToUpper** | `Utf8ToUpper(s:string) - string` | Unicode-aware uppercase: `Utf8ToUpper("åäö")` is `"ÅÄÖ"`. Returns `nil` on invalid UTF-8. |
 
 ---
 
@@ -4550,32 +4483,32 @@ work for any `int` timestamp on every platform. Local time comes from the
 operating system, so `TimeZoneOffsetMins` answers `0` (UTC) for an instant the
 system cannot place.
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **AddDays** | `AddDays(t:int, n:number) - int\|nil` | Add `n` days to timestamp. Fractional values allowed; `nil` if the result would overflow. | ✓ |
-| **AddHours** | `AddHours(t:int, n:number) - int\|nil` | Add `n` hours to timestamp. Fractional values allowed; `nil` if the result would overflow. | ✓ |
-| **AddMinutes** | `AddMinutes(t:int, n:number) - int\|nil` | Add `n` minutes to timestamp. Fractional values allowed; `nil` if the result would overflow. | ✓ |
-| **AddSeconds** | `AddSeconds(t:int, n:number) - int\|nil` | Add `n` seconds to timestamp. Fractional values allowed; `nil` if the result would overflow. | ✓ |
-| **AddWeeks** | `AddWeeks(t:int, n:number) - int\|nil` | Add `n` weeks to timestamp. Fractional values allowed; `nil` if the result would overflow. | ✓ |
-| **Day** | `Day(t:int) - int` | Day of month (1–31). | ✓ |
-| **DiffDays** | `DiffDays(a:int, b:int) - int` | Whole days between two timestamps (`a - b`), truncated toward zero. | ✓ |
-| **Format** | `Format(t:int, fmt?:string) - string\|nil` | Format timestamp as string (UTC). Named aliases: `"short"` (`YYYY-MM-DD`), `"long"` / `"log"` (`YYYY-MM-DD HH:MM:SS`), `"time"` (`HH:MM:SS`), `"iso"` (`YYYY-MM-DDTHH:MM:SSZ`). Default: `"long"`. Custom strftime patterns also accepted (capped at 128 chars); `%z` is always `+0000` and `%Z` always `UTC`. An empty pattern yields `""`. `nil` on a bad time or format failure. | ✓ owned¹ |
-| **FromMillis** | `FromMillis(ms:int) - int` | Convert epoch milliseconds to seconds (truncate). Inverse of `ToMillis`. | ✓ |
-| **Hour** | `Hour(t:int) - int` | Hour (0–23). | ✓ |
-| **Millis** | `Millis() - int` | Monotonic millisecond timestamp for timing/intervals. The epoch is arbitrary (not Unix time); use only for deltas. For wall-clock milliseconds use `NowMillis`. | ✓ |
-| **Minute** | `Minute(t:int) - int` | Minute (0–59). | ✓ |
-| **Month** | `Month(t:int) - int` | Month (1–12). | ✓ |
-| **Now** | `Now() - int` | Current Unix timestamp in seconds. | ✓ |
-| **NowMillis** | `NowMillis() - int` | Current Unix time in whole milliseconds (wall clock). `FromMillis(NowMillis()) == Now()`. | ✓ |
-| **Parse** | `Parse(s:string, fmt?:string) - int\|nil` | Parse timestamp string (UTC). Named aliases: `"ISO"` (default, `%Y-%m-%dT%H:%M:%S`), `"RFC"` (`%a, %d %b %Y %H:%M:%S`), `"DATE_ONLY"` (`%Y-%m-%d`). Custom strptime patterns also accepted; a pattern without a date part anchors at 1900-01-01. `%z` reads a numeric offset (`+hhmm`) and yields the UTC instant; `%Z` matches `UTC` or `GMT`. `Parse(Format(t, fmt), fmt) == t` for a pattern that carries every field. Returns `nil` on failure. | ✓ |
-| **Second** | `Second(t:int) - int` | Second (0–59). | ✓ |
-| **Ticks** | `Ticks() - int` | Monotonic nanosecond counter. The epoch is undefined; use only for deltas with `TicksToMs`/`TicksToUs`. | ✓ |
-| **TicksToMs** | `TicksToMs(ticks:int) - float` | Convert a nanosecond tick delta to milliseconds. Example: `Time.TicksToMs(Time.Ticks() - t0)` - `1.234` | ✓ |
-| **TicksToUs** | `TicksToUs(ticks:int) - float` | Convert a nanosecond tick delta to microseconds. Example: `Time.TicksToUs(Time.Ticks() - t0)` - `1234.5` | ✓ |
-| **TimeZoneOffsetMins** | `TimeZoneOffsetMins(t?:int) - int` | Local timezone offset in minutes from UTC, DST-aware. Uses the current time, or the given timestamp. `0` (UTC) when the system cannot place the instant. | ✓ |
-| **ToMillis** | `ToMillis(seconds:int) - int` | Convert whole seconds to milliseconds. Inverse of `FromMillis`. | ✓ |
-| **Weekday** | `Weekday(t:int) - int` | Day of week: 0=Sunday … 6=Saturday. | ✓ |
-| **Year** | `Year(t:int) - int` | The year, e.g. 2026. Every timestamp has one: far past and future years are returned in full. | ✓ |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **AddDays** | `AddDays(t:int, n:number) - int\|nil` | Add `n` days to timestamp. Fractional values allowed; `nil` if the result would overflow. |
+| **AddHours** | `AddHours(t:int, n:number) - int\|nil` | Add `n` hours to timestamp. Fractional values allowed; `nil` if the result would overflow. |
+| **AddMinutes** | `AddMinutes(t:int, n:number) - int\|nil` | Add `n` minutes to timestamp. Fractional values allowed; `nil` if the result would overflow. |
+| **AddSeconds** | `AddSeconds(t:int, n:number) - int\|nil` | Add `n` seconds to timestamp. Fractional values allowed; `nil` if the result would overflow. |
+| **AddWeeks** | `AddWeeks(t:int, n:number) - int\|nil` | Add `n` weeks to timestamp. Fractional values allowed; `nil` if the result would overflow. |
+| **Day** | `Day(t:int) - int` | Day of month (1–31). |
+| **DiffDays** | `DiffDays(a:int, b:int) - int` | Whole days between two timestamps (`a - b`), truncated toward zero. |
+| **Format** | `Format(t:int, fmt?:string) - string\|nil` | Format timestamp as string (UTC). Named aliases: `"short"` (`YYYY-MM-DD`), `"long"` / `"log"` (`YYYY-MM-DD HH:MM:SS`), `"time"` (`HH:MM:SS`), `"iso"` (`YYYY-MM-DDTHH:MM:SSZ`). Default: `"long"`. Custom strftime patterns also accepted (capped at 128 chars); `%z` is always `+0000` and `%Z` always `UTC`. An empty pattern yields `""`. `nil` on a bad time or format failure. |
+| **FromMillis** | `FromMillis(ms:int) - int` | Convert epoch milliseconds to seconds (truncate). Inverse of `ToMillis`. |
+| **Hour** | `Hour(t:int) - int` | Hour (0–23). |
+| **Millis** | `Millis() - int` | Monotonic millisecond timestamp for timing/intervals. The epoch is arbitrary (not Unix time); use only for deltas. For wall-clock milliseconds use `NowMillis`. |
+| **Minute** | `Minute(t:int) - int` | Minute (0–59). |
+| **Month** | `Month(t:int) - int` | Month (1–12). |
+| **Now** | `Now() - int` | Current Unix timestamp in seconds. |
+| **NowMillis** | `NowMillis() - int` | Current Unix time in whole milliseconds (wall clock). `FromMillis(NowMillis()) == Now()`. |
+| **Parse** | `Parse(s:string, fmt?:string) - int\|nil` | Parse timestamp string (UTC). Named aliases: `"ISO"` (default, `%Y-%m-%dT%H:%M:%S`), `"RFC"` (`%a, %d %b %Y %H:%M:%S`), `"DATE_ONLY"` (`%Y-%m-%d`). Custom strptime patterns also accepted; a pattern without a date part anchors at 1900-01-01. `%z` reads a numeric offset (`+hhmm`) and yields the UTC instant; `%Z` matches `UTC` or `GMT`. `Parse(Format(t, fmt), fmt) == t` for a pattern that carries every field. Returns `nil` on failure. |
+| **Second** | `Second(t:int) - int` | Second (0–59). |
+| **Ticks** | `Ticks() - int` | Monotonic nanosecond counter. The epoch is undefined; use only for deltas with `TicksToMs`/`TicksToUs`. |
+| **TicksToMs** | `TicksToMs(ticks:int) - float` | Convert a nanosecond tick delta to milliseconds. Example: `Time.TicksToMs(Time.Ticks() - t0)` - `1.234` |
+| **TicksToUs** | `TicksToUs(ticks:int) - float` | Convert a nanosecond tick delta to microseconds. Example: `Time.TicksToUs(Time.Ticks() - t0)` - `1234.5` |
+| **TimeZoneOffsetMins** | `TimeZoneOffsetMins(t?:int) - int` | Local timezone offset in minutes from UTC, DST-aware. Uses the current time, or the given timestamp. `0` (UTC) when the system cannot place the instant. |
+| **ToMillis** | `ToMillis(seconds:int) - int` | Convert whole seconds to milliseconds. Inverse of `FromMillis`. |
+| **Weekday** | `Weekday(t:int) - int` | Day of week: 0=Sunday … 6=Saturday. |
+| **Year** | `Year(t:int) - int` | The year, e.g. 2026. Every timestamp has one: far past and future years are returned in full. |
 
 ---
 
@@ -4589,14 +4522,14 @@ Timer resolution is approx 1-3ms.
 A timer fires only while the program runs: once no fiber is alive the program ends, armed timers included (see *Program lifetime* in the guide).
 Every `Set*` function raises `InvalidArguments` when `func` is `nil`.
 
-| Function | Signature | Description | JIT |
-| ---------- | ----------- | ------------- | --- |
-| **Cancel** | `Cancel(id:int\|float) - bool` | Cancel a timer by its handle; `false` for a handle that is not live (a fired one-shot, an already-cancelled timer, or a number that never was one). Handles are never reused, so a stale handle can never hit a newer timer. | — |
-| **IsActive** | `IsActive(id:int\|float) - bool` | `true` if `id` refers to a live timer (a scheduled one-shot not yet fired, or a still-repeating interval). | — |
-| **SetAtTime** | `SetAtTime(timestamp:int\|float, func:fn ) - int\|nil` | Fire `fn` once at the given **Unix timestamp** (seconds since epoch); a time already in the past fires as soon as possible. Returns a handle, or `nil` when the timer table (max 256) is full; raises `InvalidArguments` for a NaN timestamp. | — |
-| **SetImmediate** | `SetImmediate(func:fn ) - int\|nil` | Fire `fn` on the next scheduler pump (a zero-delay one-shot), akin to Node's `setImmediate`. Returns a handle, or `nil` when the timer table is full. | — |
-| **SetInterval** | `SetInterval(ms:int\|float, func:fn ) - int\|nil` | Fire `fn` every `ms` milliseconds; ticks missed while the VM was busy are dropped, not replayed as a burst. Returns a handle, or `nil` when the timer table is full; raises `InvalidArguments` if `ms` is NaN or `<= 0`. | — |
-| **SetTimeout** | `SetTimeout(ms:int\|float, func:fn ) - int\|nil` | Fire `fn` once after `ms` milliseconds (a negative delay fires as soon as possible). Returns a handle, or `nil` when the timer table is full; raises `InvalidArguments` for a NaN delay. | — |
+| Function | Signature | Description |
+| ---------- | ----------- | ------------- |
+| **Cancel** | `Cancel(id:int\|float) - bool` | Cancel a timer by its handle; `false` for a handle that is not live (a fired one-shot, an already-cancelled timer, or a number that never was one). Handles are never reused, so a stale handle can never hit a newer timer. |
+| **IsActive** | `IsActive(id:int\|float) - bool` | `true` if `id` refers to a live timer (a scheduled one-shot not yet fired, or a still-repeating interval). |
+| **SetAtTime** | `SetAtTime(timestamp:int\|float, func:fn ) - int\|nil` | Fire `fn` once at the given **Unix timestamp** (seconds since epoch); a time already in the past fires as soon as possible. Returns a handle, or `nil` when the timer table (max 256) is full; raises `InvalidArguments` for a NaN timestamp. |
+| **SetImmediate** | `SetImmediate(func:fn ) - int\|nil` | Fire `fn` on the next scheduler pump (a zero-delay one-shot), akin to Node's `setImmediate`. Returns a handle, or `nil` when the timer table is full. |
+| **SetInterval** | `SetInterval(ms:int\|float, func:fn ) - int\|nil` | Fire `fn` every `ms` milliseconds; ticks missed while the VM was busy are dropped, not replayed as a burst. Returns a handle, or `nil` when the timer table is full; raises `InvalidArguments` if `ms` is NaN or `<= 0`. |
+| **SetTimeout** | `SetTimeout(ms:int\|float, func:fn ) - int\|nil` | Fire `fn` once after `ms` milliseconds (a negative delay fires as soon as possible). Returns a handle, or `nil` when the timer table is full; raises `InvalidArguments` for a NaN delay. |
 
 ---
 
@@ -4606,26 +4539,26 @@ Namespace: **`VM`**
 
 Virtual machine introspection and control.
 
-| Function | Signature | Description | JIT |
-| -------- | --------- | ----------- | --- |
-| **Compile** | `Compile(src:string, arity?:int) - function\|nil` | Compile a STATEMENT body into a callable function. `src` becomes the body of a function taking `arity` parameters named `arg0..argN` (use `return` for the result). Max 10 KB; returns `nil` on compile failure. | — |
-| **CompactMemory** | `CompactMemory()` | Run a memory compaction pass: dropped objects are reclaimed, every `Destructor` still waiting runs, and empty object slabs go back to the OS. String memory stays with the VM and is reused for new strings until the VM ends. Cheap when there is nothing to return; call it after a burst of temporary objects a long-running program will not repeat. | — |
-| **CurrentAllocations** | `CurrentAllocations() - int` | Current live allocation count. | — |
-| **Eval** | `Eval(src:string, ...args) - any` | Compile and immediately evaluate `src`. Tried first as an EXPRESSION (`Eval("40 + 2")` → `42`); if that fails to compile it is retried as a statement body, where an explicit `return` provides the result (`nil` otherwise). Extra call arguments are bound to `arg0..argN`: `Eval("arg0 * arg1", 6, 7)` → `42`. Max 10 KB; returns `nil` on compile failure (the process is never terminated by a bad `src`). Each `Eval` compiles as its own unit: it cannot reference host globals by name, and a `global` declaration naming one that already exists is a compile error (1004), so Eval cannot change a value the program was compiled against. Eval'd code runs with full VM authority - never pass it untrusted input. | — |
-| **Exit** | `Exit(code:int) - nil` | End the program with this exit code. Inside a host application it raises instead, reporting the code: a script choosing to stop does not stop the host. | — |
-| **GetFunctionInfo** | `GetFunctionInfo(fn:callable) - object` | Return an object describing a function. Accepts `function`, `builtin`, `ffi`, and bound methods. See field table below. | — |
-| **GetModuleInfo** | `GetModuleInfo(name:string) - object\|nil` | Return an object describing a built-in module. `Members` array contains `{Name, Signature}` per function; `Constants` array contains `{Name, Type, Value}` per constant. Returns `nil` if the module name is not found. | — |
-| **GetStartTimeMs** | `GetStartTimeMs() - int` | VM start time in milliseconds since epoch. | — |
-| **Import** | `VM.Import(name:string, version:string, fingerprint?:string)` | Load or return cached module by name and version requirement. `version` uses the same syntax as `library()`: `"1.0"`, `">=1.2 <2.0"`, etc. Optional `fingerprint` is the whole-file SHA-256 (== `sha256sum`; a `sha256:` prefix is accepted) - if provided and mismatched, the program stops with exit code 7 (under an embedding host the call raises `RuntimeError`), regardless of `--no-verify`. `let m = VM.Import("jwt", "1.0");`. See version syntax table in Guide §6. | — |
-| **MemoryStats** | `MemoryStats() - object` | Snapshot of allocator counters: `Current` (live objects), `Peak` (high-water live objects), `HeapBytes` (bytes this VM's heap holds now, the count `--max-alloc` bounds), `BlockRegions`/`BlockBytes` (live block allocations and their size) and `SlabCacheFree` (objects held in the free-list cache). A superset of `CurrentAllocations`/`PeakAllocations` for tooling and leak checks. | — |
-| **OnSignal** | `OnSignal(signum:int, handler:fn) - bool` | Register a signal handler and return `true`. Only signals the VM installs an OS handler for are accepted: SIGHUP, SIGINT, SIGUSR1, SIGUSR2, SIGTERM (numbers are platform-specific). Any other signal - including the uncatchable SIGKILL/SIGSTOP, which could never be delivered - or a handler that is not a script function (a bound method or a builtin) returns `false`; wrap one in `fn(s) { ... }`. | — |
-| **NotifyHost** | `NotifyHost(code:int, payload?:any) - bool` | Hand `code` (and optionally a value) to the embedding host application. Returns `true` when a host handler ran, `false` when nothing is listening - which is what the `flarisvm` command and any host that does not install a handler report, so a script using this runs unchanged everywhere. One-way and COOPERATIVE: it fires only where the script calls it, so a host cannot use it to interrupt a script that never returns. See the Embedding guide §11. | — |
-| **PatchFunction** | `PatchFunction(original:fn, replacement:fn) - bool` | Replace function at runtime. Requires running unsafe-mode `--unsafe`. The replacement may be a Flaris-function, a builtin-function or a FFI-function. Pass `nil` as replacement to remove the patch. Caveats: call sites the compiler inlined (trivial single-`return` functions) and calls made from inside JIT-compiled functions bypass the patch; self-recursive calls inside the original body also keep calling the original. | — |
-| **PeakAllocations** | `PeakAllocations() - int` | Peak allocation count since VM start. | — |
-| **RaiseSignal** | `RaiseSignal(signum:int) - bool` | Raise signal `signum` for the handler registered with `OnSignal`, which runs on the next signal pump. Returns `false` and sends nothing when no handler is registered for `signum` (so always for an uncatchable signal or an out-of-range number) or when the embedding host turned the VM's signal handling off: the OS default would end the process. | — |
-| **SignalName** | `SignalName(signum:int) - string\|nil` | Canonical name (e.g. `"SIGINT"`) for a signal number, or `nil` if unknown on this platform. | — |
-| **SignalNumber** | `SignalNumber(name:string) - int\|nil` | Platform signal number for a name like `"SIGINT"` (the `"SIG"` prefix is optional), or `nil` if unknown. Use this instead of hardcoding numbers, which are platform-specific (`SIGUSR1` is 10 on Linux, 30 on macOS). | — |
-| **Version** | `Version() - int` | The running runtime's version, packed as `0xMMmmppbb` (major, minor, patch, build) - the same encoding a `.flx` file's header stores and `Ffi.GetVersion` reads from a plugin. `let v = VM.Version(); let patch = (v >> 8) & 0xFF;`. | — |
+| Function | Signature | Description |
+| -------- | --------- | ----------- |
+| **Compile** | `Compile(src:string, arity?:int) - function\|nil` | Compile a STATEMENT body into a callable function. `src` becomes the body of a function taking `arity` parameters named `arg0..argN` (use `return` for the result). Max 10 KB; returns `nil` on compile failure. |
+| **CompactMemory** | `CompactMemory()` | Run a memory compaction pass: dropped objects are reclaimed, every `Destructor` still waiting runs, and empty object slabs go back to the OS. String memory stays with the VM and is reused for new strings until the VM ends. Cheap when there is nothing to return; call it after a burst of temporary objects a long-running program will not repeat. |
+| **CurrentAllocations** | `CurrentAllocations() - int` | Current live allocation count. |
+| **Eval** | `Eval(src:string, ...args) - any` | Compile and immediately evaluate `src`. Tried first as an EXPRESSION (`Eval("40 + 2")` → `42`); if that fails to compile it is retried as a statement body, where an explicit `return` provides the result (`nil` otherwise). Extra call arguments are bound to `arg0..argN`: `Eval("arg0 * arg1", 6, 7)` → `42`. Max 10 KB; returns `nil` on compile failure (the process is never terminated by a bad `src`). Each `Eval` compiles as its own unit: it cannot reference host globals by name, and a `global` declaration naming one that already exists is a compile error (1004), so Eval cannot change a value the program was compiled against. Eval'd code runs with full VM authority - never pass it untrusted input. |
+| **Exit** | `Exit(code:int) - nil` | End the program with this exit code. Inside a host application it raises instead, reporting the code: a script choosing to stop does not stop the host. |
+| **GetFunctionInfo** | `GetFunctionInfo(fn:callable) - object` | Return an object describing a function. Accepts `function`, `builtin`, `ffi`, and bound methods. See field table below. |
+| **GetModuleInfo** | `GetModuleInfo(name:string) - object\|nil` | Return an object describing a built-in module. `Members` array contains `{Name, Signature}` per function; `Constants` array contains `{Name, Type, Value}` per constant. Returns `nil` if the module name is not found. |
+| **GetStartTimeMs** | `GetStartTimeMs() - int` | VM start time in milliseconds since epoch. |
+| **Import** | `VM.Import(name:string, version:string, fingerprint?:string)` | Load or return cached module by name and version requirement. `version` uses the same syntax as `library()`: `"1.0"`, `">=1.2 <2.0"`, etc. Optional `fingerprint` is the whole-file SHA-256 (== `sha256sum`; a `sha256:` prefix is accepted) - if provided and mismatched, the program stops with exit code 7 (under an embedding host the call raises `RuntimeError`), regardless of `--no-verify`. `let m = VM.Import("jwt", "1.0");`. See version syntax table in Guide §6. |
+| **MemoryStats** | `MemoryStats() - object` | Snapshot of allocator counters: `Current` (live objects), `Peak` (high-water live objects), `HeapBytes` (bytes this VM's heap holds now, the count `--max-alloc` bounds), `BlockRegions`/`BlockBytes` (live block allocations and their size). A superset of `CurrentAllocations`/`PeakAllocations` for tooling and leak checks. |
+| **OnSignal** | `OnSignal(signum:int, handler:fn) - bool` | Register a signal handler and return `true`. Only signals the VM installs an OS handler for are accepted: SIGHUP, SIGINT, SIGUSR1, SIGUSR2, SIGTERM (numbers are platform-specific). Any other signal - including the uncatchable SIGKILL/SIGSTOP, which could never be delivered - or a handler that is not a script function (a bound method or a builtin) returns `false`; wrap one in `fn(s) { ... }`. |
+| **NotifyHost** | `NotifyHost(code:int, payload?:any) - bool` | Hand `code` (and optionally a value) to the embedding host application. Returns `true` when a host handler ran, `false` when nothing is listening - which is what the `flarisvm` command and any host that does not install a handler report, so a script using this runs unchanged everywhere. One-way and COOPERATIVE: it fires only where the script calls it, so a host cannot use it to interrupt a script that never returns. See the Embedding guide §11. |
+| **PatchFunction** | `PatchFunction(original:fn, replacement:fn) - bool` | Replace function at runtime. Requires running unsafe-mode `--unsafe`. The replacement may be a Flaris-function, a builtin-function or a FFI-function. Pass `nil` as replacement to remove the patch. Caveats: call sites the compiler inlined (trivial single-`return` functions) bypass the patch; self-recursive calls inside the original body also keep calling the original. |
+| **PeakAllocations** | `PeakAllocations() - int` | Peak allocation count since VM start. |
+| **RaiseSignal** | `RaiseSignal(signum:int) - bool` | Raise signal `signum` for the handler registered with `OnSignal`, which runs on the next signal pump. Returns `false` and sends nothing when no handler is registered for `signum` (so always for an uncatchable signal or an out-of-range number) or when the embedding host turned the VM's signal handling off: the OS default would end the process. |
+| **SignalName** | `SignalName(signum:int) - string\|nil` | Canonical name (e.g. `"SIGINT"`) for a signal number, or `nil` if unknown on this platform. |
+| **SignalNumber** | `SignalNumber(name:string) - int\|nil` | Platform signal number for a name like `"SIGINT"` (the `"SIG"` prefix is optional), or `nil` if unknown. Use this instead of hardcoding numbers, which are platform-specific (`SIGUSR1` is 10 on Linux, 30 on macOS). |
+| **Version** | `Version() - int` | The running runtime's version, packed as `0xMMmmppbb` (major, minor, patch, build) - the same encoding a `.flx` file's header stores and `Ffi.GetVersion` reads from a plugin. `let v = VM.Version(); let patch = (v >> 8) & 0xFF;`. |
 
 #### `GetFunctionInfo` - returned object fields
 
@@ -4795,7 +4728,6 @@ order.label = (string) espresso
 | `p <path>` | Print a value: `name`, `name.field`, `name[0]`, or a chain of those. Of two locals sharing a name, the innermost declaration |
 | `list` | Source lines around the selected frame |
 | `dis [n]` | Bytecode around the instruction the selected frame is stopped at, `n` either side (default 6) |
-| `dis ir [fn]` | JIT IR of the selected frame, or of a named function |
 | `stack` | Operand stack contents |
 | `fibers` | Every live fiber, its state, position and what it waits on |
 | `c` | Continue execution |
@@ -4894,8 +4826,7 @@ breakpoint is reported unverified. It stays armed until removed in the editor
 armed itself. Only addresses can be watched; a variable offers no
 "Break on Value Change".
 
-Because `--dap` implies `--debug`, the JIT is disabled for the session and the
-program stops at the start of `Main` before the first line runs.
+Because `--dap` implies `--debug`, the program stops at the start of `Main` before the first line runs.
 
 #### Uncaught Exceptions
 
@@ -4947,9 +4878,6 @@ Notes:
 
 - A step belongs to the fiber that issued it. Other fibers run between two line
   events of the stepped one, and their lines never satisfy the step.
-- `--debug` disables the JIT. A JIT-compiled function runs natively and never
-  executes a line event, so breakpoints and steps could not reach inside one;
-  turning the JIT off is what makes stopping reliable rather than silent.
 - The prompt opens when stdin is a terminal. Otherwise the breakpoint prints its
   location and execution continues, so a `breakpoint` left in committed code
   cannot hang a piped or CI run. Pass `--debug` to open the prompt anyway, which
@@ -4977,8 +4905,8 @@ automatically when the breakpoint fires.
 (fdb) dis
 bytecode at ip=4957 in main:
    [4929] LESS_EQUAL
-   [4930] CALL1_BUILTIN          mod-id:12 func-id:1 -> Console.WriteLine
-   [4933] POP
+   [4930] CALLXC                 Console.WriteLine argc=1
+   [4942] POP
 >> [4957] BREAKPOINT             code=100
    [4960] LINE                   line=1651
 ```
@@ -4989,20 +4917,6 @@ so `dis` always points at where that frame actually is.
 The window always starts on a real instruction boundary. Because instructions
 are variable length, it is found by decoding forward from the start of the
 chunk rather than by stepping back a fixed number of bytes.
-
-For a JIT-compiled function, `dis ir <fn>` shows the typed register IR it was
-compiled from. A function containing a `breakpoint` is never JIT-eligible, so
-name the kernel you want rather than expecting IR for the frame you stopped in:
-
-```bash
-(fdb) dis ir kernel
-JIT IR for kernel:
-  ── JIT IR  (regs=5  ir_bytes=54) ──
-    0022  ARITH_IMM8     r3, MUL, r2, 3
-    0027  ARITH_II       r1, ADD, r1, r3
-    0031  LOOP           -40  -000c
-    0034  RET            r1
-```
 
 #### Memory Guard Trigger
 
@@ -5207,23 +5121,23 @@ Type annotations on locals (`let sum: int = 0`) are enforced by the analyzer and
 
 Flaris supports two styles: quick untyped scripts and fully typed code. Typing changes what a call costs and what the compiler can do with the function.
 
-A call to a function with typed parameters checks every argument against its declared type: one test per argument, on every call, in the interpreter and at the entry to native code. A function without typed parameters skips that loop, so the check itself is not where typing pays off. A `nil` argument to a parameter typed `int`, `float`, `char` or `bool` arrives as the type's zero, so the body never sees a value outside its declaration.
+No call checks its arguments' types at run time: a call costs the same with typed and untyped parameters. A declared type is the compiler's - it reports an argument it can see is of the wrong type - and a value it cannot see reaches the body as it is.
 
 ```js
-// Untyped - the call checks only the argument count
+// Untyped
 fn fib(n) {
     if (n < 2) return n;
     return fib(n - 1) + fib(n - 2);
 }
 
-// Typed - the call checks n; the compiler knows n is an int in the body
+// Typed - the compiler knows n is an int in the body
 fn fib(n: int): int {
     if (n < 2) return n;
     return fib(n - 1) + fib(n - 2);
 }
 ```
 
-Typing pays off in the body: the compiler fuses `int` and `float` arithmetic and comparisons, calls array methods on a `[int]` directly, and the JIT compiles only functions whose parameters are all typed (see [JIT eligibility](#jit-eligibility)). The gain is proportional to how hot the body is; a function called once gains nothing measurable.
+Typing pays off in the body: the compiler fuses `int` and `float` arithmetic and comparisons, and calls array methods on a `[int]` directly. The gain is proportional to how hot the body is; a function called once gains nothing measurable.
 
 **Guideline:** write untyped for glue code, one-off scripts, and prototypes. Add type annotations to any function that sits on a hot path.
 
@@ -5248,9 +5162,8 @@ what a name means, how often it runs, or which checks apply:
 - recursive inlining is past 8 levels;
 - the call passes more arguments than the function has parameters;
 - an argument is not provably of its parameter's declared type (an untyped
-  parameter accepts anything). The normal call is where that type is checked,
-  so `sq(v)` with `fn inline sq(x:int)` is expanded only when `v` is known to
-  be an int.
+  parameter accepts anything): `sq(v)` with `fn inline sq(x:int)` is expanded
+  only when `v` is known to be an int.
 
 Inlining therefore never changes behavior.
 
@@ -5261,6 +5174,12 @@ fn dist2(a, b) { return sq(a) + sq(b); }
 
 Inline aggressively only for small, hot helpers - a large inlined body is
 duplicated at every call site and can bloat the bytecode.
+
+A builtin passed as a callback is cheaper than a script function that wraps it:
+`Array.Count(names, String.IsEmpty)` calls `IsEmpty` directly for each element,
+with no script function in between, where
+`Array.Count(names, fn(s: string): bool { return s == ""; })` makes a script
+call per element.
 
 ### Tail calls run in constant stack space
 
@@ -5277,10 +5196,6 @@ fn sum(n, acc) {
 }
 ```
 
-A tail call into a function that has native code enters that code exactly
-like a plain call, so `return kernel(x);` costs nothing over
-`let r = kernel(x); return r;`.
-
 A `return f(x);` inside a `try` block is not a tail call: the frame has to stay
 for its handler, so recursion through it grows the stack like any other call.
 `--no-opt` turns tail-call elimination off everywhere.
@@ -5294,7 +5209,7 @@ affected by a later `VM.PatchFunction` override of that name.
 
 Debug info is off by default. `-g` adds a line marker wherever the source line
 changes, and each marker is one extra dispatch every time its line runs,
-including inside loop bodies. JIT-compiled functions run no markers. Function
+including inside loop bodies. Function
 and file names are recorded either way, so stack traces stay readable without
 `-g` - they just report line 0.
 
@@ -5366,590 +5281,13 @@ Both assignment styles produce the same instructions; the saving comes from `ite
 
 ---
 
-## R11 - JIT Compilation
-
-On ARM64 and x86-64, Flaris includes a second execution tier: a function-level JIT compiler that translates eligible functions to native machine code. JIT-compiled functions run much faster than the bytecode interpreter for numeric workloads.
-
-The JIT is **on by default** and gates the pipeline at both ends. `--jit-disable` turns it off at whichever end you pass it:
-
-| Step | Command | Effect |
-| --- | --- | --- |
-| Compile | `flarisvm --compile app.fls app.flx` | Generates JIT IR and embeds it in the `.flx` alongside standard bytecode |
-| Run | `flarisvm --exec app.flx` | Compiles the embedded JIT IR to native code on first function load |
-
-With `--jit-disable` at compile time, no JIT IR is written - the `.flx` is standard bytecode only. With `--jit-disable` at run time, any JIT IR in the file is loaded but not compiled; functions run on the bytecode interpreter.
-
-The JIT backend is automatically selected at run time based on the CPU: ARM64 on Apple Silicon / Raspberry Pi with a 64-bit OS / etc., and x86-64 on Linux/macOS/Windows PCs. On other platforms the bytecode interpreter is the only execution tier.
-
-### The JIT boundary - why it exists
-
-The JIT compiler works on **unboxed, statically-typed values**. Inside a JIT-compiled function, integers are bare 64-bit integers, floats are bare 64-bit doubles, and strings, blocks, and typed arrays are raw pointers to their objects. There is no dynamic dispatch, and heap allocation is limited to a few tracked patterns.
-
-What runs natively inside a JIT function:
-
-| Allowed in a JIT function | Constraint |
-| --- | --- |
-| Integer/float/bool/char arithmetic and comparisons | - |
-| Typed-array and block element access (`a[i]`, `Buffer.*At`) | Array/block must arrive as a typed parameter or a tracked local |
-| String comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) | Both operands strings (variables, literals, or string fields of `this`) |
-| String concatenation `s + t` | Only as a local initializer, a return value, or a builtin-call argument |
-| `Buffer.Create` / `Array.Create` and other allocating builtins | Only as a local initializer or a return value (the frame owns and releases the result) |
-| `Array.Append` / `InsertAt` / `RemoveAt` / `Clear` / `Reserve` on a typed array | On an `[int]`/`[float]`/`[char]`/`[bool]` array. `Append` and `InsertAt` as a statement, also `a = Array.Append(a, v)`; `RemoveAt`, `Clear` and `Reserve` anywhere. Each has the method form `a.Append(v)` |
-| Homogeneous `[int]` / `[float]` array literals with computed elements (`[x, y, x*2]`) | Only as a local initializer (allocated + filled as an owned typed array). Fully-constant literals are already const-folded |
-| `this.<field>` reads (scalar unboxed; string/array/block/object/float borrowed) and stores (int/bool/char inline, `float` copy-on-write, object fields borrowed) | Declared fields of the method's own class. An instance method enters native code for an instance of its class or of a subclass, since an inherited field keeps its slot and its type (a subclass may not redeclare an inherited field with another type); a method that calls `this.m()` or `super.m()` natively binds the owner's `m`, so it enters only for an instance of exactly its class and a subclass instance runs it interpreted, as a class-typed parameter does for an instance of any other class |
-| `<recv>.<field>` reads and stores, where `recv` is a **class-typed parameter** (`a: Vec2`) or a **`new`-pinned local** | The receiver's class is known at compile time; int/bool/char store inline, `float` fields store copy-on-write (no per-store allocation), object fields take a borrowed value |
-| `<recv>.method(...)` on a class-typed parameter or `new`-pinned local | The method must be a non-overridden instance method that is itself JIT-eligible |
-| A `global` declared with a JIT type (`global K: [int] = [...]`, `global t: block = nil`) | Read through the declaring module as a possibly-`nil` value: copy it to a local and test it before indexing it or passing it to a typed parameter (`let t = K; if (t == nil) { return -1; }`); an `int`, `bool` or `char` global reads as its value. A value the declared type could not hold stops the function with error code 22. A function that assigns a global stays interpreted |
-| `let p = new C()` for a **constructor-less** class | The frame owns and releases the instance; `p` must not be reassigned |
-| Calls to other JIT-compiled script functions | Callee must be JIT-eligible and return a scalar (object returns stay at the interpreter boundary). Recursion stays native too: a function or static method calling itself, and functions or sibling static methods calling each other. An instance argument is passed natively only from a `new`-pinned local, or a parameter, of the parameter's class, and a callee's object result is treated as possibly `nil` whatever it declares |
-| Calls to stdlib builtins marked in the `JIT` column of R8 | See the column legend below |
-| `x == nil` / `x != nil` | A parameter not declared `T\|nil` folds to a constant - a native call always has all arguments present and typed; any other string, block, instance, array or object value is compared with nil directly |
-| `a ?? b` | Tests for `nil` only - `false` and `0` are values. When `a` cannot be nil in native code - an optional parameter (a native call has every argument present), a parameter not declared `T\|nil`, a scalar - it is the result and `b` is not evaluated. A `T\|nil` value picks between two values of the same kind read in place: variables, fields, literals, `nil`, or another `??`. A right side that allocates (a call, a concatenation) keeps the function interpreted. A builtin call on the left whose answer may be nil (`Convert.ParseInt(s) ?? 7`, `Os.GetEnv(name) ?? ""`) is tested where it stands, with any right side; an `int\|nil`, `bool\|nil` or `char\|nil` answer continues as the number. A `float\|nil` answer, and a chain whose middle term is such a call (`f() ?? g() ?? 0`), keep the function interpreted |
-| `T\|nil` parameters, returns and locals (`string\|nil`, `block\|nil`, `instance\|nil`) | A nullable value may be compared, stored, returned, concatenated, passed to a builtin or to a `T\|nil` parameter; a builtin whose result is declared `T\|nil` (`Regex.Match`, `Stream.ReadString`, ...) is called natively and answers one. Indexing and `foreach` need it narrowed first (`if (s == nil) { return 0; }`), because interpreted code yields `nil` there, or runs the loop zero times |
-| `nil` literals | Stored into an object-typed local or field, returned from an object-returning function, compared, or passed to a builtin or a `T\|nil` parameter |
-| String literals | Read-only uses share the literal: comparisons, concatenation, arguments to a builtin that neither keeps nor returns them, and a local that is only read. A literal passed to a script function, stored in a field, returned, or given to a builtin that may keep or return it is a fresh copy, as in interpreted code. A local holding a literal must not be written through (`s[i] = c`), returned, stored or passed to a script function |
-| A builtin with an `any` result, stored into an annotated local (`let n: int = Json.FastSelect(p, j);`) or returned from a typed function | The value gets the same run-time check as in interpreted code - error code 22 with the same message, `int` converted for a `float` target, `nil` refused for a scalar - and the function stops at a mismatch. Targets: `int`, `float`, `bool`, `char`, `string`, `block` |
-
-A lambda is judged like a named function. A typed lambda that captures nothing -
-`fn (x: int): int { return x * x + 1; }` - gets native code, so `Array.Select`,
-`Reduce` and the other callback builtins call it natively, and as a
-`ProcessCallback`/`ProcessEvent` kernel it runs on another core exactly as a
-named kernel does. The function that creates a lambda stays interpreted
-itself, and `--check` lists each lambda as `<lambda>` with its line.
-
-What still requires the interpreter:
-
-| Not allowed in a JIT function | Why |
-| --- | --- |
-| Object literals `{a: 1}`; `[char]`/`[bool]` or heterogeneous array literals | Untracked heap allocation (homogeneous `[int]`/`[float]` literals in a declaration are lowered) |
-| `new Foo(...)` with a constructor, or with arguments | Constructor dispatch — only argument-less `let p = new C()` on a constructor-less class is lowered |
-| `obj.field` on an object of unknown class | Dynamic property lookup — resolved only for `this`, a class-typed parameter, or a `new`-pinned local |
-| `try`/`catch`, `capture`, `yield`, `await` | Interpreter machinery |
-| A lambda that captures a variable of the enclosing function, or uses its `this` | The captured values live in the lambda's own environment, which native code cannot see |
-| Global variable reads/writes | Globals live in the interpreter environment |
-| A string, array, block, instance or `nil` value tested for truth (`if (s)`, `!s`, `s && t`) | `nil` and empty values are false in the interpreter; compare explicitly (`s != nil`, `len(s) > 0`) to stay native |
-
-A function that uses an unsupported construct is simply not JIT-compiled - it runs on the bytecode interpreter with identical semantics. `flarisvm --check file.fls` prints the per-function verdicts and the exact reason a function stays interpreted.
-
-### The `JIT` column in the R8 stdlib tables
-
-| Cell | Meaning |
-| --- | --- |
-| ✓ | Callable directly from JIT-compiled code (scalar result, arguments passed borrowed) |
-| ✓ owned¹ | Callable; the fresh object result must be consumed where the frame can track it: a local declaration's initializer, a return value, or a string-concatenation operand |
-| ✓ statement² / ✓² | Callable on an `[int]`/`[float]`/`[char]`/`[bool]` array; on an array of any other element type the surrounding function falls back to the interpreter. `✓ statement²` only as a statement (its result discarded) - `a = Array.Append(a, v)` and the method form `a.Append(v)` count as statements. A value of another element type raises `Exception.TypeMismatch`, as in the interpreter; a `[float]` array also takes an `int` |
-| ✓ `--unsafe` | Callable, but the builtin itself requires unsafe mode (`--unsafe`) at runtime |
-| ✓ checked | Callable when its result initializes an annotated local, is assigned to one, or is returned from a typed function: the value is checked against the declared type exactly as in interpreted code |
-| — | Not callable natively - a call makes the surrounding function fall back to the interpreter |
-
-Callable builtins require every argument to be a JIT value (typed scalar, string, block, typed array, or `nil`); optional trailing arguments may be omitted exactly as in interpreted code. The core builtins `len(x)`, `int(x)`, and `float(x)` are also JIT-lowered.
-
-The array mutators behave exactly as in the interpreter, including growth past the capacity, an out-of-range `InsertAt`/`RemoveAt` index that changes nothing, and values across the full 64-bit `int` range. A value of another element type (a `float` for an `[int]` array) raises `Exception.TypeMismatch` in compiled code, as in the interpreter. A `foreach` variable over a typed array has the element type, so it can be passed to a mutator directly. A `foreach` over an array reads the array's length again before every step whenever its body calls something that can resize it, so elements appended or removed during the loop are seen exactly as the interpreter sees them.
-
-The practical rule remains: **assemble complex data structures in normal interpreter code; pass typed arrays, blocks, and scalars into JIT functions that do the heavy computation**.
-
-#### Typed arrays: how an array becomes one
-
-A `[int]` / `[float]` / `[char]` / `[bool]` parameter is re-checked **at the native entry**: if the array that arrives is not internally typed, the call silently takes the interpreter path. The function still shows as `✓` under `--check` — it did compile — but nothing calls the compiled version. There is no error and no warning, and `type()` reports `Type.Array` either way, so the only symptom is that the code runs at interpreted speed.
-
-What an array is born as decides this, and it is not visible afterwards:
-
-| How the array is created | Typed? |
-| --- | --- |
-| `Array.Create(n, Type.Int)` (with an element type) | **yes** |
-| `Array.Create(n)` (no element type) | no |
-| `[]`, then `Array.Append(...)` | no |
-| `[1, 2, 3]` — a literal | no |
-| `Array.Append` / `Array.RemoveAt` / element writes on an already-typed array | yes — mutation preserves it |
-| `Array.Subset(src, ...)` of a typed array | yes |
-| `Array.Concat(src, [])` — of any typed array | **no** |
-
-So an empty accumulator that must stay typed is `Array.Create(0, Type.Int)`, not
-`[]`, and `Array.Subset` copies a typed array with its type; `Array.Concat` drops
-it.
-
-```flaris
-fn sumL(a: [int]): int {
-    var s = 0;
-    iter (i from 0 to len(a)) { s += a[i]; }
-    return s;
-}
-
-var fast = Array.Create(n, Type.Int);        // native: ~2 ms over 2000 x 2000
-var slow = [];                                // same function, interpreted:
-iter (i from 0 to n) { Array.Append(slow, i); }   // ~19 ms - 9x slower
-```
-
-The two calls are indistinguishable in the source and in `type()`. If a typed-array function is not delivering the speed-up you expect, this is the first thing to check.
-
-### Structuring code for JIT
-
-The recommended split is:
-
-```flaris
-// Interpreter layer: set up data, call the compute function, use results
-fn process_signal(raw: array) : array {
-    let n: int = len(raw);
-    let buf: [float] = Array.Create(n, Type.Float);
-    // copy raw values into typed float array
-    for (let i: int = 0; i < n; i++) { buf[i] = float(raw[i]); }
-
-    // hand off to JIT - all heavy work happens here
-    normalize(buf, n);
-
-    return buf;
-}
-
-// JIT layer: typed arrays in, typed scalars/arrays out - no allocation
-fn normalize(a: [float], n: int) : int {
-    let max: float = 0.0;
-    let i: int = 0;
-    while (i < n) {
-        if (a[i] > max) { max = a[i]; }
-        i++;
-    }
-    if (max == 0.0) { return 0; }
-    i = 0;
-    while (i < n) { a[i] = a[i] / max; i++; }
-    return 1;
-}
-```
-
-Key points:
-
-- The interpreter function creates the `[float]` array and fills it - that allocation lives outside the compute-heavy path
-- The compute function receives the array as a parameter and works on it in-place - no allocation, no boxing
-- Multiple JIT functions can call each other directly without re-entering the interpreter (see [JIT fast-call for callbacks](#jit-fast-call-for-callbacks))
-
-Small objects can also flow through JIT code when their class is statically known - a class-typed parameter, or a local constructed in place. Field reads and writes and method calls on such a receiver are native; `float` fields are stored copy-on-write, so a tight update loop allocates nothing:
-
-```flaris
-class Vec2 {
-    let x: float = 0.0;
-    let y: float = 0.0;
-    fn len2() : float { return this.x * this.x + this.y * this.y; }
-}
-
-// Class-typed parameter: `v`'s class is verified once at entry, then
-// `v.x`, `v.y` and `v.len2()` are resolved to direct slot access / calls.
-fn dist2(v: Vec2) : float { return v.len2(); }
-
-// `new`-pinned local: construct in place, fill fields, loop - all native.
-fn sweep(n: int) : float {
-    let p = new Vec2();          // constructor-less class, frame-owned
-    p.x = 3.0;
-    p.y = 4.0;
-    let acc: float = 0.0;
-    for (let i: int = 0; i < n; i++) { acc = acc + p.len2(); }
-    return acc;
-}
-```
-
-### Eligibility (automatic)
-
-There is no keyword to mark a function for JIT. Unless `--jit-disable` is given, **every eligible function is compiled automatically** - just write ordinary functions with typed parameters. A function is **JIT-eligible** when all of the following hold:
-
-- All parameters have explicit type annotations
-- The return type is explicitly annotated, **or** the analyzer can infer it: when every
-  `return` expression provably has the same single concrete scalar type, the function is
-  typed automatically (chains of unannotated functions calling each other resolve too).
-  Mixed returns (`return 1;` / `return 2.5;`) keep the function dynamic.
-- Functions with no value returns (procedures) are also eligible - they produce `nil`
-  exactly like the interpreter
-- Parameter and return types are: `int`, `float`, `bool`, `char`, `string`, or `block`; typed arrays `[int]`, `[float]`, `[char]`, `[bool]`; or a **user-defined class** (`a: Vec2`) - the receiver's class is verified at the native entry, so field and method access on it is resolved statically. Optional parameters (`k?: int`) are fine - a native call always has every argument present and typed, and other call shapes take the interpreter path
-- `string|nil`, `block|nil` and `instance|nil` are JIT types too, and a `nil` argument enters native code for them. `int|nil` and the other nullable scalars are not, and neither is `[int]|nil`: it cannot be told apart from `[int|nil]`
-- The number of parameters does not matter, up to the language's limit of 16. Arguments beyond what the CPU passes in registers travel on the native stack, both from the interpreter and from other JIT-compiled functions
-- The function body contains **none** of: `try`/`catch`, `capture`, `yield`, `await`, member-access on an object of unknown class (`obj.field` - resolved for `this`, a class-typed parameter, or a `new`-pinned local), object literals (`{k: v}`), global variable access, or calls to non-eligible script functions. `new` is allowed only as `let p = new C()` for a constructor-less class, and array literals only as a `let a = [..]` initializer of a homogeneous `[int]`/`[float]` array
-- String operations are native: comparisons (`==`, `!=`, ordering) anywhere, concatenation (`+`) as a local initializer, return value, or builtin-call argument, and string literals (see the table above for when a literal is copied)
-- `foreach` over a typed-array or `string` parameter/local is allowed; `foreach (v, i in arr)` with an index variable is also supported. The loop variables are typed (see [Loop variables](#loop-variables)), so they can be compared, appended, passed on and returned like typed locals
-
-Allowed exceptions:
-
-- Calls to every stdlib builtin marked ✓ in the R8 `JIT` column run at native speed; ✓ owned¹ builtins (`Buffer.Create`, `Array.Create`, `String.Replace`, …) additionally require their result to be consumed as a local initializer, a return value, or a concat operand
-- Class methods are compiled too: `this.<field>` access (scalar/borrowed reads and int/bool/char/`float`/object stores), `this.method()`, static and `super.method()` calls all stay native when the callee is eligible and returns a scalar (`int`, `float`, `bool`, or `char`) - a static method calling itself, or a sibling that calls it back, included
-- **Objects flow through JIT code** when their class is statically known - a class-typed parameter (`a: Vec2`), or a local pinned by `let p = new C()` (constructor-less class, not reassigned). On such a receiver, `p.field` reads and stores (int/bool/char inline, `float` copy-on-write, object fields borrowed) and `p.method(...)` calls are all native. This lets a self-contained numeric kernel construct a small object, fill its fields, and loop over them without leaving native code
-- Calls to other eligible functions become direct JIT-to-JIT calls when the callee returns a scalar; object-returning script callees keep the caller on the interpreter
-
-**Fibers and long JIT loops:** a JIT-compiled function runs as one native call and
-cannot be preempted, mid-loop or otherwise. It occupies the CPU until it returns:
-no IO is pumped, no timer fires, and no other fiber runs for the duration. Loops
-that `await`, sleep, or do IO still yield at those points, and control returns to
-the scheduler as soon as the JIT call finishes - but a long pure-compute kernel
-holds the thread throughout.
-
-A per-back-edge scheduling check was measured and rejected: it costs 15-26% on
-loop-heavy kernels, which is more than the fairness is worth for a tier whose
-whole purpose is tight numeric loops. Split a very long computation across
-several calls if other fibers need to make progress while it runs.
-
-```flaris
-fn sum_to(n: int) : int {
-    let s: int = 0;
-    for (let i: int = 1; i <= n; i++) { s = s + i; }
-    return s;
-}
-```
-
-A function that fails the eligibility check simply runs on the bytecode interpreter - no error, no warning. Use `--verbose` to see which functions qualified:
-
-```sh
-flarisvm --verbose myfile.fls
-# [JIT] signature-eligible: sum_to (line 20)
-# [JIT] signature-eligible: normalize (line 35)
-```
-
-If a function you expected to be JIT-compiled does not appear, look for one of the disqualifiers above - untyped parameters and member access on arbitrary objects (`obj.field`) are the most common surprises; `--check` prints the exact reason per function.
-
-### Checking eligibility with `--check`
-
-`flarisvm --check <file.fls>` compiles the file without running it and prints a per-function eligibility report - the quickest way to see what runs native and, for anything that doesn't, exactly why:
-
-```sh
-flarisvm --check mymath.fls
-```
-
-```text
-JIT eligibility  (✓ native   · interpreted):
-
-  ✓ sum_to                       (line 12)
-  ✓ dot                          (line 20)
-  · scale_all                    (line 28) - a builtin call the JIT cannot make
-  · label                        (line 34) - a parameter is untyped, or not a JIT type (int/float/bool/char/string/block, or a typed array)
-  ✓ dist                         (line 51)
-  · <lambda>                     (line 60) - captures a variable of the enclosing function (closures are not JIT-compiled)
-
-  3 of 6 functions are JIT-eligible.
-```
-
-The reason on each `·` line names the first disqualifier and its line, so you can fix or restructure without guessing. It also works on library files, e.g. `flarisvm --check libs/Signals.fls --libs='./libs'`, to see which functions of a module are numeric kernels.
-
-A self-recursive call in tail position (`return f(n - 1, acc);`, or
-`return C.m(...)` inside the static method `C.m`) becomes a jump in native code:
-it reuses the frame, so its depth is unbounded whatever the number of
-parameters - unless an argument is a freshly built string, array or block, which
-the caller must release after the call returns. Any other recursion - including
-mutual recursion - is a real native call, bounded by the native stack the JIT
-reserves rather than by the interpreter's frame limit. Interpreted, a function's
-tail call reuses its frame but a static method's does not, so deep static
-recursion that runs natively can exhaust the frames under `--jit-disable`; both
-modes agree below that depth.
-
-### Denied modules and native code
-
-An embedding host can deny whole built-in modules to its scripts (see the
-Embedding guide §10). JIT-compiled code honours that exactly as the interpreter
-does. Every compiled function knows which built-in modules its native code can
-reach, counting every compiled function it calls; in a host that denies one of
-them, the function runs interpreted, and the call raises
-`Exception.ModuleDenied` at the same place it would with the JIT off. Fibers the
-script spawns and callbacks a builtin runs for it are held to the same mask. A function that reaches no built-in module - and every function when
-nothing is denied - enters native code as usual. Modules registered by the host
-application are not built-in modules and are not affected.
-
-### Exceptions in native code
-
-A raise inside JIT-compiled code - an index out of range, a division by zero, a
-builtin that raises, a compiled function it calls that raises - stops the
-function right there, as it stops interpreted code: nothing after the raise
-runs, the strings, buffers and instances the function created are released,
-and each compiled caller stops the same way until a `catch` or the interpreter
-takes the exception. The exception caught is the first one raised. Compiled
-functions keep no interpreter frame, so `StackTrace` lists them after the
-interpreted frames that called them as `at name (file) [native]`. The two modes
-can still differ in depth: an interpreted trace leaves out a function the
-optimizer inlined into its caller, and runaway recursion ends native code with
-`Exception.NestingError` where the interpreter, whose limit is the value stack,
-may raise `Exception.StackError` at another depth.
-
-### JIT IR in compiled .flx files
-
-The JIT is on by default at both ends. When you compile a `.flx`, the JIT code for every eligible function is embedded alongside the regular bytecode; with `--jit-disable` at compile time, none is written:
-
-```sh
-flarisvm --compile myfile.fls myfile.flx                # compile - embeds JIT code
-flarisvm --exec myfile.flx                              # execute - runs functions natively
-flarisvm --jit-disable --exec myfile.flx                # execute - bytecode only (JIT code present but inactive)
-```
-
-The embedded JIT code is architecture-independent - the same `.flx` runs natively on any platform with a JIT backend, and stays fully portable: `--jit-disable` at run time leaves it in the file but never compiles it, and functions run on the bytecode interpreter. (Self-contained binaries built with `--embed` record the setting chosen at embed time.)
-
-### Supported operations
-
-| Category | What is JIT-compiled |
-| --- | --- |
-| Int arithmetic | `+` `-` `*` `/` `%` on `int` locals |
-| Float arithmetic | `+` `-` `*` `/` on `float` locals; unary negation |
-| Bitwise / shifts | `&` `\|` `^` `<<` `>>` `>>>` on `int` |
-| Comparisons | `<` `<=` `>` `>=` `==` `!=` (int and float) |
-| Logical | `&&` and `\|\|` with short-circuit evaluation |
-| Bool operations | `bool` params/return; `true`/`false` literals; bool in `if` |
-| Control flow | `if`/`else`, `while`, `for`, `iter`, `foreach`, `return` |
-| Switch | `switch` on `int`, `bool`, or `char` expression with literal case values; `break` and fallthrough supported |
-| Counter ops | `i++` `i--` `i += n` `i -= n` (also `*=`, `/=`, `%=`, `&=`, `\|=`, `^=`, `<<=`, `>>=`, `>>>=`) |
-| Type conversions | `float(n)` widens int; `int(x)` truncates float |
-| Int array reads | `a[i]` and `a[constant]` where `a: [int]` |
-| Int array writes | `a[i] = expr` and `a[constant] = expr` where `a: [int]` |
-| Float array reads | `a[i]` and `a[constant]` where `a: [float]` (returns unboxed double) |
-| Float array writes | `a[i] = expr` and `a[constant] = expr` where `a: [float]` |
-| Char array reads | `a[i]` and `a[constant]` where `a: [char]` (returns unboxed codepoint) |
-| Char array writes | `a[i] = expr` and `a[constant] = expr` where `a: [char]` |
-| Bool array reads | `a[i]` and `a[constant]` where `a: [bool]` (returns unboxed 0/1) |
-| Bool array writes | `a[i] = expr` and `a[constant] = expr` where `a: [bool]` |
-| Array returns | Functions may return a typed array (`[int]`, `[float]`, etc.); the array object is passed through unboxed |
-| Logical NOT | `!expr` where expr is a bool or bool-typed local |
-| String char reads | `s[i]` and `s[constant]` where `s: string` (returns codepoint) |
-| String char writes | `s[i] = expr` and `s[constant] = expr` where `s: string` |
-| Array length | `len(a)` where `a` is any array or string |
-| Foreach - int/char/bool array | `foreach (v in a)` and `foreach (v, i in a)` where `a: [int]`/`[char]`/`[bool]`; element is unboxed |
-| Foreach - float array | `foreach (v in a)` where `a: [float]`; element is unboxed double |
-| Foreach - string | `foreach (c in s)` where `s: string`; yields each byte as an unboxed `char` |
-| Math builtins | `Math.Sin`, `Math.Sqrt`, etc. - see table below |
-| Char builtins | `Char.IsAlpha`, `Char.ToUpper`, etc. - see table below |
-| Math int builtins | `Math.BitCount`, `Math.LeadingZeros`, `Math.TrailingZeros`, `Math.BitLength` |
-| String comparison | `==` `!=` `<` `<=` `>` `>=` on strings (variables, literals, string fields of `this`) - exact interpreter semantics |
-| String concatenation | `a + b + …` on strings, as a local initializer, return value, or builtin-call argument |
-| String literal returns | `return "text"` in string-returning functions |
-| Block (buffer) access | `b[i]` reads/writes on `block` params/locals; `Buffer.ReadU8At`-family via descriptor rows |
-| Buffer/array creation | `let b = Buffer.Create(n, w)` / `Array.Create(n, Type.X)` as local initializer; the result may be returned |
-| Stdlib builtin calls | Every builtin marked ✓ in the R8 `JIT` column (pure or JIT-safe, scalar or owned-object result) |
-| Class fields | `this.<field>` reads/writes for scalar fields of the method's own class (declared `let x: int = …`) |
-| Method calls | `this.method(…)`, `ClassName.Static(…)`, `super.method(…)` to eligible scalar-returning callees |
-| Optional parameters | `k?: int` params; `k == nil` folds to a constant on the native path |
-| Void procedures | Functions with no value returns compile and produce `nil` at the boundary |
-
-Out-of-bounds array or string accesses in JIT-compiled functions return `nil` safely.
-
-**`switch` in JIT functions - requirements and limitations:**
-
-- The switch expression must have a static type of `int`, `bool`, or `char`
-- All `case` values must be integer, bool, or char literals - computed case expressions disqualify the function
-- Multiple values per case use stacked `case` labels: `case 1: case 2: body` (not `case 1, 2:`)
-- `break` inside a case body works correctly
-- Fallthrough (no `break` between cases) is supported
-- Nested `break` (e.g., `break` inside an `if` inside a `case`) is **not** supported in the JIT - it will be emitted but will not break out of the enclosing switch
-
-> **Fiber scheduling:** a JIT-compiled function runs as one native call and cannot be preempted mid-call. There is no counter at its loop back-edges: no IO is pumped, no timer fires and no other fiber runs until the call returns, so a very long kernel occupies the CPU for its whole duration. See **Fibers and long JIT loops** above for how to split one up.
->
-> **Operator precedence note:** In Flaris, bitwise `&` has higher precedence than comparison operators (`>=`, `<=`, etc.). Use `&&` (logical AND) to combine comparison results: `x >= lo && x <= hi`.
-
-### Math builtins in JIT functions
-
-JIT functions may call the following `Math.*` functions directly, at native speed (no interpreter overhead). All take and return `float`:
-
-| Call | Meaning |
-| --- | --- |
-| `Math.Sqrt(x)` | Square root |
-| `Math.Cbrt(x)` | Cube root |
-| `Math.Sin(x)` `Math.Cos(x)` `Math.Tan(x)` | Trigonometric (radians) |
-| `Math.Asin(x)` `Math.Acos(x)` `Math.Atan(x)` | Inverse trigonometric |
-| `Math.Atan2(y, x)` | Angle of the point `(x, y)` |
-| `Math.Sinh(x)` `Math.Cosh(x)` `Math.Tanh(x)` | Hyperbolic |
-| `Math.Asinh(x)` `Math.Acosh(x)` `Math.Atanh(x)` | Inverse hyperbolic |
-| `Math.Exp(x)` | e to the power x |
-| `Math.Expm1(x)` | `Exp(x) - 1`, accurate for small x |
-| `Math.Pow(x, y)` | x to the power y |
-| `Math.Log(x)` | Natural logarithm |
-| `Math.Log10(x)` `Math.Log2(x)` | Base-10 / base-2 logarithm |
-| `Math.Log1p(x)` | `Log(1 + x)`, accurate for small x |
-| `Math.LogBase(x, base)` | Logarithm of x in the given base |
-| `Math.AbsF(x)` | Absolute value |
-| `Math.Floor(x)` `Math.Ceil(x)` `Math.Round(x)` `Math.Trunc(x)` | Rounding |
-| `Math.Hypot(x, y)` | `Sqrt(x² + y²)` without overflow |
-| `Math.MinF(x, y)` `Math.MaxF(x, y)` | Smaller / larger of two floats |
-| `Math.IEEERemainder(x, y)` | IEEE floating-point remainder |
-| `Math.CopySign(x, y)` | Magnitude of x with the sign of y |
-| `Math.Deg(x)` `Math.Rad(x)` | Radians→degrees / degrees→radians |
-| `Math.Fract(x)` | Fractional part, `x - Floor(x)` |
-| `Math.Clamp01(x)` | Clamp to the range `[0, 1]` |
-| `Math.Sech(x)` `Math.Csch(x)` | `1/Cosh(x)` / `1/Sinh(x)` |
-| `Math.Cot(x)` `Math.Csc(x)` `Math.Sec(x)` | `1/Tan(x)` / `1/Sin(x)` / `1/Cos(x)` |
-| `Math.Acot(x)` `Math.Acoth(x)` | Inverse cotangent / inverse hyperbolic cotangent |
-| `Math.Gamma(x)` `Math.LnGamma(x)` | Gamma Γ(x) / log-gamma |
-| `Math.Erf(x)` `Math.Erfc(x)` | Error function / complementary error function |
-
-These always return a `float` and follow IEEE semantics (see the *Math* module below): domain errors return `NaN`, poles return `±Inf`. `a * b + c` keeps both of its roundings in native code too; `Math.Fma(a, b, c)` is the single-rounding form.
-
-```js
-fn gaussian(x: float, mu: float, sigma: float): float {
-    let d: float = (x - mu) / sigma;
-    return Math.Exp(-0.5 * d * d) / (sigma * Math.Sqrt(6.283185307));
-}
-```
-
-### Math integer intrinsics in JIT functions
-
-The following `Math.*` functions take and return `int` and run at native speed:
-
-| Call | Description |
-| --- | --- |
-| `Math.BitCount(n)` | Number of set bits (popcount) |
-| `Math.LeadingZeros(n)` | Count of leading zero bits (64-bit) |
-| `Math.TrailingZeros(n)` | Count of trailing zero bits (64-bit) |
-| `Math.BitLength(n)` | Bit length: floor(log2(abs(n))) + 1, or 0 for 0 |
-| `Math.Abs(n)` | Integer absolute value |
-| `Math.Sign(x)` | -1 / 0 / 1; `x` may also be a float |
-| `Math.Min(a, b)` | Integer minimum |
-| `Math.Max(a, b)` | Integer maximum |
-
-`Math.Lerp(a, b, t)` and `Math.Fma(a, b, c)` (float) also run natively, with the
-same rounding as the interpreter.
-
-### Char builtins in JIT functions
-
-JIT functions may call the following `Char.*` functions directly, at native speed:
-
-| Call | Description | Returns |
-| --- | --- | --- |
-| `Char.IsAlpha(c)` | True if `c` is an alphabetic character | `bool` |
-| `Char.IsDigit(c)` | True if `c` is a decimal digit | `bool` |
-| `Char.IsAlNum(c)` | True if `c` is alphanumeric | `bool` |
-| `Char.IsUpper(c)` | True if `c` is uppercase | `bool` |
-| `Char.IsLower(c)` | True if `c` is lowercase | `bool` |
-| `Char.IsSpace(c)` | True if `c` is whitespace | `bool` |
-| `Char.IsPunct(c)` | True if `c` is punctuation (ASCII) | `bool` |
-| `Char.IsXDigit(c)` | True if `c` is a hex digit (ASCII) | `bool` |
-| `Char.IsPrint(c)` | True if `c` is printable | `bool` |
-| `Char.IsControl(c)` | True if `c` is a control character | `bool` |
-| `Char.IsAscii(c)` | True if `c` < 128 | `bool` |
-| `Char.IsCased(c)` | True if `c` has case (upper/lower) | `bool` |
-| `Char.IsNewline(c)` | True if `c` is a line-ending character | `bool` |
-| `Char.ToUpper(c)` | Uppercase mapping of `c` | `char` |
-| `Char.ToLower(c)` | Lowercase mapping of `c` | `char` |
-| `Char.SwapCase(c)` | Toggle case of `c` | `char` |
-| `Char.Utf8Len(c)` | Number of UTF-8 bytes needed to encode `c` | `int` |
-| `Char.DigitValue(c)` | Numeric digit value of `c` (0–9, -1 if not a digit) | `int` |
-| `Char.Code(c)` | Unicode codepoint of `c` | `int` |
-| `Char.FromInt(n)` | Char for codepoint `n` (`n` masked to 32 bits) | `char` |
-
-Parameters and return values are unboxed `char` or `int` inside the JIT. The function signature must use `char` or `int` as appropriate.
-
-### Block indexing and memory access in JIT functions
-
-JIT functions may index a `block` parameter and call a small set of
-memory/buffer functions directly, with the same bounds checks and results as the
-interpreter:
-
-| Construct | Meaning |
-| --- | --- |
-| `b[i]` (read) | Element read of block `b` (honours the block's element size): unsigned for 1-, 2- and 4-byte elements, the raw int64 for 8-byte ones |
-| `b[i] = v` (write) | Truncated element write |
-| `Memory.Read8/16/32/64(addr[, off])` | Unsigned integer at a **raw integer** address, native byte order (requires `--unsafe`) |
-| `Memory.Write8/16/32/64(addr, val[, off])` | Store an integer at a raw integer address (requires `--unsafe`) |
-| `Memory.Swap16/32/64(v)` | Byte-order (endianness) swap of a plain integer |
-| `Memory.Compare(a, b, len)` | Compare `len` bytes at two **raw integer** addresses, like `memcmp` (requires `--unsafe`) |
-| `Memory.ReadFloat32/64(addr[, off])` | Read an IEEE float/double at a raw integer address (requires `--unsafe`) |
-| `Memory.WriteFloat32/64(addr, val[, off])` | Store an IEEE float/double at a raw integer address (requires `--unsafe`) |
-| `Buffer.ReadU8/16/32/64At(buf, off)` | Little-endian unsigned read from a block; `0` if out of range |
-| `Buffer.WriteU8/16/32/64At(buf, off, v)` | Little-endian bounded store into a block; returns `bool` |
-
-Two constraints apply: `Memory.*` runs natively only when the address argument
-is a plain `int` (passing a `block`/`string`/`pointer` uses the interpreter), and
-the `Buffer.Read/Write` calls run natively in their little-endian form (the
-default). With the optional endianness flag given as a plain variable, field or
-literal the call still runs natively: a false flag takes the same inline path,
-a true flag the big-endian helper. Any other flag expression falls back to the
-interpreter.
-
-```js
-fn count_upper(s: string, n: int): int {
-    let count: int = 0;
-    let i: int = 0;
-    while (i < n) {
-        if (Char.IsUpper(s[i])) { count = count + 1; }
-        i++;
-    }
-    return count;
-}
-```
-
-### JIT fast-call for callbacks
-
-When a JIT-compiled function is passed as a callback to one of the builtins below, the builtin runs it natively per element instead of through the bytecode interpreter. This eliminates the per-element interpreter overhead for high-throughput loops.
-
-**Array methods** - callback receives the element (and index where noted):
-
-| Method | Callback signature |
-| --- | --- |
-| `Array.ForEach(arr, fn)` | `fn(elem: T): any` |
-| `Array.Select(arr, fn)` | `fn(elem: T): U` |
-| `Array.Where(arr, fn)` | `fn(elem: T): bool` |
-| `Array.Reduce(arr, fn, init)` | `fn(acc: T, elem: T): T` |
-| `Array.Find(arr, fn)` | `fn(elem: T): bool` |
-| `Array.Count(arr, fn)` | `fn(elem: T): bool` |
-| `Array.Process(arr, fn)` | `fn(elem: T): T` - mutates in place |
-| `Array.ProcessIdx(arr, fn)` | `fn(elem: T, idx: int): T` - mutates in place |
-| `Array.SortBy(arr, fn)` | `fn(elem: T): key` |
-| `Array.Sort(arr, fn)` | `fn(a: T, b: T): bool` - comparator; return true if a < b |
-
-**Other builtins:**
-
-| Method | Callback signature |
-| --- | --- |
-| `Memory.Process(addr, count, size, fn)` | `fn(val: int, idx: int): int` - rewrites each element |
-| `Buffer.ProcessCallback(fn, buf, len, blocksize, cb)` | `fn(buf: block, len: int, blocksize: int): int\|float` - whole-buffer kernel; the result reaches `cb(buf, result)` |
-
-The fast path is selected automatically at runtime unless `--jit-disable` is given, when the passed function is JIT-eligible. Otherwise (`--jit-disable`, or the function isn't eligible) the builtin falls back to the normal interpreter path transparently.
-
-Passing a builtin itself is faster still, with or without the JIT: `Array.Count(names, String.IsEmpty)` calls `IsEmpty` directly for each element, with no script function in between - about 5x faster than `Array.Count(names, fn(s: string): bool { return s == ""; })` even when that lambda is JIT-compiled.
-
-```js
-fn brighten(v: int, idx: int): int {
-    // Scale a sample and clamp - a typed, allocation-free body, so it lowers.
-    let x: int = v * 2;
-    if (x > 255) { x = 255; }
-    return x;
-}
-
-let buf = Buffer.Create(1024, 1);
-Memory.Process(Buffer.GetAddress(buf), 1024, 1, brighten);  // native per-element loop
-```
-
-
-### Calling convention and memory
-
-JIT-compiled functions share the same call sites as interpreter functions - callers use the normal path. The compiled function pointer is stored and invoked directly once available.
-
-Machine code is allocated with `mmap`/`mprotect` (no entitlement required on macOS).
-
-### Full workflow example
-
-```sh
-# 1. Compile with JIT IR embedded
-flarisvm --compile myapp.fls myapp.flx
-
-# 2. Verify which functions are eligible (structural check)
-flarisvm --verbose myapp.fls
-
-# 3. Run with JIT active
-flarisvm --exec myapp.flx
-
-# 4. Run without JIT (fallback to bytecode interpreter, even if JIT IR present)
-flarisvm --exec myapp.flx
-
-# 5. Source file directly: compile+run in one step with JIT
-flarisvm myapp.fls
-```
-
-### Benchmark reference
-
-| Workload                        | JIT      | Interpreter | Speedup |
-|---------------------------------|----------|-------------|---------|
-| Gaussian sum to 10 M            | ~9.5 ms  | ~63 ms      | 6.6×    |
-| sum_range(10 000) × 10 000 reps | ~54 ms   | ~606 ms     | 11×     |
-| count_down(10 000) × 10 000 reps| ~53 ms   | ~954 ms     | 18×     |
-
-Results are wall-clock time on a single fiber. Workloads with tight integer loops show the largest gains; workloads dominated by string or object operations are unaffected.
-
----
-
 ## R12 - Static Analyzer
 
 Between the parser and the optimizer, every compile runs an eight-pass static
 analyzer over the AST. It resolves names and types, reports problems, and
-decorates the tree with the facts the optimizer, code generator and JIT depend
-on: which declaration each call resolves to (inlining), which calls have no
-side effects (so a loop-invariant call can be hoisted), and which functions
-qualify for native compilation.
+decorates the tree with the facts the optimizer and code generator depend
+on: which declaration each call resolves to (inlining) and which calls have no
+side effects (so a loop-invariant call can be hoisted).
 
 The analyzer runs on every compile - `flarisvm file.fls`, `--compile`, `VM.Eval`, and
 module loading. It is not a separate lint step and cannot be skipped.
@@ -6031,7 +5369,7 @@ differ - so copy it from this column rather than deriving it.
 | 2014 | `duplicate-case` | `DUPLICATE_CASE` | Repeated `case` value, or a `case Class:` after a case for the same class or one of its bases - only the first match runs |
 | 2015 | `override-mismatch` | `OVERRIDE_MISMATCH` | An override takes a different number of parameters than the method it replaces |
 | 2016 | `class-shadows-module` | `CLASS_SHADOWS_MODULE` | A non-static method is named after a built-in namespace *and* the class calls that namespace - the call resolves to the method and yields `nil` |
-| 2017 | `nil-argument` | `NIL_ARGUMENT` | A literal `nil` passed to a required parameter of a user-declared function typed `int`, `float`, `char` or `bool` - the VM passes the type's zero (`0`, `0.0`, `'\0'`, `false`), so this is a warning; declare the parameter `T\|nil` to receive the `nil`. Only the literal is reported (a variable holding nil may be a `let x = nil;` awaiting its store); a parameter of any other type holds `nil` as a value, and builtins are nil-safe, so neither is reported |
+| 2017 | `nil-argument` | `NIL_ARGUMENT` | A literal `nil` passed to a required parameter of a user-declared function typed `int`, `float`, `char` or `bool` - the function receives `nil`, which its declared type does not admit; declare the parameter `T\|nil` to accept it. Only the literal is reported (a variable holding nil may be a `let x = nil;` awaiting its store); a parameter of any other type holds `nil` as a value, and builtins are nil-safe, so neither is reported |
 | 2018 | `mismatched-compare` | `MISMATCHED_COMPARE` | `==`, `!=` or an ordering between values that can never be equal: the numeric types (int, float, char, bool) compare with each other by value, `nil` with `nil`, and every other type only with its own kind - so `"5" == 5` is always false and `"5" != 5` always true. Only reported when both operand types are known; a comparison with `nil` is left to the nil rules |
 | 2019 | `self-assign` | `SELF_ASSIGN` | `x = x`, or the same member chain on both sides (`this.a = this.a`); compound stores (`x += x`) are not reported |
 | 2020 | `self-compare` | `SELF_COMPARE` | A name compared with itself (`x == x`, `x < x`) - the result is fixed. A float operand is not reported, because `f != f` is the NaN test |

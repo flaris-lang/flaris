@@ -52,7 +52,7 @@ the boundary as `FlarisValue`, an opaque one-word handle.
 | Linux x86_64 / ARM64 | `libflaris.a` | `libflaris.so` |
 | Windows x64 | `libflaris.a` | `flaris.dll` + `libflaris.dll.a` |
 
-This is the same VM the `flarisvm` command runs — compiler, runtime, JIT,
+This is the same VM the `flarisvm` command runs — compiler, runtime,
 standard builtins and debugger — without the command-line front end. Nothing a
 script does, and nothing a bad input file contains, makes it call `exit()`; your
 application stays in control. Section 12 states the guarantee exactly.
@@ -329,7 +329,7 @@ rejected rather than read as a default.
 |--------|---------|--------------|
 | `installSignals` | on | Installs the VM's handlers for `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGUSR1` and `SIGUSR2` (and ignores `SIGPIPE`; on Windows, a console control handler), so a script can receive them through `VM.OnSignal`. A signal no script handler has claimed ends the process at once with exit code 128 + signal number, nothing torn down. Off leaves your handlers alone. The VM installs no `SIGSEGV` handler either way — a fault inside it reaches *you*. |
 | `startIoPool` | on | Starts the I/O worker threads. Off keeps your process single-threaded; I/O still completes, inline on the host's thread. |
-| `jit` | on | Native code generation. |
+| `jit` | on | Compiles functions that run hot to native code on ARM64 and x86-64; off runs everything in the interpreter. Output never differs. |
 | `optimizations` | on | Constant folding and peephole passes. |
 | `debugInfo` | off | Keeps source line numbers, so stack traces report real lines instead of line 0. Function and file names are kept either way. |
 | `signatureChecks` | on | Verifies a `.flx` fingerprint when one is pinned. |
@@ -397,9 +397,9 @@ opt.trustedKeyCount = 1;
 | `maxSlabs` | 1024 | object-pool ceiling |
 | `maxAlloc` | 64 GB | bytes the VM holds on the heap, the object pool aside |
 | `maxFibers` | 256 | power of two, 2–1024 |
-| `maxFrames` | 64 | 8–1024 call frames per fiber |
+| `maxFrames` | 128 | 8–1024 call frames per fiber |
 | `ioThreads` | 0 | 0 scales to the CPU count; ≤ 16 |
-| `maxCheckpoints` | 0 (no bound) | checkpoints one call may run; needs `jit` off |
+| `maxCheckpoints` | 0 (no bound) | checkpoints one call may run |
 | `libsPath` | none | Where `import` looks, `;`-separated. **Borrowed** — must outlive the host. |
 
 Every limit reads `0` as "keep the default", so you set only what you care
@@ -436,8 +436,6 @@ call made from inside one of your host functions shares its caller's.
 - **A script that does not wait stops at the same point** on every machine for
   the same input, so a test can find what it needs and you can set the limit
   with a margin.
-- **It needs `jit = FLARIS_OFF`**, since native code passes no checkpoint;
-  `FlarisHostCreate` fails otherwise.
 - **It counts the script, not the wait.** Time spent parked in a sleep or on
   I/O costs nothing; bound that with `FlarisFiberStep`'s `maxWaitMs` (section 7).
   A single builtin doing a lot of work, such as sorting a huge array, counts as
@@ -721,9 +719,7 @@ whenever the host is stepped or waits in a call, and its result is dropped.
 Fibers still pending when the host is destroyed are torn down with it.
 
 A step returns on time even while the fiber computes without waiting: the host
-takes turns in slices, and checks the clock between them. A function compiled to
-native code (section 5) is the exception — it runs to its end before the step can
-return, so a long native loop holds the step for as long as it runs.
+takes turns in slices, and checks the clock between them.
 
 ---
 
@@ -914,7 +910,7 @@ static FlarisValue DeviceStatus(FlarisValue *args, int argc)
 /* ── the table ───────────────────────────────────────────────────────────── */
 /*  name        function          returns          argument types                req opt flags */
 static const FlarisNative DEVICE[] = {
-    {"Read",      DeviceRead,      FLARIS_T_FLOAT,  {FLARIS_T_INT},                 1, 0, FLARIS_FN_JIT_SAFE},
+    {"Read",      DeviceRead,      FLARIS_T_FLOAT,  {FLARIS_T_INT},                 1, 0, 0},
     {"SetOutput", DeviceSetOutput, FLARIS_T_NIL,    {FLARIS_T_INT, FLARIS_T_FLOAT}, 2, 0, 0},
     {"Status",    DeviceStatus,    FLARIS_T_OBJECT, {0},                            0, 0, 0},
 };
@@ -1032,32 +1028,19 @@ Two rules, both from section 8:
   `FlarisNil()` if you have nothing to give back — never a value you also
   released.
 
-### Making the calls fast
+### Pure functions
 
-By default, a script function containing a call into your module is **not
-JIT-compiled at all** — one call the compiler cannot make discards the native
-code for the whole enclosing function. `FLARIS_FN_JIT_SAFE` lifts that: native
-code may call your function directly, with its arguments borrowed, instead of
-going through the interpreter. In a hot loop that is the difference between an
-interpreted loop and a native one.
+`FLARIS_FN_PURE` lets the optimiser reorder, hoist or drop a call. It is a
+promise the VM cannot verify, so set it only when your function:
 
-It is a promise the VM cannot verify, so set it only when your function:
-
+- returns a result that depends only on its arguments, and has no observable
+  effect;
 - does not yield, await or suspend;
 - does not call back into Flaris;
-- does not keep a borrowed argument past the call without `FlarisRetain`;
-- does not assume an interpreter frame exists.
+- does not keep a borrowed argument past the call.
 
-Raising an error and having side effects are both fine. `FLARIS_FN_PURE` is a
-stronger claim — that the result depends only on the arguments and the call has
-no observable effect — which additionally lets the optimiser reorder, hoist or
-drop the call, and implies the JIT-safe promise. Do not set it on anything
-reading a device, a clock, a counter or any shared state. A function that breaks
-either promise produces wrong code, not a diagnostic.
-
-**Flag the functions your hot paths call.** Flagging one function in a module
-whose others are unflagged still leaves any script function calling the others
-interpreted.
+Do not set it on anything reading a device, a clock, a counter or any shared
+state. A function that breaks the promise produces wrong code, not a diagnostic.
 
 ### Rules and limits
 
@@ -1104,12 +1087,6 @@ script can catch and your `FlarisFunctionCall` sees as `FLARIS_ERR_RAISED`.
 Nothing else about the script changes, and an allowed module costs nothing —
 the check is a bit test on an operand the call already carries.
 
-JIT-compiled code is held to the same mask. A compiled function knows which
-built-in modules its native code can reach, counting every compiled function it
-calls; in a host that denies one of them it runs interpreted, so the call raises
-exactly where it would with the JIT off. That covers callbacks a built-in runs
-for the script (`Array.Map`, `Memory.Process`, ...) too.
-
 The constants are `FLARIS_MOD_` plus the module name in upper case:
 `FLARIS_MOD_FILE`, `FLARIS_MOD_NET`, `FLARIS_MOD_OS`, `FLARIS_MOD_JSON` and so
 on, one for each built-in module except `Weak`, which has no constant of its own.
@@ -1149,7 +1126,7 @@ environment. It errs towards denying more.
 Consumption is bounded separately (section 5): `maxFrames` bounds how deep a
 script can recurse, `maxSlabs` how many values it can hold, `maxAlloc` how many
 bytes, and `maxCheckpoints`
-how long a call runs, with the JIT off. Without `maxCheckpoints` a script with
+how long a call runs. Without `maxCheckpoints` a script with
 every module denied can still loop forever, and there is no way to stop a
 running call from another thread. Work inside your own host functions, and a
 `finally` that never ends, are outside all three: if you are running code you do
@@ -1456,7 +1433,7 @@ public static partial int FlarisFiberCancel(IntPtr host, nuint fiber);
 `FlarisHostOptions` as a struct and pass a pointer to it.
 
 **Callbacks must be `[UnmanagedCallersOnly]`, not delegates.** A delegate needs
-the GC to keep it alive and cannot be called from JIT-compiled Flaris code. An
+the GC to keep it alive. An
 `[UnmanagedCallersOnly]` static method gives you a real function pointer:
 
 ```csharp
@@ -1497,7 +1474,6 @@ fns[0].Fn         = &DeviceRead;
 fns[0].ReturnType = T.Float;
 fns[0].ArgTypes[0]= T.Int;
 fns[0].Required   = 1;
-fns[0].Flags      = FlarisNative.JitSafe;
 
 FlarisHostCreate(IntPtr.Zero, out IntPtr host);
 FlarisRegisterModule(host, "Device", fns, 1);
@@ -1712,8 +1688,8 @@ catch (e) {
 
 - **A host function cannot return a `Promise`.** A script cannot wait for
   JavaScript work such as `fetch`; the function must return its value.
-- **No JIT.** The WebAssembly VM interprets, at roughly 4x the native
-  interpreter's time.
+- **Native speed.** The WebAssembly VM takes roughly 4x the time of a native
+  build.
 - **One thread.** `call` and `load` block the thread they run on, so run long
   synchronous work in a web worker. A runaway loop inside `call` cannot be
   interrupted from the same thread; terminate the worker. Inside `callAsync` it
@@ -1737,14 +1713,13 @@ only while a later call waits or a fiber is stepped (section 7). For parallelism
 start a second host on a second thread.
 
 **A running call cannot be stopped from outside.** There is no way to interrupt
-a call from another thread. With the JIT off, `maxCheckpoints` (section 5) stops
+a call from another thread. `maxCheckpoints` (section 5) stops
 a script that runs too long from inside; without it a script that loops forever
 holds the calling thread for good. A wait can be bounded — start the call with
-`FlarisFunctionCallAsync` and step it with your own deadline (section 7) — but a
-loop inside a function compiled to native code still runs to its end before the
-step returns. Recursion depth (`maxFrames`), values held (`maxSlabs`), heap bytes
-(`maxAlloc`) and, with the
-JIT off, running time (`maxCheckpoints`) are bounded per host. Code you do not
+`FlarisFunctionCallAsync` and step it with your own deadline (section 7).
+Recursion depth (`maxFrames`), values held (`maxSlabs`), heap bytes
+(`maxAlloc`) and running
+time (`maxCheckpoints`) are bounded per host. Code you do not
 trust at all belongs in a process you can kill.
 
 **A native module is bound to the host that registers it.** Section 9 covers
@@ -1822,8 +1797,7 @@ trust set) — section 5.
 |----------|-------------|
 | `FlarisHostOptions.modules` / `.moduleCount` | An array of `FlarisModule { name, fns, count }`, registered at create. |
 | `int FlarisRegisterModule(host, const char *name, const FlarisNative *fns, int count)` | Register one after create. Only scripts loaded afterwards can call it. |
-| `FLARIS_FN_JIT_SAFE` | Flag: native code may call this function directly; see the promise in section 9. |
-| `FLARIS_FN_PURE` | Flag: no observable effect, result depends only on the arguments. Implies JIT-safe. |
+| `FLARIS_FN_PURE` | Flag: no observable effect, result depends only on the arguments; see the promise in section 9. |
 
 Both forms copy the table and its names.
 

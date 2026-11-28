@@ -360,7 +360,7 @@ struct FfiObject {
 
         struct {
             void    *memory;
-            uint8_t  block_size;   // bytes per element
+            uint8_t  block_size;   // bytes per element: 1, 2, 4 or 8 (a returned block of another size reads as nil)
             uint32_t block_count;  // number of elements
         } block;           // FFIVAL_BLOCK
 
@@ -1080,8 +1080,7 @@ Two rules the runtime enforces: every argument except a block marshals as an
 **owned copy** (so the worker never reads VM objects), and a **block argument**,
 at any depth, is passed as its live memory and **pinned** for the duration of the
 call: it stays alive, and the calls that would grow or move it (`Buffer.Reserve`,
-`Buffer.Append`, `Buffer.ChangeToString`, ...) refuse until the worker is done,
-as they do while a `Buffer.ProcessCallback` kernel runs. The plugin works on the
+`Buffer.Append`, `Buffer.ChangeToString`, ...) refuse until the worker is done. The plugin works on the
 live bytes, so the script must not expect a consistent view of the block while
 the call runs. A declared return type that does
 not match the plugin's result resolves to `nil`, the same failure signal the

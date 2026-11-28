@@ -28,9 +28,9 @@ cd "$BENCH_ROOT/realworld"
 # regex, so Lua, LuaJIT and Luau take part in the string benchmark only. Zig's
 # standard library has no regex, Java's no JSON parser; Rhai has no regex and
 # its CLI cannot read the input file.
-JSON_LANGS=(py node bun js go nim zig swift fls flsj)
-STR_LANGS=(py node bun js lua luajit luau luauc rhai go nim zig swift java fls flsj)
-REGEX_LANGS=(py node bun js go nim swift java fls flsj)
+JSON_LANGS=(py pypy node bun js go nim zig swift fls flsj)
+STR_LANGS=(py pypy node bun js lua luajit luau luauc rhai go nim zig swift java fls flsj)
+REGEX_LANGS=(py pypy node bun js go nim swift java fls flsj)
 
 # ── input data ───────────────────────────────────────────────────────────────
 if [[ ! -f bench_data.json || ! -f bench_corpus.txt ]]; then
@@ -80,6 +80,7 @@ run_lang() {  # run_lang <bench> <lang>
     local b="$1" l="$2" f
     case "$l" in
       py)     run_one "$b" py     "$PYTHON" "bench_${b}.py" ;;
+      pypy)   run_one "$b" pypy   "$PYPY" "bench_${b}.py" ;;
       node)   run_one "$b" node   "$NODE"   "bench_${b}_node.js" ;;
       bun)    run_one "$b" bun    "$BUN"    "bench_${b}_node.js" ;;
       js)     run_one "$b" js     "$QJS"    "bench_${b}.js" ;;

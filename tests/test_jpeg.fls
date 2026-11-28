@@ -1,0 +1,136 @@
+// test_jpeg.fls - the JPEG decoder (libs/Jpeg.fls).
+//
+//   flarisvm tests/test_jpeg.fls --libs='./libs'
+//
+// tests/jpeg holds each fixture twice: the .jpg libjpeg-turbo encoded and a
+// .png of libjpeg-turbo's own decode of it, both written by
+// tests/make_jpeg_fixtures.py. Every pixel must match exactly - the decoder
+// follows libjpeg-turbo's IDCT, upsampling and colour conversion to the bit.
+
+import { Jpeg } from library("Jpeg", "1.0");
+import { Png } from library("Png", "1.0");
+import { Graphics } from library("Graphics", "1.0");
+
+global passed = 0;
+global failed = 0;
+
+fn check(cond, label: string) {
+    if (cond) { passed += 1; }
+    else { failed += 1; Console.WriteLine("FAIL: " + label); }
+}
+
+// How many pixels differ, and by how much at most in any channel.
+fn compare(a: block, b: block, n: int) {
+    var bad = 0;
+    var worst = 0;
+    iter (i from 0 to n) {
+        let x = a[i];
+        let y = b[i];
+        if (x != y) {
+            bad += 1;
+            iter (sh from 0 to 4) {
+                let d = Math.Abs(((x >> (sh * 8)) & 255) - ((y >> (sh * 8)) & 255));
+                if (d > worst) { worst = d; }
+            }
+        }
+    }
+    return [bad, worst];
+}
+
+fn testFixtures() {
+    Console.WriteLine("--- fixtures against libjpeg-turbo");
+    var count = 0;
+    foreach (line in String.Split(File.ReadText("./tests/jpeg/expected.txt"), "\n")) {
+        if (line == "" || String.StartsWith(line, "#")) { continue; }
+        let f = String.Split(line, "|");
+        let name = f[0];
+        let bytes = File.ReadAllBytes("./tests/jpeg/" + name + ".jpg");
+        let img = Jpeg.Decode(bytes);
+        let ref = Png.Load("./tests/jpeg/" + name + ".png");
+        check(img != nil, name + ": decodes");
+        if (img == nil) { continue; }
+        count += 1;
+        let w = Convert.ParseInt(f[1]);
+        let h = Convert.ParseInt(f[2]);
+        check(img.Width == w && img.Height == h && len(img.Pixels) == w * h, name + ": " + str(w) + "x" + str(h));
+        check(img.Components == Convert.ParseInt(f[3]), name + ": " + f[3] + " components");
+        check(img.Progressive == (f[4] == "1"), name + ": progressive is " + str(img.Progressive));
+        check(img.Orientation == Convert.ParseInt(f[5]), name + ": orientation " + f[5]);
+        let d = compare(img.Pixels, ref.Pixels, w * h);
+        check(d[0] == 0, name + ": every pixel as libjpeg-turbo decodes it (" + str(d[0]) + " differ, by up to " + str(d[1]) + ")");
+        let info = Jpeg.Info(bytes);
+        check(info != nil && info.Width == w && info.Height == h && info.Components == img.Components
+              && info.Progressive == img.Progressive && info.Orientation == img.Orientation && !("Pixels" in info),
+              name + ": Info reads the same from the headers alone");
+    }
+    check(count == 18, "all 18 fixtures were read");
+}
+
+fn testRefusals() {
+    Console.WriteLine("--- what is refused");
+    let good = File.ReadAllBytes("./tests/jpeg/q75_420.jpg");
+    check(Jpeg.IsJpeg(good) && !Jpeg.IsJpeg(File.ReadAllBytes("./tests/jpeg/q75_420.png")) && !Jpeg.IsJpeg("\xff\xd8\xff"),
+          "IsJpeg wants a block that starts FF D8 FF");
+    check(Jpeg.Decode(good, { maxPixels: 45 * 31 - 1 }) == nil && Jpeg.Decode(good, { maxPixels: 45 * 31 }) != nil,
+          "maxPixels refuses a larger image and takes one that fits");
+    check(Jpeg.Decode(Buffer.Create(0, 1)) == nil && Jpeg.Load("./tests/jpeg/missing.jpg") == nil, "nothing to read gives nil");
+
+    var cuts = 0;
+    var raised = 0;
+    foreach (name in ["q75_420", "progressive_420", "restart_420", "cmyk"]) {
+        let b = File.ReadAllBytes("./tests/jpeg/" + name + ".jpg");
+        let n = len(b);
+        iter (k from 1 to 20) {
+            let part = Buffer.Slice(b, 0, n * k / 20);
+            try { if (Jpeg.Decode(part) == nil) { cuts += 1; } } catch (_e) { raised += 1; }
+        }
+    }
+    check(cuts == 76 && raised == 0, "a file cut short anywhere gives nil (" + str(cuts) + " of 76, " + str(raised) + " raised)");
+
+    // A file that ends without its EOI marker but has all its data decodes,
+    // as it does in libjpeg.
+    let noEoi = Buffer.Slice(good, 0, len(good) - 2);
+    let a = Jpeg.Decode(noEoi);
+    let b = Jpeg.Decode(good);
+    check(a != nil && compare(a.Pixels, b.Pixels, a.Width * a.Height)[0] == 0, "a missing EOI marker is not an error");
+
+    // Lossless (SOF3), arithmetic coding (SOF9) and 12-bit samples are refused.
+    var sof = 2;
+    while (!(good[sof] == 0xFF && good[sof + 1] == 0xC0)) { sof += 1; }
+    foreach (m in [0xC3, 0xC9]) {
+        let x = Buffer.Slice(good, 0, len(good));
+        x[sof + 1] = m;
+        check(Jpeg.Decode(x) == nil, "SOF marker " + Convert.ToRadixString(m, 16) + " is refused");
+    }
+    let deep = Buffer.Slice(good, 0, len(good));
+    deep[sof + 4] = 12;
+    check(Jpeg.Decode(deep) == nil, "12-bit samples are refused");
+}
+
+fn testGraphics() {
+    Console.WriteLine("--- Graphics reads JPEG");
+    let g = Graphics.FromFile("./tests/jpeg/q75_420.jpg");
+    let ref = Png.Load("./tests/jpeg/q75_420.png");
+    check(g != nil && g.Width() == 45 && g.Height() == 31, "Graphics.FromFile opens a JPEG");
+    if (g != nil) {
+        var same = true;
+        foreach (p in [[0, 0], [44, 30], [20, 13], [27, 14]]) {
+            if (g.GetPixel(p[0], p[1]) != ref.Pixels[p[1] * 45 + p[0]]) { same = false; }
+        }
+        check(same, "its pixels are the decoded ones");
+    }
+    let canvas = new Graphics(90, 62);
+    canvas.DrawImage("./tests/jpeg/gray.jpg", 0, 0, 45, 31);
+    let gray = Png.Load("./tests/jpeg/gray.png");
+    check(canvas.GetPixel(10, 10) == gray.Pixels[10 * 45 + 10], "DrawImage composites a JPEG");
+}
+
+fn Main(): int {
+    testFixtures();
+    testRefusals();
+    testGraphics();
+    Console.WriteLine("");
+    Console.WriteLine("Tests run: " + str(passed + failed) + ", failed: " + str(failed));
+    if (failed == 0) { Console.WriteLine("✅ All JPEG tests passed!"); }
+    return failed == 0 ? 0 : 1;
+}

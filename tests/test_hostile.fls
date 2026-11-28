@@ -8,12 +8,27 @@
 // documents, and no call takes longer than BUDGET_MS. A VM error (index out of
 // range, stack overflow, out of memory) from library code is a failure.
 //
+// The network decoders are fed over real sockets from the side that would be
+// hostile: a client for the servers (HttpServer, the WebSocket server side,
+// Modbus TCP and RTU), a fake server for the clients (Http, MQTT, SSH up to
+// authentication). The sender half-closes after the damaged bytes, so a cut-
+// short input ends at once instead of waiting out a read timeout. A VM error
+// in a server's own fiber ends the whole process - that is how one hostile
+// peer would take a real deployment down - so it fails this test by exit code.
+//
 // The mutations come from a fixed seed, so a failing case is reproducible:
 // HOSTILE_VERBOSE=1 prints each case before it runs.
 //
 // Run: ./flarisvm --libs=./libs tests/test_hostile.fls
 
 import { HttpServer } from library("HttpServer", "1.0");
+import { Ws } from library("WebSocket", "1.0");
+import { ModbusServer, Modbus } from library("Modbus", "1.0");
+import { Mqtt, MqttClient } from library("Mqtt", "1.0");
+import { SshClient } from library("Ssh", "1.0");
+import { GPS, Gps } from library("GPS", "1.0");
+import { Resp } from library("Resp", "1.0");
+import { Util } from library("Util", "1.0");
 import { Http } from library("Http", "1.0");
 import { XML } from library("XML", "1.0");
 import { CSV } from library("CSV", "1.0");
@@ -21,6 +36,7 @@ import { Config } from library("Config", "1.0");
 import { Pb } from library("Protobuf", "1.0");
 import { Png } from library("Png", "1.0");
 import { Tiff } from library("Tiff", "1.0");
+import { Jpeg } from library("Jpeg", "1.0");
 import { Archive } from library("Zip", "1.0");
 import { Tar } from library("Tar", "1.0");
 import { Inflate, Deflate } from library("Deflate", "1.0");
@@ -153,44 +169,85 @@ fn pixels(w: int, h: int): block {
     return px;
 }
 
-// ---------------------------------------------------------------- HTTP over sockets
+fn byte1(v: int): block { let b = Buffer.Create(1, 1); b[0] = v; return b; }
+fn u16be(v: int): block { let b = Buffer.Create(2, 1); Buffer.WriteU16At(b, 0, v, true); return b; }
+fn u32be(v: int): block { let b = Buffer.Create(4, 1); Buffer.WriteU32At(b, 0, v, true); return b; }
 
-// One raw exchange with the server: send the bytes, read until it closes or
-// goes quiet. Every wait parks the fiber, so the server keeps running.
+fn cat(parts: array): block {
+    let out = Buffer.Create(0, 1);
+    foreach (p in parts) { Buffer.Append(out, Type.IsString(p) ? bytesOf(p) : p); }
+    return out;
+}
+
+// ---------------------------------------------------------------- sockets
+
+fn listenLocal(): array {
+    let ls = Stream.Listen("tcp", 0, 128, "127.0.0.1");
+    let a: string = Stream.LocalAddr(ls);
+    return [ls, Convert.ParseInt(String.Substr(a, String.LastIndexOf(a, ":") + 1, 10))];
+}
+
+// Send the bytes, then half-close: the peer reads them and then the end of
+// the input, so a frame cut short fails at once instead of at a read timeout.
+fn sendLast(c, raw: block) {
+    Stream.WriteBytes(c, raw, len(raw));
+    Stream.Shutdown(c, "w");
+}
+
+// Everything the peer sends until it closes or goes quiet; closes `c`.
+fn drain(c): block {
+    let got = Buffer.Create(0, 1);
+    while (Stream.WaitReadable(c, 500) != nil) {
+        let b = Stream.ReadBytes(c, 65536);
+        if (b == nil) { break; }
+        Buffer.Append(got, b);
+    }
+    Stream.Close(c);
+    return got;
+}
+
+// One raw exchange with a server: the reply, nil when there was none. Every
+// wait parks the fiber, so the server keeps running.
 fn exchange(port: int, raw: block) {
     let c = Stream.Connect("tcp", "127.0.0.1", port);
     if (c == nil) { return nil; }
     Stream.SetTimeout(c, 1000);
-    Stream.WriteBytes(c, raw, len(raw));
-    var first = nil;
-    while (Stream.WaitReadable(c, 500) != nil) {
-        let got = Stream.ReadBytes(c, 65536);
-        if (got == nil) { break; }
-        if (first == nil) { first = got; }
-    }
-    Stream.Close(c);
-    return first;
+    sendLast(c, raw);
+    let got = drain(c);
+    return len(got) > 0 ? got : nil;
 }
 
-global _fakeResp = nil;      // what the fake server answers the next request with
+// Park until f() reaches `want`; false when BUDGET_MS passes first.
+fn waitFor(f, want: int): bool {
+    let end = Time.Millis() + BUDGET_MS;
+    while (f() < want) {
+        if (Time.Millis() > end) { return false; }
+        Fiber.Sleep(1);
+    }
+    return true;
+}
+
+global _fakeResp = nil;      // what the fake server sends the next client
 global _fakeOn = true;
 
-// Answers every connection with _fakeResp, then hangs up.
+// A fake server for the clients under test: sends each connection _fakeResp
+// as soon as it is accepted, half-closes, and reads what the client says until
+// it hangs up, so the client gets every byte and then the end of the input.
 fn fakeServer(ls) {
     while (_fakeOn) {
         if (Stream.WaitReadable(ls, 100) == nil) { continue; }
         let c = Stream.Accept(ls);
         if (c == nil) { continue; }
-        var line = "x";
-        while (line != nil && line != "" && Stream.WaitReadable(c, 500) != nil) { line = Stream.ReadLine(c); }
-        if (_fakeResp != nil) { Stream.WriteBytes(c, _fakeResp, len(_fakeResp)); }
-        Stream.Close(c);
+        if (_fakeResp != nil) { sendLast(c, _fakeResp); }
+        drain(c);
     }
     Stream.Close(ls);
     return 0;
 }
 
-fn testHttp() {
+// ---------------------------------------------------------------- HTTP
+
+fn testHttp(fport: int) {
     let srv = new HttpServer({ port: 0, host: "127.0.0.1", readTimeoutMs: 200, idleTimeoutMs: 100 });
     srv.Get("/", fn(_req, res) { res.Text("ok"); });
     srv.Post("/echo", fn(req, res) { res.Text(str(len(req.body ?? ""))); });
@@ -205,10 +262,6 @@ fn testHttp() {
     check(after != nil && String.StartsWith(Buffer.ToString(after), "HTTP/1.1 200"), "HttpServer still serves after the damaged requests");
     srv.Stop(1000);
 
-    let ls = Stream.Listen("tcp", 0, 128, "127.0.0.1");
-    let a: string = Stream.LocalAddr(ls);
-    let fport = Convert.ParseInt(String.Substr(a, String.LastIndexOf(a, ":") + 1, 10));
-    Fiber.Run(fn() { fakeServer(ls); });
     let url = "http://127.0.0.1:" + str(fport) + "/";
     let opts = { timeoutMs: 1000, keepAlive: false };
     fuzz("Http response", [
@@ -220,8 +273,299 @@ fn testHttp() {
              _fakeResp = b;
              return Fiber.Await(Http.RequestAsync("GET", url, nil, nil, nil, opts));
          }, nil);
-    _fakeOn = false;
     return 0;
+}
+
+// ---------------------------------------------------------------- WebSocket server side
+
+global _wsDone = 0;          // upgraded connections the handler has finished with
+global _wsErr = nil;         // what the last one raised
+
+// A client frame, masked as RFC 6455 requires. len7 126 or 127 forces that
+// length form even for a short payload; 0 picks the shortest.
+fn wsFrame(b0: int, payload, len7: int): block {
+    let p = Type.IsString(payload) ? bytesOf(payload) : payload;
+    let n = len(p);
+    let form = (len7 != 0) ? len7 : ((n < 126) ? 0 : ((n < 65536) ? 126 : 127));
+    let ext = (form == 126) ? 2 : ((form == 127) ? 8 : 0);
+    let f = Buffer.Create(2 + ext + 4 + n, 1);
+    f[0] = b0;
+    f[1] = 0x80 | ((ext == 0) ? n : form);
+    if (ext == 2) { Buffer.WriteU16At(f, 2, n, true); }
+    if (ext == 8) { Buffer.WriteU32At(f, 6, n, true); }
+    let m = 2 + ext;
+    iter (i from 0 to 4) { f[m + i] = 0x37 + i * 16; }
+    iter (i from 0 to n) { f[m + 4 + i] = ((u8)p[i]) ^ ((u8)f[m + (i & 3)]); }
+    return f;
+}
+
+// Upgrade, wait for the 101 as a real client does, then send the damaged frames.
+fn wsCase(port: int, frames: block) {
+    let c = Stream.Connect("tcp", "127.0.0.1", port);
+    if (c == nil) { return nil; }
+    Stream.SetTimeout(c, 1000);
+    Stream.WriteAll(c, "GET /ws HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    var head = "";
+    while (!String.Contains(head, "\r\n\r\n") && Stream.WaitReadable(c, 1000) != nil) {
+        let b = Stream.ReadBytes(c, 4096);
+        if (b == nil) { break; }
+        head = head + Buffer.ToString(b);
+    }
+    if (!String.StartsWith(head, "HTTP/1.1 101")) { Stream.Close(c); throw(Exception.RuntimeError, "no 101: " + head); }
+    let before = _wsDone;
+    _wsErr = nil;
+    sendLast(c, frames);
+    let back = drain(c);
+    if (!waitFor(fn() { return _wsDone; }, before + 1)) { throw(Exception.RuntimeError, "the server side never finished"); }
+    if (_wsErr != nil) { throw(Exception.RuntimeError, _wsErr); }
+    return len(back) > 0 ? back : nil;
+}
+
+fn testWebSocket() {
+    let srv = new HttpServer({ port: 0, host: "127.0.0.1", readTimeoutMs: 500 });
+    // Receive, not ReceiveWhenReady: that one turns every exception into a
+    // close, which would hide a VM error from the frame parser.
+    srv.Get("/ws", fn(req, res) {
+        let sock = res.Hijack();
+        let ws = Ws.Accept(sock, req.headers);
+        if (ws != nil) {
+            try {
+                while (ws.IsOpen()) {
+                    let m = ws.Receive();
+                    if (m.Opcode == Ws.OpcodeText()) { ws.SendText(m.Text); }
+                    else if (m.Opcode == Ws.OpcodeBinary()) { ws.SendBinary(m.Payload); }
+                }
+            } catch (e) { _wsErr = str(e.Error); }
+        }
+        if (Stream.IsOpen(sock)) { Stream.Close(sock); }
+        _wsDone += 1;
+    });
+    let port = srv.ListenAsync();
+    let close1000 = cat([u16be(1000), "bye"]);
+    fuzz("WebSocket server", [
+            cat([wsFrame(0x81, "hello", 0), wsFrame(0x82, String.Repeat("b", 300), 0),
+                 wsFrame(0x89, "p", 0), wsFrame(0x81, "after the ping", 0), wsFrame(0x88, close1000, 0)]),
+            cat([wsFrame(0x81, "long form", 127), wsFrame(0x82, "mid form", 126), wsFrame(0x8A, "", 0),
+                 wsFrame(0x82, "", 0), wsFrame(0x88, "", 0)])],
+         fn(b) { return wsCase(port, b); },
+         ["RSV bits", "Control frame payload", "message of ", "Fragmented", "Unmasked frame",
+          "Invalid close frame", "Failed to read"]);
+    let after = wsCase(port, cat([wsFrame(0x81, "still here", 0), wsFrame(0x88, close1000, 0)]));
+    check(after != nil && String.Contains(Buffer.ToString(after), "still here"), "the WebSocket server still echoes after the damaged frames");
+    srv.Stop(1000);
+}
+
+// ---------------------------------------------------------------- Modbus server
+
+fn mbap(tid: int, unit: int, pdu: string): block {
+    let p = Util.HexToBin(pdu);
+    return cat([u16be(tid), u16be(0), u16be(len(p) + 1), byte1(unit), p]);
+}
+
+fn rtuFrame(unit: int, pdu: string): block {
+    let f = cat([byte1(unit), Util.HexToBin(pdu)]);
+    let crc = Modbus.Crc16(f);
+    return cat([f, byte1(crc & 255), byte1(crc >> 8)]);
+}
+
+// Every reply the server sent must be a whole MBAP frame: protocol id 0 and
+// a length that matches what follows it.
+fn mbapReplies(back: block): int {
+    var off = 0;
+    var n = 0;
+    while (off < len(back)) {
+        if (off + 8 > len(back) || Buffer.ReadU16At(back, off + 2, true) != 0) { throw(Exception.RuntimeError, "malformed MBAP reply"); }
+        off += 6 + Buffer.ReadU16At(back, off + 4, true);
+        n += 1;
+    }
+    if (off != len(back)) { throw(Exception.RuntimeError, "MBAP reply cut short"); }
+    return n;
+}
+
+const MB_REQUESTS = ["01" + "0000" + "0010", "03" + "0000" + "0004", "05" + "0003" + "FF00", "06" + "0001" + "1234",
+                     "0F" + "0000" + "000A" + "02" + "FF03", "10" + "0000" + "0002" + "04" + "000A0102",
+                     "17" + "0000" + "0002" + "0010" + "0001" + "02" + "00FF", "2B" + "0E0100", "04" + "FFFF" + "0002"];
+
+fn testModbus() {
+    let srv = new ModbusServer({ coils: 64, discreteInputs: 64, holdingRegisters: 64, inputRegisters: 64 });
+    let port = srv.ListenTcp(0, "127.0.0.1");
+    let pipelined = Buffer.Create(0, 1);
+    var tid = 1;
+    foreach (p in MB_REQUESTS) { Buffer.Append(pipelined, mbap(tid, 1, p)); tid += 1; }
+    fuzz("Modbus TCP server", [pipelined, mbap(77, 9, "03" + "0000" + "0001")],
+         fn(b) {
+             let back = exchange(port, b);
+             return (back == nil || mbapReplies(back) == 0) ? nil : back;
+         }, nil);
+    let after = exchange(port, mbap(5, 1, "03" + "0000" + "0002"));
+    check(after != nil && mbapReplies(after) == 1 && (u8)after[7] == 3, "the Modbus TCP server still answers after the damaged requests");
+
+    // RTU over an accepted socket, the way an RTU-over-TCP gateway connects.
+    let lp = listenLocal();
+    let ls = lp[0];
+    let rport: int = lp[1];
+    let rtuSeed = Buffer.Create(0, 1);
+    foreach (p in MB_REQUESTS) { Buffer.Append(rtuSeed, rtuFrame(1, p)); }
+    fuzz("Modbus RTU server", [rtuSeed, cat([rtuFrame(0, "06" + "0002" + "0007"), rtuFrame(1, "2B0E0100")])],
+         fn(b) {
+             let c = Stream.Connect("tcp", "127.0.0.1", rport);
+             if (Stream.WaitReadable(ls, 1000) == nil) { Stream.Close(c); return nil; }
+             let s = Stream.Accept(ls);
+             let id = srv.ServeRtu(s);
+             sendLast(c, b);
+             let ended = waitFor(fn() { return (Fiber.FromId(id) == nil) ? 1 : 0; }, 1);
+             Stream.Close(s);
+             let back = drain(c);
+             if (!ended) { throw(Exception.RuntimeError, "the RTU loop did not end with its stream"); }
+             return len(back) > 0 ? back : nil;
+         }, nil);
+    srv.Stop();
+    Stream.Close(ls);
+}
+
+// ---------------------------------------------------------------- MQTT client
+
+fn mqttCase(port: int, version: int) {
+    let c = new MqttClient("127.0.0.1", port, { clientId: "hostile", keepAlive: 0, timeoutMs: 500, protocolVersion: version });
+    var got = nil;
+    try {
+        c.Connect();
+        var m = c.Receive(300);
+        while (m != nil) { got = m; m = c.Receive(300); }
+    } finally {
+        c.Abort();
+    }
+    return got;
+}
+
+fn testMqtt(fport: int) {
+    let v4 = cat([Util.HexToBin("20020000"),
+                  Mqtt.EncodePublish("a/b", "hello"),
+                  Mqtt.EncodePublish("a/c", "qos one", { qos: 1, packetId: 7 }),
+                  Mqtt.EncodePublish("a/d", "qos two", { qos: 2, packetId: 8, retain: true }),
+                  Util.HexToBin("62020008" + "9003000100" + "d000" + "40020009" + "b0020001"),
+                  Mqtt.EncodePublish("a/b", "", { qos: 0 }),
+                  Util.HexToBin("e000")]);
+    let v5 = cat([Util.HexToBin("2003000000"),
+                  Mqtt.EncodePublish("x/y", "five", { protocolVersion: 5 }),
+                  Mqtt.EncodePublish("x/z", "five q1", { qos: 1, packetId: 3, protocolVersion: 5 }),
+                  Util.HexToBin("900400010000" + "4003000300" + "e00100")]);
+    fuzz("Mqtt 3.1.1 client", [v4], fn(b) { _fakeResp = b; Mqtt.DecodeLength(b, 1); return mqttCase(fport, 4); }, ["Mqtt:"]);
+    fuzz("Mqtt 5 client", [v5], fn(b) { _fakeResp = b; return mqttCase(fport, 5); }, ["Mqtt:"]);
+}
+
+// ---------------------------------------------------------------- SSH client, up to authentication
+
+// One unencrypted binary packet (RFC 4253 section 6), zero padding.
+fn sshPacket(payload: block): block {
+    let rem = (5 + len(payload)) % 8;
+    let pad = (rem == 0) ? 8 : ((8 - rem < 4) ? 16 - rem : 8 - rem);
+    return cat([u32be(1 + len(payload) + pad), byte1(pad), payload, Buffer.Create(pad, 1)]);
+}
+
+fn sshStr(v): block {
+    let b = Type.IsString(v) ? bytesOf(v) : v;
+    return cat([u32be(len(b)), b]);
+}
+
+fn pattern(n: int, step: int): block {
+    let b = Buffer.Create(n, 1);
+    iter (i from 0 to n) { b[i] = (i * step + 1) & 255; }
+    return b;
+}
+
+fn sshKexInit(follows: bool): block {
+    let parts = [byte1(20), pattern(16, 3)];
+    foreach (name in ["curve25519-sha256", "ssh-ed25519", "chacha20-poly1305@openssh.com", "chacha20-poly1305@openssh.com",
+                      "hmac-sha2-256", "hmac-sha2-256", "none", "none", "", ""]) {
+        Array.Append(parts, sshStr(name));
+    }
+    Array.Append(parts, byte1(follows ? 1 : 0));
+    Array.Append(parts, u32be(0));
+    return sshPacket(cat(parts));
+}
+
+// A reply that parses but whose signature cannot verify: the client must get
+// as far as checking it, and refuse.
+fn sshEcdhReply(qs: block): block {
+    return sshPacket(cat([byte1(31), sshStr(cat([sshStr("ssh-ed25519"), sshStr(pattern(32, 7))])),
+                          sshStr(qs), sshStr(cat([sshStr("ssh-ed25519"), sshStr(pattern(64, 5))]))]));
+}
+
+fn sshCase(port: int) {
+    let ssh = new SshClient("127.0.0.1", port, { user: "u", password: "p", hostKey: "any", timeoutMs: 1000 });
+    let r = ssh.Connect();
+    ssh.Close();
+    return r;
+}
+
+fn testSsh(fport: int) {
+    let point = cat([byte1(9), Buffer.Create(31, 1)]);    // the curve25519 base point: a valid public value
+    let seeds = [
+        cat(["SSH-2.0-OpenSSH_9.6\r\n", sshKexInit(false), sshEcdhReply(point), sshPacket(byte1(21))]),
+        cat(["a banner line\r\nSSH-2.0-dropbear\r\n", sshKexInit(true), sshPacket(cat([byte1(30), sshStr(point)])),
+             sshPacket(cat([byte1(2), sshStr("ignore me")])), sshPacket(cat([byte1(4), byte1(1), sshStr("debug"), sshStr("")])),
+             sshPacket(cat([byte1(80), sshStr("keepalive@openssh.com"), byte1(1)])), sshPacket(byte1(199)),
+             sshEcdhReply(point)]),
+        cat(["SSH-2.0-x\r\n", sshPacket(cat([byte1(1), u32be(2), sshStr("go away"), sshStr("")]))])];
+    // SshClient documents that nothing raises: every failure is a result.
+    fuzz("Ssh client", seeds, fn(b) { _fakeResp = b; let r = sshCase(fport); return r.ok ? r : nil; }, nil);
+
+    _fakeResp = seeds[0];
+    let r = sshCase(fport);
+    check(!r.ok && r.errorKind == "hostkey", "Ssh refuses a key exchange whose signature does not verify (" + str(r.error) + ")");
+    // RFC 8731 section 3: a small-order server key makes the shared secret all
+    // zero, a value a third party knows too; the exchange must stop there.
+    _fakeResp = cat(["SSH-2.0-x\r\n", sshKexInit(false), sshEcdhReply(Buffer.Create(32, 1)), sshPacket(byte1(21))]);
+    let z = sshCase(fport);
+    check(!z.ok && z.errorKind == "protocol" && String.Contains(z.error, "all-zero"), "Ssh refuses an all-zero shared secret (" + str(z.error) + ")");
+}
+
+// ---------------------------------------------------------------- NMEA and RESP, no sockets
+
+fn nmea(lead: string, body: string): string { return lead + body + "*" + GPS.ChecksumHex(body) + "\r\n"; }
+
+// The damage breaks most checksums; put them right so it reaches the fields.
+fn rechecksum(text: string): string {
+    let out = [];
+    foreach (line in String.Split(text, "\n")) {
+        let star = (len(line) > 1) ? String.IndexOfFrom(line, "*", 1) : -1;
+        Array.Append(out, (star > 0) ? String.Left(line, star + 1) + GPS.ChecksumHex(String.Substr(line, 1, star - 1)) : line);
+    }
+    return String.Join(out, "\n");
+}
+
+fn testNmeaAndResp() {
+    let nmeaText = nmea("$", "GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,")
+                 + nmea("$", "GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W,A")
+                 + nmea("$", "GPGSA,A,3,04,05,,09,12,,,24,,,,,2.5,1.3,2.1")
+                 + nmea("$", "GPGSV,2,1,08,01,40,083,46,02,17,308,41,12,07,344,39,14,22,228,45")
+                 + nmea("$", "GNVTG,054.7,T,034.4,M,005.5,N,010.2,K,A")
+                 + nmea("$", "GPGLL,4916.45,N,12311.12,W,225444,A,A")
+                 + nmea("$", "GPZDA,201530.00,04,07,2002,00,00")
+                 + nmea("$", "PMTK001,604,3")
+                 + nmea("!", "AIVDM,1,1,,B,177KQJ5000G?tO`K>RA1wUbN0TKH,0");
+    fuzz("GPS NMEA", [bytesOf(nmeaText)],
+         fn(b) {
+             let text = Buffer.ToString(b);
+             var last = nil;
+             foreach (line in String.Split(text, "\n")) {
+                 GPS.Validate(line);
+                 last = GPS.Parse(line, { verifyChecksum: false }) ?? last;
+             }
+             let g = new Gps();
+             g._ingest(rechecksum(text));
+             g.LastFix();
+             return last;
+         }, nil);
+
+    fuzz("Resp decode", [bytesOf("+OK\r\n-ERR wrong type\r\n:42\r\n$5\r\nhello\r\n$-1\r\n*3\r\n:1\r\n$0\r\n\r\n*-1\r\n"
+                                + "*2\r\n+a\r\n*1\r\n:-2\r\n"),
+                         bytesOf("_\r\n,3.25\r\n#t\r\n(3492890328409238509324850943850943825024385\r\n"
+                                + "!21\r\nSYNTAX invalid syntax\r\n=15\r\ntxt:Some string\r\n%2\r\n+first\r\n:1\r\n+second\r\n:2\r\n"
+                                + "~2\r\n+orange\r\n+apple\r\n>3\r\n+message\r\n+chan\r\n+hello\r\n|1\r\n+ttl\r\n:3600\r\n+value\r\n")],
+         fn(b) { Resp.Decode(b, { binary: true }); return Resp.Decode(b); }, ["Resp:"]);
 }
 
 fn protoSchema() {
@@ -306,6 +650,11 @@ fn Main() {
                   File.ReadAllBytes("./tests/tiff/gray2_none.tif")],
          fn(b) { Tiff.Info(b); Tiff.PageCount(b); return Tiff.Decode(b); }, nil);
 
+    fuzz("Jpeg", [File.ReadAllBytes("./tests/jpeg/q75_420.jpg"), File.ReadAllBytes("./tests/jpeg/progressive_420.jpg"),
+                  File.ReadAllBytes("./tests/jpeg/restart_progressive.jpg"), File.ReadAllBytes("./tests/jpeg/cmyk.jpg"),
+                  File.ReadAllBytes("./tests/jpeg/exif_rotated.jpg")],
+         fn(b) { Jpeg.Info(b); return Jpeg.Decode(b); }, nil);
+
     let zw = Archive.Create();
     zw.Add("a.txt", String.Repeat("compress me ", 40), { modified: T0 });
     zw.Add("dir/", "", { modified: T0 });
@@ -389,7 +738,17 @@ fn Main() {
              return u;
          }, nil);
 
-    testHttp();
+    let lp = listenLocal();
+    let fakeLs = lp[0];
+    Fiber.Run(fn() { fakeServer(fakeLs); });
+    let fport: int = lp[1];
+    testHttp(fport);
+    testWebSocket();
+    testModbus();
+    testMqtt(fport);
+    testSsh(fport);
+    _fakeOn = false;
+    testNmeaAndResp();
     targeted();
 
     Console.WriteLine("");

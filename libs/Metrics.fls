@@ -1,0 +1,284 @@
+// =============================================================================
+// Metrics.fls - Prometheus metrics for Flaris: counters, gauges, histograms.
+// Version: 1.0
+//
+// Keeps metrics in memory and renders them in the Prometheus text exposition
+// format (version 0.0.4), which Prometheus, VictoriaMetrics, Grafana Agent,
+// the OpenTelemetry Collector and Datadog all scrape. A Handler serves them at
+// /metrics, and HttpObserver turns HttpServer's per-request access entries
+// into the standard request counter and latency histogram.
+//
+// Usage:
+//   import { Metrics } from library("Metrics", "1.0");
+//
+//   let m = new Metrics();
+//   let jobs = m.Counter("jobs_total", "Jobs finished.", ["result"]);
+//   let queue = m.Gauge("queue_length", "Jobs waiting.");
+//   let took = m.Histogram("job_duration_seconds", "Time per job.");
+//
+//   jobs.Inc({ result: "ok" });
+//   queue.Set(12);
+//   took.Observe(0.42);
+//
+//   // HttpServer: a /metrics route, and request metrics from the access log
+//   srv.Get("/metrics", m.Handler());
+//   srv.OnAccess(m.HttpObserver());
+//   // Router: the same route
+//   app.Get("/metrics", fn(req) {
+//       return { status: 200, body: m.Expose(), headers: { "Content-Type": Metrics.ContentType() } };
+//   });
+//
+// Metrics (one registry per instance):
+//   Counter(name, help, labelNames?)          -> a counter: only goes up
+//   Gauge(name, help, labelNames?)            -> a gauge: goes up and down
+//   Histogram(name, help, labelNames?, buckets?) -> a histogram
+//       buckets: ascending upper bounds, default Metrics.DefaultBuckets()
+//       (5 ms to 10 s, for latencies in seconds); +Inf is always added
+//   Expose() -> string           every metric, in registration order
+//   Handler() -> fn(req, res)    an HttpServer handler that answers Expose()
+//   HttpObserver() -> fn(entry)  for HttpServer/Router OnAccess: counts
+//       http_requests_total{method, code} and times
+//       http_request_duration_seconds{method}. A method outside the standard
+//       ones counts as "other", so a client cannot grow the label set.
+//       To log as well, call both: srv.OnAccess(fn(e) { observe(e); log(e); })
+//   Metrics.ContentType()        the exposition Content-Type
+//   Metrics.DefaultBuckets()     [0.005, 0.01, ... 10]
+//
+// Updating (labels is an object naming every label the metric declares, and
+// is left out for a metric without labels):
+//   Counter:   Inc(labels?)  Add(value, labels?)     value >= 0
+//   Gauge:     Set(value, labels?)  Inc(labels?)  Dec(labels?)  Add(value, labels?)
+//   Histogram: Observe(value, labels?)
+//   Value(labels?) -> the current value (for a histogram: { count, sum })
+//
+// A name must match [a-zA-Z_:][a-zA-Z0-9_:]*, a label name [a-zA-Z_][a-zA-Z0-9_]*
+// without a leading "__", and a histogram cannot have a label "le". A bad name,
+// a name registered twice, a missing or unknown label, a negative counter
+// increment and a non-number value raise Exception.InvalidArguments - each is
+// a mistake in the program, not in its input. Label values may be any string.
+//
+// Every distinct set of label values is a series kept for the life of the
+// process, so label values must come from a small, fixed set - a status code,
+// a route pattern - never from a raw path, a user id or anything a client
+// chooses freely.
+//
+// Not covered: summaries with quantiles (a histogram serves the same need and
+// aggregates across instances), exemplars, the OpenMetrics format, and push
+// to a Pushgateway (Http.Post of Expose() to it is all that takes).
+
+const _CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8";
+const _DEFAULT_BUCKETS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
+const _HTTP_METHODS = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "QUERY", "TRACE", "CONNECT"];
+
+fn _bad(msg: string) { throw(Exception.InvalidArguments, "Metrics: " + msg); }
+
+fn _num(v): float {
+    if (!Type.IsInt(v) && !Type.IsFloat(v)) { _bad("a value must be a number, got " + Type.Name(v)); }
+    return float(v);
+}
+
+// Go's float syntax, which is what the exposition format expects.
+fn _fmt(v: float): string {
+    if (Math.IsNaN(v)) { return "NaN"; }
+    if (!Math.IsFinite(v)) { return (v > 0.0) ? "+Inf" : "-Inf"; }
+    return str(v);
+}
+
+fn _escape(s: string, quote: bool): string {
+    var r = String.Replace(String.Replace(s, "\\", "\\\\"), "\n", "\\n");
+    return quote ? String.Replace(r, "\"", "\\\"") : r;
+}
+
+class Metric {
+    let Name: string = "";
+    let Help: string = "";
+    let Kind: string = "";
+    let _labels = [];          // declared label names
+    let _series = {};          // key -> { text, value } or { text, counts, sum, count }
+    let _bounds = nil;         // a histogram's upper bounds, +Inf last
+
+    fn Constructor(kind: string, name: string, help: string, labels, bounds) {
+        this.Kind = kind;
+        this.Name = name;
+        this.Help = help;
+        this._labels = labels;
+        this._series = {};
+        this._bounds = bounds;
+        if (len(labels) == 0) { this._get(nil); }    // shown as 0 before the first update
+    }
+
+    // The series for these label values, made on first use.
+    fn _get(labels) {
+        var key = "";
+        var text = "";
+        if (len(this._labels) > 0) {
+            if (labels == nil || !Type.IsObject(labels)) { _bad(this.Name + " needs labels " + String.Join(this._labels, ", ")); }
+            if (len(labels) != len(this._labels)) { _bad(this.Name + " takes labels " + String.Join(this._labels, ", ")); }
+            let parts = [];
+            foreach (n in this._labels) {
+                let v = Object.TryGet(labels, n, nil);
+                if (v == nil) { _bad(this.Name + " is missing label " + n); }
+                Array.Append(parts, n + "=\"" + _escape(Convert.ToString(v), true) + "\"");
+            }
+            text = String.Join(parts, ",");
+            key = text;
+        } else if (labels != nil) {
+            _bad(this.Name + " has no labels");
+        }
+        let s = Object.TryGet(this._series, key, nil);
+        if (s != nil) { return s; }
+        let made = (this._bounds == nil) ? { text: text, value: 0.0 }
+                 : { text: text, counts: Array.Create(len(this._bounds), Type.Int), sum: 0.0, count: 0 };
+        this._series[key] = made;
+        return made;
+    }
+
+    fn Value(labels?) {
+        let s = this._get(labels);
+        return (this._bounds == nil) ? s.value : { count: s.count, sum: s.sum };
+    }
+
+    fn _render(out) {
+        Array.Append(out, "# HELP " + this.Name + " " + _escape(this.Help, false));
+        Array.Append(out, "# TYPE " + this.Name + " " + this.Kind);
+        foreach (s, _k in this._series) {
+            if (this._bounds == nil) {
+                Array.Append(out, this.Name + ((s.text == "") ? "" : "{" + s.text + "}") + " " + _fmt(s.value));
+                continue;
+            }
+            let sep = (s.text == "") ? "" : s.text + ",";
+            var cum = 0;
+            iter (i from 0 to len(this._bounds)) {
+                cum += s.counts[i];
+                Array.Append(out, this.Name + "_bucket{" + sep + "le=\"" + _fmt(this._bounds[i]) + "\"} " + str(cum));
+            }
+            let lbl = (s.text == "") ? "" : "{" + s.text + "}";
+            Array.Append(out, this.Name + "_sum" + lbl + " " + _fmt(s.sum));
+            Array.Append(out, this.Name + "_count" + lbl + " " + str(s.count));
+        }
+    }
+}
+
+// The kinds carry a leading underscore: inside Metrics.Counter, `new Counter()`
+// would name the method, not the class.
+class _Counter : Metric {
+    fn Inc(labels?) { this.Add(1, labels); }
+    fn Add(value, labels?) {
+        let v = _num(value);
+        if (v < 0.0) { _bad(this.Name + " is a counter: it cannot go down"); }
+        let s = this._get(labels);
+        s.value = s.value + v;
+    }
+}
+
+class _Gauge : Metric {
+    fn Set(value, labels?) { let v = _num(value); this._get(labels).value = v; }
+    fn Add(value, labels?) { let v = _num(value); let s = this._get(labels); s.value = s.value + v; }
+    fn Inc(labels?) { this.Add(1, labels); }
+    fn Dec(labels?) { this.Add(-1, labels); }
+}
+
+class _Histogram : Metric {
+    fn Observe(value, labels?) {
+        let v = _num(value);
+        let s = this._get(labels);
+        var i = 0;
+        while (v > this._bounds[i]) { i += 1; }      // the last bound is +Inf, so this ends
+        s.counts[i] = s.counts[i] + 1;
+        s.sum = s.sum + v;
+        s.count = s.count + 1;
+    }
+}
+
+class Metrics {
+    let _all = [];
+    let _names = {};
+    let _http = nil;           // [requests, duration], made by the first HttpObserver
+
+    fn static ContentType(): string { return _CONTENT_TYPE; }
+    fn static DefaultBuckets() { return Array.Slice(_DEFAULT_BUCKETS, 0, len(_DEFAULT_BUCKETS)); }
+
+    fn Constructor() {
+        this._all = [];
+        this._names = {};
+    }
+
+    fn _labelNames(name: string, labels, histogram: bool) {
+        let ls = labels ?? [];
+        if (!Type.IsArray(ls)) { _bad(name + ": label names must be an array"); }
+        let seen = {};
+        foreach (l in ls) {
+            if (!Type.IsString(l) || !Regex.IsMatch(l, "^[a-zA-Z_][a-zA-Z0-9_]*$") || String.StartsWith(l, "__")) {
+                _bad(name + ": not a valid label name: " + str(l));
+            }
+            if (histogram && l == "le") { _bad(name + ": a histogram cannot have a label le"); }
+            if (l in seen) { _bad(name + ": label " + l + " is named twice"); }
+            seen[l] = true;
+        }
+        return Array.Slice(ls, 0, len(ls));
+    }
+
+    fn _add(m) {
+        Array.Append(this._all, m);
+        this._names[m.Name] = true;
+        return m;
+    }
+
+    fn _check(name, help) {
+        if (!Type.IsString(name) || !Regex.IsMatch(name, "^[a-zA-Z_:][a-zA-Z0-9_:]*$")) { _bad("not a valid metric name: " + str(name)); }
+        if (name in this._names) { _bad(name + " is registered already"); }
+        if (!Type.IsString(help)) { _bad(name + ": help must be a string"); }
+    }
+
+    fn Counter(name, help, labels?) {
+        this._check(name, help);
+        return this._add(new _Counter("counter", name, help, this._labelNames(name, labels, false), nil));
+    }
+
+    fn Gauge(name, help, labels?) {
+        this._check(name, help);
+        return this._add(new _Gauge("gauge", name, help, this._labelNames(name, labels, false), nil));
+    }
+
+    fn Histogram(name, help, labels?, buckets?) {
+        this._check(name, help);
+        let b = buckets ?? _DEFAULT_BUCKETS;
+        if (!Type.IsArray(b) || len(b) == 0) { _bad(name + ": buckets must be a non-empty array"); }
+        let bounds = [];
+        foreach (x in b) {
+            let v = _num(x);
+            if (len(bounds) > 0 && v <= bounds[len(bounds) - 1]) { _bad(name + ": buckets must be ascending"); }
+            if (Math.IsFinite(v)) { Array.Append(bounds, v); }
+        }
+        Array.Append(bounds, Math.Infinity);
+        return this._add(new _Histogram("histogram", name, help, this._labelNames(name, labels, true), bounds));
+    }
+
+    fn Expose(): string {
+        let out = [];
+        foreach (m in this._all) { m._render(out); }
+        return String.Join(out, "\n") + "\n";
+    }
+
+    fn Handler() {
+        let self = this;
+        return fn(_req, res) { res.Bytes(Buffer.FromString(self.Expose()), _CONTENT_TYPE, 200); };
+    }
+
+    fn HttpObserver() {
+        if (this._http == nil) {
+            this._http = [this.Counter("http_requests_total", "HTTP requests answered, by method and status code.", ["method", "code"]),
+                          this.Histogram("http_request_duration_seconds", "Time from request to response, in seconds.", ["method"])];
+        }
+        let requests = this._http[0];
+        let duration = this._http[1];
+        return fn(e) {
+            let m = String.ToUpper(Convert.ToString(Object.TryGet(e, "method", "")));
+            let method = Array.Contains(_HTTP_METHODS, m) ? m : "other";
+            requests.Inc({ method: method, code: str(Object.TryGet(e, "status", 0)) });
+            duration.Observe(float(Object.TryGet(e, "durationMs", 0)) / 1000.0, { method: method });
+        };
+    }
+}
+
+export { Metrics };
