@@ -76,7 +76,7 @@ flarisvm ./tests/test_sqlite.fls --unsafe
 
 ## The libraries
 
-67 libraries, all pure Flaris unless noted:
+69 libraries, all pure Flaris unless noted:
 
 **Data & formats** — `CSV`, `XML`, `BinaryIO`, `BitConverter`, `Config`,
 `Template`, `Lexer`, `Protobuf` (proto3 wire codec and `.proto` reader)
@@ -94,7 +94,11 @@ flarisvm ./tests/test_sqlite.fls --unsafe
 `Metrics` (Prometheus counters, gauges and histograms, served at `/metrics`)
 
 **Security** — `CryptoKit` (HKDF, PBKDF2, TOTP/HOTP, Argon2id password hashing,
-sealed blobs, streaming MD5/SHA-1/SHA-256/SHA-384/SHA-512/SHA-3/Keccak-256/SHAKE)
+sealed blobs, streaming MD5/SHA-1/SHA-256/SHA-384/SHA-512/SHA-3/Keccak-256/SHAKE),
+`OAuth` (OAuth 2.0 and OpenID Connect client: discovery, authorization code
+with PKCE, client credentials, refresh, ID token validation), `X509`
+(certificates and chains to trusted roots, host names, PEM, and RSA, RSA-PSS,
+ECDSA P-256/P-384 and Ed25519 signature verification)
 
 **Data stores** — `SQLite`, `Postgres`, `Redis` (through FFI), and `PgWire`
 and `Resp`, pure-Flaris PostgreSQL and Redis clients that speak the wire

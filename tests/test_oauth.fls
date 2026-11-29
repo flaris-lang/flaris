@@ -1,0 +1,396 @@
+// test_oauth.fls - the OAuth library against a fake identity provider in this
+// process, and, when OAUTH_TEST_KEYCLOAK is set, against a real Keycloak.
+//
+// The fake provider hands out ID tokens that tests/make_oauth_fixtures.mjs
+// signed (RS256/ES256: Flaris cannot sign those), so the client runs on the
+// fixtures' fixed clock and is given the fake's endpoints with the fixtures'
+// issuer. Discovery is tested on its own against the fake's live URL.
+//
+// Live part (realm in tests/oauth/keycloak-realm.json):
+//   docker run -d --name flaris-kc -p 127.0.0.1:18080:8080 \
+//     -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
+//     -v $PWD/tests/oauth/keycloak-realm.json:/opt/keycloak/data/import/realm.json:ro \
+//     quay.io/keycloak/keycloak:26.4 start-dev --import-realm
+//   OAUTH_TEST_KEYCLOAK=http://127.0.0.1:18080 flarisvm --libs=./libs tests/test_oauth.fls
+
+import { OAuth } from library("OAuth", "1.0");
+import { Router, Response } from library("Router", "1.0");
+import { Http, CookieJar } from library("Http", "1.0");
+import { HttpUtil } from library("HttpUtil", "1.0");
+import { Util } from library("Util", "1.0");
+
+global passed = 0;
+global failed = 0;
+
+fn check(cond, label: string) {
+    if (cond) { passed += 1; } else { failed += 1; Console.WriteLine("FAIL: " + label); }
+}
+
+fn raises(f): bool {
+    try { f(); } catch (_e) { return true; }
+    return false;
+}
+
+// --- the fake provider -------------------------------------------------------
+
+global _fx = nil;           // tests/oauth/fixtures.json
+global _base = "";
+global _now = 0;            // the client's clock
+global _mode = "";          // how the token endpoint misbehaves
+global _idToken = nil;      // the id_token the code grant returns
+global _challenge = nil;    // when set, the code grant checks PKCE against it
+global _rotated = false;    // the key set includes k2
+global _tokenCalls = 0;
+global _jwksFetches = 0;
+global _lastForm = nil;
+global _lastAuth = nil;
+global _discovery = nil;    // what /.well-known/openid-configuration returns
+
+fn tokenEndpoint(req) {
+    _tokenCalls += 1;
+    let f = req.form ?? {};
+    _lastForm = f;
+    _lastAuth = Object.TryGet(req.headers ?? {}, "authorization", nil);
+    if (_mode == "error") return Response.Json({ error: "invalid_grant", error_description: "Code expired" }, 400);
+    if (_mode == "html500") return { status: 500, body: "<h1>oops</h1>", headers: { "Content-Type": "text/html" } };
+    if (_mode == "garbage") return Response.Text("not json", 200);
+    if (_mode == "noToken") return Response.Json({ token_type: "Bearer" }, 200);
+    let g = Object.TryGet(f, "grant_type", "");
+    if (g == "authorization_code") {
+        if (Object.TryGet(f, "code", "") != "c-123") return Response.Json({ error: "invalid_grant" }, 400);
+        if (_challenge != nil && Util.Base64UrlEncode(Hash.Sha256(Object.TryGet(f, "code_verifier", ""), true)) != _challenge) {
+            return Response.Json({ error: "invalid_grant", error_description: "PKCE verification failed" }, 400);
+        }
+        let r = { access_token: "at-1", token_type: "Bearer", expires_in: 300, refresh_token: "rt-1" };
+        if (_idToken != nil) { r.id_token = _idToken; }
+        return Response.Json(r, 200);
+    }
+    if (g == "refresh_token") {
+        let r = { access_token: "at-2", token_type: "Bearer", expires_in: 300, id_token: _fx.tokens.refresh };
+        if (_mode == "rotate") { r.refresh_token = "rt-2"; }
+        return Response.Json(r, 200);
+    }
+    if (g == "client_credentials") {
+        let r = { access_token: "cc-" + str(_tokenCalls), token_type: "Bearer" };
+        if (_mode == "stringExpiry") { r.expires_in = "3600"; }
+        else if (_mode != "noExpiry") { r.expires_in = 3600; }
+        return Response.Json(r, 200);
+    }
+    return Response.Json({ error: "unsupported_grant_type" }, 400);
+}
+
+fn startFake() {
+    let app = new Router();
+    app.Get("/.well-known/openid-configuration", fn(_req) { return Response.Json(_discovery, 200); });
+    app.Get("/jwks", fn(_req) {
+        _jwksFetches += 1;
+        return Response.Json(_rotated ? _fx.jwksRotated : _fx.jwks, 200);
+    });
+    app.Post("/token", fn(req) { return tokenEndpoint(req); });
+    app.Get("/userinfo", fn(req) {
+        if (Object.TryGet(req.headers ?? {}, "authorization", "") != "Bearer at-1") {
+            return Response.Json({ error: "invalid_token", error_description: "who are you" }, 401);
+        }
+        return Response.Json({ sub: "user-42", email: "ada@example.test" }, 200);
+    });
+    Fiber.Run(fn() { app.Listen(0, { host: "127.0.0.1" }); });
+    var waited = 0;
+    while (app.Port() == 0 && waited < 2000) { Fiber.Sleep(5); waited += 5; }
+    _base = "http://127.0.0.1:" + str(app.Port());
+    return app;
+}
+
+// A client for the fixture tokens: the fake's endpoints, the fixtures' issuer.
+fn fixtureClient(extra) {
+    let o = { issuer: _fx.iss, clientId: _fx.client, clientSecret: "p@ss word:+&=/",
+              authorizationEndpoint: _base + "/auth", tokenEndpoint: _base + "/token",
+              jwksUri: _base + "/jwks", userinfoEndpoint: _base + "/userinfo",
+              redirectUri: "http://127.0.0.1/cb", clock: fn() { return _now; } };
+    if (extra != nil) { foreach (v, k in extra) { o[k] = v; } }
+    return new OAuth(o);
+}
+
+// The callback a provider would send for a start object with state "s1".
+fn redeem(client, idToken, nonce) {
+    _idToken = idToken;
+    return client.Callback("?code=c-123&state=s1", { state: "s1", nonce: nonce, verifier: "v" });
+}
+
+fn basicCreds(h) {
+    if (!Type.IsString(h) || !String.StartsWith(h, "Basic ")) return nil;
+    let pair = Util.Base64DecodeString(String.Substr(h, 6));
+    let at = String.IndexOf(pair, ":");
+    return [HttpUtil.UrlDecode(String.Left(pair, at)), HttpUtil.UrlDecode(String.Substr(pair, at + 1))];
+}
+
+// --- tests -------------------------------------------------------------------
+
+fn testConstruction() {
+    check(raises(fn() { new OAuth({}); }), "no clientId raises");
+    check(raises(fn() { new OAuth({ clientId: "a", clientAuth: "magic", clientSecret: "s" }); }), "an unknown clientAuth raises");
+    check(raises(fn() { new OAuth({ clientId: "a", clientAuth: "basic" }); }), "basic without a secret raises");
+    check(!raises(fn() { new OAuth({ clientId: "a" }); }), "a public client needs only a clientId");
+    let none = new OAuth({ clientId: "a" });
+    let r = none.Authorize();
+    check(!r.ok && r.error == "not_configured", "no issuer and no endpoints is not_configured");
+}
+
+fn testAuthorize() {
+    // RFC 7636 appendix B, through the same primitives the library uses.
+    check(Util.Base64UrlEncode(Hash.Sha256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", true))
+          == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "PKCE S256 matches RFC 7636 appendix B");
+    let c = fixtureClient({ scope: "openid email" });
+    let a = c.Authorize({ params: { prompt: "login", ignored: nil } });
+    check(a.ok && String.StartsWith(a.url, _base + "/auth?"), "Authorize builds a URL on the authorization endpoint");
+    let q = HttpUtil.ParseQuery(String.Substr(a.url, String.IndexOf(a.url, "?") + 1));
+    check(q.response_type == "code" && q.client_id == _fx.client && q.redirect_uri == "http://127.0.0.1/cb", "response_type, client_id, redirect_uri");
+    check(q.scope == "openid email" && q.prompt == "login" && Object.TryGet(q, "ignored", nil) == nil, "scope and extra params, nil ones left out");
+    check(q.state == a.state && q.nonce == a.nonce && len(a.state) == 43 && a.state != a.nonce, "state and nonce are fresh 256-bit values");
+    check(q.code_challenge_method == "S256" && q.code_challenge == Util.Base64UrlEncode(Hash.Sha256(a.verifier, true)), "the challenge is S256 of the verifier");
+    check(a.state != c.Authorize().state, "every Authorize makes a new state");
+    let plain = fixtureClient({ scope: "email", authorizationEndpoint: _base + "/auth?tenant=x" });
+    let b = plain.Authorize();
+    check(b.nonce == nil && !String.Contains(b.url, "nonce=") && String.Contains(b.url, "/auth?tenant=x&"), "no nonce without openid; an endpoint's own query is kept");
+}
+
+fn testCallback() {
+    let c = fixtureClient(nil);
+    _now = _fx.now;
+    let bad = fn(r, code: string) { return !r.ok && r.error == code; };
+    check(bad(c.Callback("?code=c-123&state=other", { state: "s1" }), "invalid_state"), "a foreign state is refused");
+    check(bad(c.Callback("?code=c-123", { state: "s1" }), "invalid_state"), "a missing state is refused");
+    check(bad(c.Callback("?code=c-123&state=s1", nil), "invalid_state"), "no start object is refused");
+    let denied = c.Callback("https://app/cb?error=access_denied&error_description=User+said+no&state=s1", { state: "s1" });
+    check(bad(denied, "access_denied") && denied.description == "User said no", "a provider error comes back with its description");
+    check(bad(c.Callback({ state: "s1" }, { state: "s1" }), "missing_code"), "no code is missing_code");
+    check(bad(c.Callback("?code=c-123&state=s1&iss=https%3A%2F%2Fevil.example", { state: "s1" }), "invalid_iss"), "a callback naming another issuer is refused (RFC 9207)");
+
+    // PKCE: the fake checks the verifier against the challenge it was sent.
+    let a = fixtureClient({ scope: "email" }).Authorize();
+    _challenge = HttpUtil.ParseQuery(String.Substr(a.url, String.IndexOf(a.url, "?") + 1)).code_challenge;
+    let cq = { code: "c-123", state: a.state };
+    let ok = fixtureClient({ scope: "email" }).Callback(cq, a);
+    check(ok.ok && ok.accessToken == "at-1" && ok.refreshToken == "rt-1" && ok.expiresAt == _now + 300 && ok.claims == nil, "a code redeems with the PKCE verifier");
+    check(_lastForm.redirect_uri == "http://127.0.0.1/cb" && _lastForm.grant_type == "authorization_code", "the code grant sends redirect_uri");
+    let tampered = { state: a.state, nonce: nil, verifier: a.verifier + "x" };
+    check(bad(fixtureClient({ scope: "email" }).Callback(cq, tampered), "invalid_grant"), "a wrong verifier is refused by the provider");
+    _challenge = nil;
+    check(bad(redeem(c, nil, _fx.nonce), "invalid_id_token"), "openid without an ID token in the answer is refused");
+}
+
+fn testIdTokens() {
+    let c = fixtureClient(nil);
+    _now = _fx.now;
+    _rotated = false;
+    let t = _fx.tokens;
+    let good = redeem(c, t.good, _fx.nonce);
+    check(good.ok && good.claims.sub == "user-42" && good.claims.name == "Ada", "a good RS256 ID token validates and its claims come back");
+    check(redeem(c, t.goodEs256, _fx.nonce).ok, "a good ES256 ID token validates");
+    check(redeem(c, t.multiAudAzp, _fx.nonce).ok, "several audiences with azp = this client validate");
+    foreach (name in ["wrongAud", "wrongIss", "expired", "noExp", "noIat", "noSub", "wrongNonce", "noNonce",
+                      "multiAudNoAzp", "azpOther", "badSig", "algNone", "hsConfusion"]) {
+        let r = redeem(c, t[name], _fx.nonce);
+        check(!r.ok && r.error == "invalid_id_token" && r.accessToken == nil, "ID token " + name + " is refused");
+    }
+    let within = fixtureClient({ clock: fn() { return _fx.now + 3500 + 59; } });
+    check(redeem(within, t.good, _fx.nonce).ok, "exp may be up to leeway seconds past");
+    check(!redeem(fixtureClient({ clock: fn() { return _fx.now + 3500 + 61; }, leeway: 0 }), t.good, _fx.nonce).ok, "leeway 0 is exact");
+
+    // Key rotation: an unknown kid fetches the key set again, at most once a minute.
+    let before = _jwksFetches;
+    check(!redeem(c, t.rotated, _fx.nonce).ok && _jwksFetches == before, "a new kid within a minute of the last fetch is not fetched again");
+    _rotated = true;
+    _now = _fx.now + 61;
+    check(redeem(c, t.rotated, _fx.nonce).ok && _jwksFetches == before + 1, "after a minute a new kid fetches the rotated set");
+    check(!redeem(c, t.unknownKid, _fx.nonce).ok && _jwksFetches == before + 1, "a kid nobody publishes does not fetch again at once");
+    check(redeem(c, t.good, _fx.nonce).ok && _jwksFetches == before + 1, "known kids use the cached set");
+    _rotated = false;
+}
+
+fn testRefreshAndErrors() {
+    _now = _fx.now;
+    let c = fixtureClient(nil);
+    let r = c.Refresh("rt-1");
+    check(r.ok && r.accessToken == "at-2" && r.refreshToken == "rt-1" && r.claims.sub == "user-42", "Refresh validates the new ID token and keeps the refresh token");
+    check(_lastForm.grant_type == "refresh_token" && _lastForm.refresh_token == "rt-1", "the refresh grant sends the token");
+    _mode = "rotate";
+    check(c.Refresh("rt-1").refreshToken == "rt-2", "a rotated refresh token replaces the old one");
+    _mode = "error";
+    let e = c.Refresh("rt-1");
+    check(!e.ok && e.error == "invalid_grant" && e.description == "Code expired" && e.status == 400, "an OAuth error carries code, description and status");
+    _mode = "html500";
+    let h = c.Refresh("rt-1");
+    check(!h.ok && h.error == "http_error" && h.status == 500, "a non-JSON error page is http_error");
+    _mode = "garbage";
+    check(c.Refresh("rt-1").error == "invalid_response", "a 200 that is not JSON is invalid_response");
+    _mode = "noToken";
+    check(c.Refresh("rt-1").error == "invalid_response", "a 200 without access_token is invalid_response");
+    _mode = "";
+    check(c.Refresh("").error == "invalid_request", "an empty refresh token is not sent");
+    let gone = fixtureClient({ tokenEndpoint: "http://127.0.0.1:1/token", timeoutMs: 2000 });
+    check(gone.Refresh("rt-1").error == "network_error", "no server is network_error");
+    let clear = fixtureClient({ tokenEndpoint: "http://idp.example.com/token" });
+    check(clear.Refresh("rt-1").error == "insecure_endpoint", "a plain-http endpoint off this machine is refused");
+    check(fixtureClient({ tokenEndpoint: "http://localhost:1/token", timeoutMs: 2000 }).Refresh("rt-1").error == "network_error", "http to localhost is allowed");
+}
+
+fn testClientAuth() {
+    _now = _fx.now;
+    let c = fixtureClient(nil);
+    let t = c.ClientCredentials({ scope: "orders.read", params: { audience: "api" } });
+    let creds = basicCreds(_lastAuth);
+    check(t.ok && creds != nil && creds[0] == _fx.client && creds[1] == "p@ss word:+&=/", "basic: id and secret form-encoded in the header (RFC 6749 2.3.1)");
+    check(String.Contains(Util.Base64DecodeString(String.Substr(_lastAuth, 6)), "p%40ss+word%3A%2B%26%3D%2F"), "basic: the secret's specials are encoded on the wire");
+    check(_lastForm.scope == "orders.read" && _lastForm.audience == "api" && Object.TryGet(_lastForm, "client_secret", nil) == nil, "basic: scope and params in the form, no secret");
+    fixtureClient({ clientAuth: "post" }).ClientCredentials();
+    check(_lastAuth == nil && _lastForm.client_id == _fx.client && _lastForm.client_secret == "p@ss word:+&=/", "post: id and secret in the form");
+    fixtureClient({ clientSecret: nil, clientAuth: nil }).ClientCredentials();
+    check(_lastAuth == nil && _lastForm.client_id == _fx.client && Object.TryGet(_lastForm, "client_secret", nil) == nil, "none: only the client id");
+
+    // Token(): cached per scope until 60 s before it expires.
+    let calls = _tokenCalls;
+    let a = c.Token({ scope: "x" });
+    let b = c.Token({ scope: "x" });
+    check(a.ok && a.accessToken == b.accessToken && _tokenCalls == calls + 1, "Token is cached");
+    c.Token({ scope: "y" });
+    check(_tokenCalls == calls + 2, "another scope is its own cache entry");
+    _now = _fx.now + 3600 - 59;
+    check(c.Token({ scope: "x" }).accessToken != a.accessToken && _tokenCalls == calls + 3, "a token within 60 s of expiry is renewed");
+    _mode = "stringExpiry";
+    check(c.ClientCredentials().expiresAt == _now + 3600, "expires_in as a string is understood");
+    _mode = "noExpiry";
+    let n = _tokenCalls;
+    c.Token({ scope: "z" });
+    c.Token({ scope: "z" });
+    check(_tokenCalls == n + 2, "a token without expires_in is not cached");
+    _mode = "error";
+    check(!c.Token({ scope: "w" }).ok, "a failed Token is not cached");
+    _mode = "";
+    check(c.Token({ scope: "w" }).ok, "and the next call tries again");
+}
+
+fn testUserInfoAndDiscovery() {
+    let c = fixtureClient(nil);
+    let u = c.UserInfo("at-1");
+    check(u.ok && u.claims.sub == "user-42" && u.claims.email == "ada@example.test", "UserInfo sends the bearer token");
+    let no = c.UserInfo("nope");
+    check(!no.ok && no.error == "invalid_token" && no.status == 401, "UserInfo refusal carries the error");
+
+    _discovery = { issuer: _base, authorization_endpoint: _base + "/auth", token_endpoint: _base + "/token",
+                   jwks_uri: _base + "/jwks", authorization_response_iss_parameter_supported: true };
+    let d = new OAuth({ issuer: _base, clientId: "a", redirectUri: "http://127.0.0.1/cb", scope: "email" });
+    let m = d.Metadata();
+    check(m.ok && m.metadata.token_endpoint == _base + "/token", "discovery reads the endpoints");
+    _idToken = nil;
+    let start = d.Authorize();
+    check(start.ok && String.StartsWith(start.url, _base + "/auth?"), "Authorize uses the discovered endpoint");
+    check(d.Callback({ code: "c-123", state: start.state }, start).error == "invalid_iss", "a provider promising iss must send it");
+    let viaIss = d.Callback({ code: "c-123", state: start.state, iss: _base }, start);
+    check(viaIss.ok && viaIss.accessToken == "at-1", "with the right iss the code redeems");
+    let other = new OAuth({ issuer: _base + "/other", clientId: "a" });
+    check(other.Metadata().error == "discovery_failed", "a discovery document naming another issuer is refused");
+    _discovery = { issuer: _base, token_endpoint: "http://idp.example.com/token" };
+    check(new OAuth({ issuer: _base, clientId: "a" }).Metadata().error == "insecure_endpoint", "a discovered plain-http endpoint is refused");
+    check(new OAuth({ issuer: _base, clientId: "a", allowHttp: true }).Metadata().ok, "allowHttp accepts it");
+    check(new OAuth({ issuer: "http://idp.example.com", clientId: "a" }).Metadata().error == "insecure_endpoint", "a plain-http issuer off this machine is refused");
+}
+
+// --- live: Keycloak --------------------------------------------------------------
+
+global _cbQuery = nil;
+
+// Logs alice in through Keycloak's login form; returns the callback's query.
+fn kcLogin(url: string) {
+    _cbQuery = nil;
+    let jar = new CookieJar();
+    let page = Fiber.Await(Http.RequestAsync("GET", url, nil, nil, jar.ApplyTo({}), { timeoutMs: 10000 }));
+    if (page == nil || page.status != 200) return nil;
+    jar.StoreFromResponse(page);
+    let m = Regex.Capture(page.body, "id=\"kc-form-login\"[^>]*action=\"([^\"]+)\"");
+    if (m == nil) return nil;
+    let action = String.Replace(m[1], "&amp;", "&");
+    let form = HttpUtil.EncodeQuery({ username: "alice", password: "alice-pw", credentialId: "" });
+    Fiber.Await(Http.RequestAsync("POST", action, form, "application/x-www-form-urlencoded", jar.ApplyTo({}), { timeoutMs: 10000 }));
+    return _cbQuery;
+}
+
+fn testKeycloak(kc: string) {
+    let cb = new Router();
+    cb.Get("/cb", fn(req) { _cbQuery = req.query; return Response.Text("signed in"); });
+    Fiber.Run(fn() { cb.Listen(0, { host: "127.0.0.1" }); });
+    var waited = 0;
+    while (cb.Port() == 0 && waited < 2000) { Fiber.Sleep(5); waited += 5; }
+    let redirect = "http://127.0.0.1:" + str(cb.Port()) + "/cb";
+    let issuer = kc + "/realms/flaris";
+
+    let web = new OAuth({ issuer: issuer, clientId: "flaris-web", clientSecret: "p@ss word:+&=/",
+                          redirectUri: redirect, scope: "openid profile email" });
+    let start = web.Authorize();
+    let q = kcLogin(start.url);
+    check(q != nil && q.iss == issuer, "Keycloak: the login redirects back with code, state and iss");
+    let t = web.Callback(q, start);
+    check(t.ok && t.claims.preferred_username == "alice" && t.claims.email == "alice@example.test", "Keycloak: the code redeems (Basic auth with a special-character secret) and the ID token validates");
+    let u = web.UserInfo(t.accessToken);
+    check(u.ok && u.claims.sub == t.claims.sub, "Keycloak: UserInfo answers for the same sub");
+    let r = web.Refresh(t.refreshToken);
+    check(r.ok && r.accessToken != t.accessToken && r.claims.sub == t.claims.sub, "Keycloak: Refresh gives a new token and a valid ID token");
+    // Last: Keycloak revokes every token of a code that is used twice (RFC 6749 4.1.2).
+    let replay = web.Callback(q, start);
+    check(!replay.ok && replay.error == "invalid_grant", "Keycloak: a used code is refused");
+    check(!web.Refresh(r.refreshToken).ok, "Keycloak: and the replay revoked the code's tokens");
+
+    let s2 = web.Authorize();
+    let q2 = kcLogin(s2.url);
+    let noIss = {};
+    foreach (v, k in q2 ?? {}) { if (k != "iss") { noIss[k] = v; } }
+    check(web.Callback(noIss, s2).error == "invalid_iss", "Keycloak: promises iss, so a callback without it is refused");
+    let s3 = web.Authorize();
+    let q3 = kcLogin(s3.url);
+    let wrongVerifier = { state: s3.state, nonce: s3.nonce, verifier: s3.verifier + "x" };
+    check(web.Callback(q3, wrongVerifier).error == "invalid_grant", "Keycloak: a wrong PKCE verifier is refused");
+
+    let cli = new OAuth({ issuer: issuer, clientId: "flaris-cli", redirectUri: redirect });
+    let s4 = cli.Authorize();
+    let t4 = cli.Callback(kcLogin(s4.url), s4);
+    check(t4.ok && t4.claims.preferred_username == "alice", "Keycloak: a public client logs in with PKCE alone");
+
+    let svc = new OAuth({ issuer: issuer, clientId: "flaris-svc", clientSecret: "svc-secret" });
+    let a = svc.Token();
+    let b = svc.Token();
+    check(a.ok && a.accessToken == b.accessToken && a.expiresAt > Time.Now(), "Keycloak: client credentials, cached");
+    let post = new OAuth({ issuer: issuer, clientId: "flaris-svc", clientSecret: "svc-secret", clientAuth: "post" });
+    check(post.ClientCredentials().ok, "Keycloak: client_secret_post works too");
+    let wrong = new OAuth({ issuer: issuer, clientId: "flaris-svc", clientSecret: "nope" }).ClientCredentials();
+    check(!wrong.ok && wrong.status == 401 && (wrong.error == "unauthorized_client" || wrong.error == "invalid_client"), "Keycloak: a wrong secret is refused");
+    cb.Stop(1000);
+}
+
+fn Main(): int {
+    _fx = Json.Parse(File.ReadText("tests/oauth/fixtures.json"));
+    let app = startFake();
+    testConstruction();
+    testAuthorize();
+    testCallback();
+    testIdTokens();
+    testRefreshAndErrors();
+    testClientAuth();
+    testUserInfoAndDiscovery();
+    app.Stop(1000);
+    let kc = Os.GetEnv("OAUTH_TEST_KEYCLOAK");
+    if (kc == nil || kc == "") {
+        Console.WriteLine("--- live Keycloak: skipped (OAUTH_TEST_KEYCLOAK not set)");
+    } else {
+        let u = HttpUtil.ParseUrl(kc);
+        let probe = Fiber.Await(Stream.ConnectAsync("tcp", u.host, u.port, 1000));
+        if (probe == nil) {
+            Console.WriteLine("--- live Keycloak: skipped (nothing listens at " + kc + ")");
+        } else {
+            Stream.Close(probe);
+            Console.WriteLine("--- live Keycloak at " + kc);
+            testKeycloak(kc);
+        }
+    }
+    Console.WriteLine("");
+    Console.WriteLine("Tests run: " + str(passed + failed) + ", failed: " + str(failed));
+    return (failed == 0) ? 0 : 1;
+}
