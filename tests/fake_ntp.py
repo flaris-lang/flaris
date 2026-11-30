@@ -14,6 +14,7 @@ import os
 import select
 import socket
 import sys
+import threading
 import time
 
 NTP_UNIX_OFFSET = 2208988800  # seconds between 1900-01-01 and 1970-01-01
@@ -26,17 +27,23 @@ def ntp_now():
     return secs, frac
 
 
+def exit_at_eof():
+    # Windows' select() takes sockets only, so a thread watches the stdin pipe.
+    while os.read(0, 4096):
+        pass
+    os._exit(0)
+
+
 def main():
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("127.0.0.1", 0))
     sock.setblocking(False)
     print(sock.getsockname()[1], flush=True)
 
-    watch = [sock] if os.isatty(0) else [sock, 0]
+    if not os.isatty(0):
+        threading.Thread(target=exit_at_eof, daemon=True).start()
     while True:
-        ready, _, _ = select.select(watch, [], [], 0.5)
-        if 0 in ready and not os.read(0, 4096):
-            break
+        ready, _, _ = select.select([sock], [], [], 0.5)
         if sock not in ready:
             continue
         try:

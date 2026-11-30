@@ -85,6 +85,8 @@ privileges, and `--allow-ffi` only narrows what the *script* around it may do.
 
 **Library fingerprinting.** When signature checks are on (default), `Ffi.Load` computes the SHA-256 of the library file on every load and compares it to the hash you provide. A mismatch raises `Exception.ChecksumError` and the library is not loaded. This prevents tampered or swapped libraries from being loaded silently.
 
+The fingerprint vouches for the load that maps the library. If the same file is already loaded by an earlier `Ffi.Load` that gave no fingerprint, a load with one raises `Exception.ChecksumError`: nothing checked the code already in memory. Pin a library everywhere it is loaded, or nowhere. A VM knows only its own loads - a host that loads a library itself, or runs several VMs, has to keep to the same rule.
+
 To get the hash of your compiled plugin:
 
 ```bash
@@ -103,15 +105,14 @@ Namespace: **`Ffi`** - requires `--allow-ffi` (or `--unsafe`, which implies it).
 
 | Function | Signature | Description |
 | ---------- | ----------- | ------------- |
-| **Load** | `Load(path:string, sha256:string\|nil, flags?:int) - pointer` | Load shared library at `path`. When `sha256` is a 64-character hex string the library's fingerprint is verified before loading; pass `nil` to skip the check. A digest that is not 64 hex characters is treated as a malformed pin and raises `Exception.ChecksumError` rather than loading unverified - as does a fingerprint mismatch, a plugin built for a newer FFI ABI (see _ABI version_), or a file that changed between hashing and loading. `--no-verify` skips the fingerprint check. `flags` may combine `Ffi.LAZY` (default), `Ffi.NOW` and `Ffi.GLOBAL`; ignored on Windows. Returns a library handle (`pointer`), or `nil` if the file cannot be loaded - call `Ffi.LastError()` for the reason. Libraries are cached - loading the same path twice returns the same handle - and stay loaded until the VM shuts down. |
+| **Load** | `Load(path:string, sha256:string\|nil, flags?:int) - pointer` | Load shared library at `path`. When `sha256` is a 64-character hex string the library's fingerprint is verified before loading; pass `nil` to skip the check. A digest that is not 64 hex characters is treated as a malformed pin and raises `Exception.ChecksumError` rather than loading unverified - as does a fingerprint mismatch, a plugin built for a newer FFI ABI (see _ABI version_), a file that changed between hashing and loading, or a library already loaded without the fingerprint. `--no-verify` skips the fingerprint check. `flags` may combine `Ffi.LAZY` (default), `Ffi.NOW` and `Ffi.GLOBAL`; ignored on Windows. Returns a library handle (`pointer`), or `nil` if the file cannot be loaded - call `Ffi.LastError()` for the reason. Libraries are cached - loading the same path twice, or the same fingerprint, returns the same handle - and stay loaded until the VM shuts down. |
 | **GetFunction** | `GetFunction(handle:pointer, name:string, signature?:string) - ffi_function` | Resolve a named symbol from a loaded library. Returns a callable FFI function, or `nil` if the symbol is not found or the signature is malformed. The optional `signature` takes the form `fn(arg1,arg2,...):returnType`, for example `fn(int,int):int` or `fn():nil`; argument count, argument types **and the return type** are then validated on every call. A return that does not match raises `Exception.TypeMismatch`; `nil` is always accepted, so a plugin can signal failure with `nil` whatever type it declares. Omit the signature to leave the call fully dynamic. |
 | **HasFunction** | `HasFunction(handle:pointer, name:string) - bool` | Returns `true` if the named symbol exists in the library. Does not allocate an object. Use to guard optional symbols before calling `GetFunction`. |
 | **SetCallback** | `SetCallback(handle:pointer, name:string, fn:function) - bool` | Register a Flaris function as a named callback for the library. The library must export `flaris_set_callback`. Registrations are scoped to `handle`, so two libraries may use the same name without colliding; a name is resolved against the library whose code is calling back. Re-registering the same name for the same library replaces the previous function. |
 | **RemoveCallback** | `RemoveCallback(handle:pointer, name:string) - bool` | Unregister a single named callback without unloading the library. Useful for one-shot callbacks. |
 | **GetVersion** | `GetVersion(handle:pointer) - int` | Returns the plugin version as `uint32` (`0xMMmmppbb`). Plugin must export `uint32_t flaris_version(void)`. Returns `0` if symbol not found. |
-| **Call** | `Call(handle:pointer, name:string, ...args) - any` | Resolve and call a named symbol in one step. Up to 4 extra arguments. Calls `dlsym` on every invocation - use `GetFunction` for hot paths. |
-| **CallAsync** | `CallAsync(fn:ffi_function, args:array) - any` | Run a **pure** FFI function on the I/O thread pool so the calling fiber parks instead of freezing the scheduler. Must be `await`ed; `args` is the argument array; a block argument is passed as its live memory, pinned until the call returns. See _Async calls_ below. |
-| **LastError** | `LastError() - string\|nil` | Text of the most recent `Load`/`GetFunction`/`Call` failure, or `nil` if the last one succeeded. Those three clear it on entry, so it always describes the most recent call - it does not linger errno-style. |
+| **CallAsync** | `CallAsync(fn:ffi_function, args:array) - any` | Run a **pure** FFI function on the I/O thread pool so the calling fiber parks instead of freezing the scheduler. Must be `await`ed; `args` is the argument array; a block argument is passed as its live memory, pinned until the call returns. A declared signature is checked before the fiber parks: a wrong argument count or type raises `Exception.InvalidArguments`. See _Async calls_ below. |
+| **LastError** | `LastError() - string\|nil` | Text of the most recent `Load`/`GetFunction` failure, or `nil` if the last one succeeded. Both clear it on entry, so it always describes the most recent call - it does not linger errno-style. |
 | **LAZY** / **NOW** / **GLOBAL** | `int` | `dlopen` flag constants for `Load`. `LAZY` (default) resolves symbols on first use; `NOW` resolves everything at load, turning a missing symbol into a failed `Load` instead of a crash on first call; `GLOBAL` exposes the library's symbols to libraries loaded afterwards. |
 
 All libraries still open at VM shutdown are automatically closed.
@@ -120,14 +121,14 @@ All libraries still open at VM shutdown are automatically closed.
 
 The first argument to `Ffi.Load` is resolved in this order:
 
-1. **As given** - an absolute or relative path that exists is loaded directly
-   (`Ffi.Load("./build/plugin.so", …)`).
+1. **As given** - an absolute or relative path that names a file is loaded directly
+   (`Ffi.Load("./build/plugin.so", …)`). A directory of that name is passed over.
 2. **Per-user FFI directory** - `~/.flaris/ffi` (POSIX) / `%USERPROFILE%\.flaris\ffi`
    (Windows), overridable with the `FLARIS_FFI` environment variable. A **bare
    name** (no path separator, no extension) is looked up here with the platform
    extension appended automatically, so `Ffi.Load("myplugin")` finds
-   `~/.flaris/ffi/myplugin.dylib` / `.so` / `.dll`. A given path that does not
-   exist also falls back to `<ffi-dir>/<basename>`.
+   `~/.flaris/ffi/myplugin.dylib` / `.so` / `.dll`. A given path that names no
+   file also falls back to `<ffi-dir>/<basename>`.
 3. **Working directory** - `<name>` with the platform extension appended.
 4. **System loader** - if nothing above matches, the name is handed to the OS
    loader, so a system SONAME such as `"libsqlite3.so"` still works.
@@ -220,25 +221,6 @@ uint32_t flaris_version(void) {
     return 0x01000001;  // 1.0.0.1
 }
 ```
-
-### One-off calls with Ffi.Call
-
-For infrequent calls, `Ffi.Call` resolves and invokes a symbol in one step without allocating an `ffi_function` object:
-
-```js
-// Single call - clean and allocation-free
-let result = Ffi.Call(lib, "ffi_add", 10, 32);
-```
-
-`Ffi.Call` calls `dlsym` on every invocation. For functions called repeatedly, use `GetFunction` to cache the symbol:
-
-```js
-// Hot path - resolve once, call many times
-let add = Ffi.GetFunction(lib, "ffi_add");
-foreach (x in data) { add(x); }
-```
-
-`Ffi.Call` accepts up to 4 arguments beyond the handle and name.
 
 ---
 
@@ -446,7 +428,7 @@ out.string.length = strlen("result text");
 return out;
 ```
 
-**String memory rule:** Strings you return must be heap-allocated with `malloc` (or `strdup`, or the `ffi_string`/`ffi_string_n` helpers). Ownership transfers to the VM on return: it either adopts the buffer as the string's storage or frees it. Never return a pointer to a stack buffer, a string literal, or argument memory - and never touch the buffer again after returning it. Set `string.length` accurately; the runtime uses it.
+**String memory rule:** Strings you return must be heap-allocated with `malloc` (or `strdup`, or the `ffi_string`/`ffi_string_n` helpers). Ownership transfers to the VM on return: it copies the bytes into its own heap and frees the buffer. Never return a pointer to a stack buffer, a string literal, or argument memory - and never touch the buffer again after returning it. Set `string.length` accurately; the runtime uses it.
 
 ---
 
@@ -498,7 +480,12 @@ gcc -shared -fPIC -g -o plugin.so plugin.c
 
 # Cross-compile for ARM (embedded)
 arm-linux-gnueabihf-gcc -shared -fPIC -o plugin.so plugin.c
+
+# Windows, MinGW (gcc or clang): every global function is exported
+gcc -shared -o plugin.so plugin.c
 ```
+
+With MSVC (`cl /LD`) a DLL exports only what is marked: put `FFI_EXPORT` in front of each function the script calls.
 
 The plugin does **not** need to link against FlarisVM or any VM library. Only `ffi_object.h` is needed at compile time.
 
@@ -540,7 +527,7 @@ Understanding memory ownership is critical to writing correct plugins.
 
 - Any `malloc`/`strdup` allocations made inside the plugin
 - The `string.data` of any `FFIVAL_STRING` you **return** - until the moment you
-  return it; ownership then transfers to the VM (which adopts or frees it)
+  return it; ownership then transfers to the VM (which copies it and frees it)
 
 ### VM automatically releases
 
@@ -925,7 +912,7 @@ A plugin can call a Flaris function at any point during its own execution. This 
 
 ### How it works
 
-The VM maintains a flat registry mapping callback names to Flaris functions. When `Ffi.SetCallback` is called, the VM registers the function and passes a single dispatcher pointer - `flaris_dispatch` - to the plugin. The plugin stores that pointer and calls it by name whenever it wants to invoke Flaris code.
+The VM maintains a registry mapping each library's callback names to Flaris functions. When `Ffi.SetCallback` is called, the VM registers the function and passes a single dispatcher pointer - `flaris_dispatch` - to the plugin. The plugin stores that pointer and calls it by name whenever it wants to invoke Flaris code.
 
 The call is **synchronous**: the plugin's C stack is suspended while the Flaris function executes, and the return value comes back as an `FfiObject`.
 
@@ -1030,7 +1017,7 @@ The argument types you pass to `g_dispatch` follow the same rules as regular FFI
 | Type | Overhead | Recommended for |
 |---|---|---|
 | `FFIVAL_INT`, `FFIVAL_FLOAT`, `FFIVAL_BOOL` | None | Status codes, counts, scalars |
-| `FFIVAL_BLOCK` | Zero-copy pointer | Binary buffers, audio, image data |
+| `FFIVAL_BLOCK` | One copy of the bytes | Binary buffers, audio, image data |
 | `FFIVAL_STRING` | One `strdup` | Event names, short messages |
 | `FFIVAL_ARRAY` | Deep malloc per element | Avoid in frequent callbacks |
 | `FFIVAL_OBJECT` | Deep malloc + key copies | Avoid in frequent callbacks |
@@ -1039,7 +1026,7 @@ For high-frequency callbacks (e.g. audio frames, sensor ticks), prefer `int`/`fl
 
 ### Ownership of callback args
 
-String data you pass into `g_dispatch` via `strdup` is consumed and freed by the VM - do not free it yourself after the call. Block memory is never freed by the VM (it is a pointer into VM-managed memory or your own buffer). Ints, floats, and bools require no cleanup.
+String data you pass into `g_dispatch` via `strdup` is consumed and freed by the VM - do not free it yourself after the call. A block you pass as an argument stays yours: the VM copies its bytes into a block of its own for the callback and never frees or keeps your pointer, so a static or reused buffer is fine - and what the callback writes to its block does not reach yours. A block inside an array or object you pass is handed over with that container, like its strings: it must be `malloc`'d, and the VM frees it. Ints, floats, and bools require no cleanup.
 
 ### Lifecycle
 
@@ -1082,9 +1069,14 @@ at any depth, is passed as its live memory and **pinned** for the duration of th
 call: it stays alive, and the calls that would grow or move it (`Buffer.Reserve`,
 `Buffer.Append`, `Buffer.ChangeToString`, ...) refuse until the worker is done. The plugin works on the
 live bytes, so the script must not expect a consistent view of the block while
-the call runs. A declared return type that does
-not match the plugin's result resolves to `nil`, the same failure signal the
-async `File.*` builtins use.
+the call runs. A block the function hands back as its result arrives as a copy;
+only a direct call returns the argument's own block.
+
+A declared signature holds here as on a direct call. The argument count and
+types are checked before the fiber parks, and a mismatch raises
+`Exception.InvalidArguments`. A declared return type that does not match the
+plugin's result resolves to `nil`, the same failure signal the async `File.*`
+builtins use.
 
 Off-thread is concurrency, not isolation: a crash in an offloaded call is still
 fatal to the process. Use this for functions that block, not to contain

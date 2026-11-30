@@ -1,14 +1,17 @@
 // sqlite_ffi.c - SQLite FFI plugin for Flaris
 //
 // Exposes 8 functions to the Flaris VM:
-//   sqlite_open(path: string)                            - int  (sqlite3* handle, 0 on error)
-//   sqlite_query(db: int, sql: string)                    - array<object> | { error: string }
-//   sqlite_query_params(db: int, sql: string, params: array) - array<object> | { error: string }
-//   sqlite_exec(db: int, sql: string)                     - int  (affected rows, -1 on error)
-//   sqlite_exec_params(db: int, sql: string, params: array) - int  (affected rows, -1 on error)
-//   sqlite_last_error(db: int)                            - string | nil  (last error message, nil if none)
-//   sqlite_last_insert_id(db: int)                        - int
-//   sqlite_close(db: int)                                 - bool
+//   sqlite_open(path: string)                            - ptr  (the database handle, nil on error)
+//   sqlite_query(db: ptr, sql: string)                    - array<object> | { error: string }
+//   sqlite_query_params(db: ptr, sql: string, params: array) - array<object> | { error: string }
+//   sqlite_exec(db: ptr, sql: string)                     - int  (affected rows, -1 on error)
+//   sqlite_exec_params(db: ptr, sql: string, params: array) - int  (affected rows, -1 on error)
+//   sqlite_last_error(db: ptr)                            - string | nil  (last error message, nil if none)
+//   sqlite_last_insert_id(db: ptr)                        - int
+//   sqlite_close(db: ptr)                                 - bool
+//
+// The handle is an opaque pointer the script can only hand back: a number is
+// not a database, and neither is another plugin's pointer (SQLITE_DB_TAG).
 //
 // Parameters bind nil, int, float, bool, string and block (as a BLOB);
 // BLOB cells come back as byte blocks.
@@ -80,8 +83,8 @@ static FfiObject make_string_copy(const char *s) {
     memcpy(copy, s, len + 1);
     return make_string_owned(copy, (uint32_t)len);
 }
-// A byte block the VM adopts. Never NULL memory, so an empty blob is an empty
-// block rather than nil.
+// A byte block handed to the VM, which copies it and frees this memory. Never
+// NULL memory, so an empty blob is an empty block rather than nil.
 static FfiObject make_block_copy(const void *data, int len) {
     size_t n = len > 0 ? (size_t)len : 0;
     void *mem = malloc(n ? n : 1);
@@ -225,36 +228,45 @@ static FfiObject sqlite_run_stmt(sqlite3 *db, sqlite3_stmt *stmt) {
     return t;
 }
 
+// ── The database handle ──────────────────────────────────────────────────────
+
+// Tag on every handle sqlite_open returns: tells a database from any other pointer.
+#define SQLITE_DB_TAG 0x53514C33u // "SQL3"
+
+// The database behind a handle argument; NULL for anything sqlite_open did not return.
+static sqlite3 *db_of(const FfiObject *arg) {
+    return FFI_PTR_IS(*arg, SQLITE_DB_TAG) ? (sqlite3 *)AS_POINTER(*arg) : NULL;
+}
+
 // ── Exported functions ───────────────────────────────────────────────────────
 
-// sqlite_open(path: string) - int
-// Opens (or creates) a SQLite database file. Returns handle or 0 on failure.
+// sqlite_open(path: string) - ptr
+// Opens (or creates) a SQLite database file. Returns its handle, or nil on failure.
 // Pass ":memory:" for an in-memory database.
 SQ_EXPORT FfiObject sqlite_open(FfiObject *args, int argc) {
     REQUIRE_ARGC(1);
     REQUIRE_TYPE(0, FFIVAL_STRING);
 
     const char *path = args[0].string.data;
-    if (!path) return make_int(0);
+    if (!path) return make_nil();
 
     sqlite3 *db = NULL;
     int rc = sqlite3_open(path, &db);
     if (rc != SQLITE_OK) {
         if (db) sqlite3_close(db);
-        return make_int(0);
+        return make_nil();
     }
 
     sqlite3_busy_timeout(db, 5000);  // 5 s busy timeout
-    return make_int((int64_t)(uintptr_t)db);
+    return ffi_pointer(db, SQLITE_DB_TAG);
 }
 
-// sqlite_query(db: int, sql: string) - array<object> | { error: string }
+// sqlite_query(db: ptr, sql: string) - array<object> | { error: string }
 SQ_EXPORT FfiObject sqlite_query(FfiObject *args, int argc) {
     REQUIRE_ARGC(2);
-    REQUIRE_TYPE(0, FFIVAL_INT);
     REQUIRE_TYPE(1, FFIVAL_STRING);
 
-    sqlite3 *db = (sqlite3 *)(uintptr_t)(uint64_t)args[0].ival;
+    sqlite3 *db = db_of(&args[0]);
     if (!db) return make_error("invalid db handle");
     const char *sql = args[1].string.data;
     if (!sql) return make_error("sql is nil");
@@ -266,14 +278,13 @@ SQ_EXPORT FfiObject sqlite_query(FfiObject *args, int argc) {
     return sqlite_run_stmt(db, stmt);
 }
 
-// sqlite_query_params(db: int, sql: string, params: array) - array<object> | { error: string }
+// sqlite_query_params(db: ptr, sql: string, params: array) - array<object> | { error: string }
 SQ_EXPORT FfiObject sqlite_query_params(FfiObject *args, int argc) {
     REQUIRE_ARGC(3);
-    REQUIRE_TYPE(0, FFIVAL_INT);
     REQUIRE_TYPE(1, FFIVAL_STRING);
     REQUIRE_TYPE(2, FFIVAL_ARRAY);
 
-    sqlite3 *db = (sqlite3 *)(uintptr_t)(uint64_t)args[0].ival;
+    sqlite3 *db = db_of(&args[0]);
     if (!db) return make_error("invalid db handle");
     const char *sql = args[1].string.data;
     if (!sql) return make_error("sql is nil");
@@ -302,13 +313,12 @@ SQ_EXPORT FfiObject sqlite_query_params(FfiObject *args, int argc) {
     return sqlite_run_stmt(db, stmt);
 }
 
-// sqlite_exec(db: int, sql: string) - int  (affected rows, -1 on error)
+// sqlite_exec(db: ptr, sql: string) - int  (affected rows, -1 on error)
 SQ_EXPORT FfiObject sqlite_exec(FfiObject *args, int argc) {
     REQUIRE_ARGC(2);
-    REQUIRE_TYPE(0, FFIVAL_INT);
     REQUIRE_TYPE(1, FFIVAL_STRING);
 
-    sqlite3 *db = (sqlite3 *)(uintptr_t)(uint64_t)args[0].ival;
+    sqlite3 *db = db_of(&args[0]);
     if (!db) return make_int(-1);
     const char *sql = args[1].string.data;
     if (!sql) return make_int(-1);
@@ -333,14 +343,13 @@ SQ_EXPORT FfiObject sqlite_exec(FfiObject *args, int argc) {
     return make_int(total_changes);
 }
 
-// sqlite_exec_params(db: int, sql: string, params: array) - int  (affected rows, -1 on error)
+// sqlite_exec_params(db: ptr, sql: string, params: array) - int  (affected rows, -1 on error)
 SQ_EXPORT FfiObject sqlite_exec_params(FfiObject *args, int argc) {
     REQUIRE_ARGC(3);
-    REQUIRE_TYPE(0, FFIVAL_INT);
     REQUIRE_TYPE(1, FFIVAL_STRING);
     REQUIRE_TYPE(2, FFIVAL_ARRAY);
 
-    sqlite3 *db = (sqlite3 *)(uintptr_t)(uint64_t)args[0].ival;
+    sqlite3 *db = db_of(&args[0]);
     if (!db) return make_int(-1);
     const char *sql = args[1].string.data;
     if (!sql) return make_int(-1);
@@ -364,35 +373,32 @@ SQ_EXPORT FfiObject sqlite_exec_params(FfiObject *args, int argc) {
     return make_int((int64_t)sqlite3_changes(db));
 }
 
-// sqlite_last_error(db: int) - string | nil
+// sqlite_last_error(db: ptr) - string | nil
 // Returns the last SQLite error message, or nil if the last operation succeeded.
 SQ_EXPORT FfiObject sqlite_last_error(FfiObject *args, int argc) {
     REQUIRE_ARGC(1);
-    REQUIRE_TYPE(0, FFIVAL_INT);
 
-    sqlite3 *db = (sqlite3 *)(uintptr_t)(uint64_t)args[0].ival;
+    sqlite3 *db = db_of(&args[0]);
     if (!db) return make_nil();
     int code = sqlite3_errcode(db);
     if (code == SQLITE_OK || code == SQLITE_DONE || code == SQLITE_ROW) return make_nil();
     return make_string_copy(sqlite3_errmsg(db));
 }
 
-// sqlite_last_insert_id(db: int) - int
+// sqlite_last_insert_id(db: ptr) - int
 SQ_EXPORT FfiObject sqlite_last_insert_id(FfiObject *args, int argc) {
     REQUIRE_ARGC(1);
-    REQUIRE_TYPE(0, FFIVAL_INT);
 
-    sqlite3 *db = (sqlite3 *)(uintptr_t)(uint64_t)args[0].ival;
+    sqlite3 *db = db_of(&args[0]);
     if (!db) return make_int(0);
     return make_int((int64_t)sqlite3_last_insert_rowid(db));
 }
 
-// sqlite_close(db: int) - bool
+// sqlite_close(db: ptr) - bool
 SQ_EXPORT FfiObject sqlite_close(FfiObject *args, int argc) {
     REQUIRE_ARGC(1);
-    REQUIRE_TYPE(0, FFIVAL_INT);
 
-    sqlite3 *db = (sqlite3 *)(uintptr_t)(uint64_t)args[0].ival;
+    sqlite3 *db = db_of(&args[0]);
     if (!db) return make_bool(0);
     int rc = sqlite3_close_v2(db);
     return make_bool(rc == SQLITE_OK);

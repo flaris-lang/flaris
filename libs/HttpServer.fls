@@ -775,6 +775,23 @@ fn _isUnder(child:string, root:string): bool {
         || String.StartsWith(child, root + "\\");
 }
 
+const _LINGER_MS = 2000; // how long a closing connection reads what its peer still sends
+
+// The staged close of RFC 9112 9.6: closed outright while the peer still
+// sends, a socket answers those bytes with a reset, and a client on Windows
+// then drops the response it had not read yet. The write side closes first;
+// what still arrives is read and dropped until the peer closes too.
+fn _linger(c) {
+    Stream.Shutdown(c, "w");
+    let until = Time.Millis() + _LINGER_MS;
+    while (true) {
+        let left = until - Time.Millis();
+        if (left <= 0 || Stream.WaitReadable(c, left) == nil) { return; }
+        let b = Stream.ReadBytes(c, 65536);
+        if (b == nil || len(b) == 0) { return; }
+    }
+}
+
 // Stream.WriteBytes comes up short when the socket's write timeout cuts it
 // off, and it has no offset argument to resume from. Re-slice only when a
 // write is actually partial, so the common case allocates nothing.
@@ -2322,6 +2339,7 @@ class HttpServer
 
         let served = 0;
         let alive  = true;
+        let idle   = false;
 
         while (alive && _running && served < _maxRequestsPerConn) {
             // Park (not block) while the connection is idle between requests.
@@ -2330,6 +2348,7 @@ class HttpServer
             let ready = Stream.WaitReadable(c, _idleTimeoutMs);
             if (ready == nil) {
                 alive = false;
+                idle = true;
             } else {
                 let handled = this._serveOne(c, peer, served);
                 served = served + 1;
@@ -2345,8 +2364,12 @@ class HttpServer
             }
         }
 
-        Stream.Close(c);
+        // Ended by this server mid-conversation: the peer may still be sending. A closing
+        // connection serves no one, so it stops counting first. Not over TLS: a half-close
+        // there would cut the socket under the session, before its close_notify.
         _activeConns = _activeConns - 1;
+        if (!idle && _running && served > 0 && _tls == nil) { _linger(c); }
+        Stream.Close(c);
         return nil;
     }
 

@@ -40,8 +40,10 @@
 //      unchanged and v1 plugins need no rebuild.
 #define FLARIS_FFI_ABI_VERSION 2u
 
-#if defined(_WIN32)
-#  define FFI_EXPORT __declspec(dllexport)
+#if defined(_WIN32) && !defined(__MINGW32__)
+#  define FFI_EXPORT __declspec(dllexport) // MSVC exports only what is marked: mark each function the script calls
+#elif defined(_WIN32)
+#  define FFI_EXPORT // MinGW exports every global function, but only the marked ones once one is dllexport
 #else
 #  define FFI_EXPORT __attribute__((visibility("default")))
 #endif

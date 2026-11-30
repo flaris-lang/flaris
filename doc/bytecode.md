@@ -1395,7 +1395,8 @@ were.
   `index`. What the reference is belongs to the implementation: the
   reference VM writes the address of the calling unit's table of top-level
   functions (or a table of one for a function no unit's table holds), of a
-  class, or of the builtin or host function itself.
+  class, or of the builtin or host function itself, with bit 1 set on an
+  `OP_CALLXC` whose function may run script code or suspend the fiber.
 - **General path.** Each entry below specifies its instruction by its
   general path. The first execution of an unlinked site runs it, linking the
   site when the target qualifies; a linked site may call its callee

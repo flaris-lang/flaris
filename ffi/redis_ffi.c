@@ -1,9 +1,13 @@
 // redis_ffi.c - Redis FFI plugin for Flaris (via hiredis)
 //
 // Exposes functions to the Flaris VM:
-//   redis_connect(host: string, port: int)  - int  (redisContext* handle, 0 on error)
-//   redis_command(conn: int, cmd: string)   - any  (string | int | float | bool | array | nil | { error: string })
-//   redis_close(conn: int)                  - bool
+//   redis_connect(host: string, port: int)  - ptr  (the connection handle, nil on error)
+//   redis_command(conn: ptr, cmd: string)   - any  (string | int | float | bool | array | nil | { error: string })
+//   redis_command_argv(conn: ptr, args: array) - any  (the same, for arguments that contain spaces)
+//   redis_close(conn: ptr)                  - bool
+//
+// The handle is an opaque pointer the script can only hand back: a number is
+// not a connection, and neither is another plugin's pointer (REDIS_CONN_TAG).
 //
 // All Redis commands go through redis_command - see examples below.
 // The return value is mapped to the most natural Flaris type based on the reply.
@@ -132,10 +136,20 @@ static FfiObject reply_to_ffi(redisReply *r) {
     }
 }
 
+// ── The connection handle ────────────────────────────────────────────────────
+
+// Tag on every handle redis_connect returns: tells a connection from any other pointer.
+#define REDIS_CONN_TAG 0x52454453u // "REDS"
+
+// The connection behind a handle argument; NULL for anything redis_connect did not return.
+static redisContext *conn_of(const FfiObject *arg) {
+    return FFI_PTR_IS(*arg, REDIS_CONN_TAG) ? (redisContext *)AS_POINTER(*arg) : NULL;
+}
+
 // ── Exported functions ───────────────────────────────────────────────────────
 
-// redis_connect(host: string, port: int) - int
-// Returns a redisContext* as int64, or 0 on failure.
+// redis_connect(host: string, port: int) - ptr
+// Returns the connection's handle, or nil on failure.
 // Default Redis port is 6379.
 RD_EXPORT FfiObject redis_connect(FfiObject *args, int argc) {
     REQUIRE_ARGC(2);
@@ -146,16 +160,16 @@ RD_EXPORT FfiObject redis_connect(FfiObject *args, int argc) {
     int port = (int)(args[1].ival > 0 ? args[1].ival : 6379);
 
     redisContext *ctx = redisConnect(host, port);
-    if (!ctx) return make_int(0);
+    if (!ctx) return make_nil();
     if (ctx->err) {
         redisFree(ctx);
-        return make_int(0);
+        return make_nil();
     }
 
-    return make_int((int64_t)(uintptr_t)ctx);
+    return ffi_pointer(ctx, REDIS_CONN_TAG);
 }
 
-// redis_command(conn: int, cmd: string) - any
+// redis_command(conn: ptr, cmd: string) - any
 //
 // Send a raw Redis command string. The command is split on spaces; quoted
 // arguments with spaces are not supported at this level - use individual
@@ -179,10 +193,9 @@ RD_EXPORT FfiObject redis_connect(FfiObject *args, int argc) {
 // into argc/argv and uses redisCommandArgv - use the high-level methods instead.
 RD_EXPORT FfiObject redis_command(FfiObject *args, int argc) {
     REQUIRE_ARGC(2);
-    REQUIRE_TYPE(0, FFIVAL_INT);
     REQUIRE_TYPE(1, FFIVAL_STRING);
 
-    redisContext *ctx = (redisContext *)(uintptr_t)(uint64_t)args[0].ival;
+    redisContext *ctx = conn_of(&args[0]);
     if (!ctx) return make_error("invalid connection handle");
 
     const char *cmd = args[1].string.data;
@@ -230,16 +243,15 @@ RD_EXPORT FfiObject redis_command(FfiObject *args, int argc) {
     return out;
 }
 
-// redis_command_argv(conn: int, args_array: array) - any
+// redis_command_argv(conn: ptr, args_array: array) - any
 // Lower-level call with pre-split arguments - safe for values with spaces.
 // Each element in args_array must be a string.
 // Used internally by Redis.fls for Set, HSet, Publish, etc.
 RD_EXPORT FfiObject redis_command_argv(FfiObject *args, int argc) {
     REQUIRE_ARGC(2);
-    REQUIRE_TYPE(0, FFIVAL_INT);
     REQUIRE_TYPE(1, FFIVAL_ARRAY);
 
-    redisContext *ctx = (redisContext *)(uintptr_t)(uint64_t)args[0].ival;
+    redisContext *ctx = conn_of(&args[0]);
     if (!ctx) return make_error("invalid connection handle");
 
     uint32_t nargs = args[1].array.length;
@@ -270,12 +282,11 @@ RD_EXPORT FfiObject redis_command_argv(FfiObject *args, int argc) {
     return out;
 }
 
-// redis_close(conn: int) - bool
+// redis_close(conn: ptr) - bool
 RD_EXPORT FfiObject redis_close(FfiObject *args, int argc) {
     REQUIRE_ARGC(1);
-    REQUIRE_TYPE(0, FFIVAL_INT);
 
-    redisContext *ctx = (redisContext *)(uintptr_t)(uint64_t)args[0].ival;
+    redisContext *ctx = conn_of(&args[0]);
     if (!ctx) return make_bool(0);
 
     redisFree(ctx);
