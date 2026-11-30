@@ -34,7 +34,7 @@ Flaris is a lightweight, embedded scripting language designed for high performan
 
 Flaris is:
 
-- **Predictable** - script code runs on one thread, so there are no data races, and a fiber hands over only at an `await`, a sleep, an I/O wait or the end of its time slice (a JIT-compiled function never hands over mid-call). The same source compiles to byte-identical bytecode. What the outside world decides is not fixed: the order in which I/O completions, timers and worker-pool results arrive.
+- **Predictable** - script code runs on one thread, so there are no data races, and a fiber hands over only at an `await`, a sleep, an I/O wait or the end of its time slice. The same source compiles to byte-identical bytecode. What the outside world decides is not fixed: the order in which I/O completions, timers and worker-pool results arrive.
 - **Fast** - written in C with a compact bytecode interpreter.
 - **Embeddable** - ideal for applications, tools, servers, and games.
 - **Safe by default** - unsafe features (FFI, raw pointers/memory) require explicit enabling (`--unsafe`, or `--allow-ffi` for FFI alone). Static analysis runs on every compile and catches mistakes before the program starts. A runtime-only binary (`flaris`) ships without the compiler, `VM.Eval` or `VM.Compile`.
@@ -135,15 +135,11 @@ A lambda has no name of its own, so `--list` names it after the function it sits
 in and its constant index - `makeAdder/0` is the lambda held in constant 0 of
 `makeAdder`.
 
-**Check JIT eligibility** - compile without running and print, per function, whether it runs as native code and (if not) why:
+**Check without running** - compile and print the analyzer diagnostics (see Reference R12):
 
 ```sh
 flarisvm --check script.fls
-# ✓ dot          (line 20)
-# · label        (line 34) - operator on a non-numeric operand (e.g. string concatenation)
 ```
-
-Every eligible function is JIT-compiled automatically (no annotation needed; `--jit-disable` turns it off) - `--check` shows you which ones qualify. See Reference R11.
 
 **Run inline code** (quick test):
 
@@ -199,7 +195,7 @@ flarisvm --embed app.flx myapp
 ```
 
 `--embed <input> <output>` accepts the same `--bundle`, `--sign`, `--no-opt`, and `--strip`
-options as `--compile`. Runtime behavior is also decided here: pass `--jit-disable`,
+options as `--compile`. Runtime behavior is also decided here: pass
 `--unsafe`, or VM limits (`--stack=`, `--frames=`, ...) alongside `--embed` and
 they are baked into the binary and applied on every start - a standalone binary
 hands all its CLI arguments to the script, so embedding is the only place to set
@@ -251,7 +247,6 @@ flarisvm --require-signed --exec app.flx
 | `--verbose` | Verbose output (timing, info) |
 | `--trace` | Very verbose (opcode-level trace) |
 | `--time` | Timing report |
-| `--jit-disable` | Turn off the JIT. It is on by default and auto-compiles every eligible function to native code (use `--check` to see which) |
 | `--mem` | Memory report at shutdown (peak RSS, slab footprint, leak detection) |
 | `--stats` | Statistics (allocations, counters) |
 | `--prof[=hz]` | Sample the running script `hz` times a second (default 1000) and print where the time went at exit; `flarisvm` only |
@@ -1537,8 +1532,10 @@ apply(greet, "Carol");  // pass as argument
 
 ### Type Annotations (optional)
 
-Type annotations on parameters and return values are checked at compile time
-where the types are known, and at run time where they are not:
+Type annotations on parameters are checked at compile time, where the compiler
+sees the argument's type. At run time a call passes its arguments as they are;
+use `guard()` where a value must be there. A return type is also checked at run
+time when the compiler cannot see the returned value's type:
 
 ```js
 fn add(a: int, b: int): int {
@@ -1547,7 +1544,7 @@ fn add(a: int, b: int): int {
 
 add(5, 10);         // ✓ OK
 add("x", "y");      // ❌ compile error 1000 - expected int, got string
-add(Json.Parse(s), 1); // checked when called: raises InvalidArguments unless it is an int
+add(Json.Parse(s), 1); // not checked at the call: whatever Json.Parse gave reaches the body
 
 fn count(o): int {
     return o.n;     // o is untyped: the returned value is checked, and a
@@ -1586,7 +1583,7 @@ Type annotations are **completely optional** - all existing code works without t
 
 ### Parameters
 
-A typed parameter is required: leaving it out is a compile error. Append `?` to a parameter name to make it optional. An untyped (or `any`) parameter is always optional. The VM passes `nil` for every omitted trailing argument. A `nil` passed to a required `int`, `float`, `char` or `bool` parameter arrives as that type's zero (`0`, `0.0`, `'\0'`, `false`): scalars are not nullable, every other type holds `nil` as a value, and `x: int|nil` receives the `nil` itself:
+A typed parameter is required: leaving it out is a compile error. Append `?` to a parameter name to make it optional. An untyped (or `any`) parameter is always optional. The VM passes `nil` for every omitted trailing argument. A `nil` passed to a parameter arrives as `nil`, whatever the parameter's type: `guard(x)` raises where a value must be there, `x ?? 0` supplies one:
 
 ```js
 fn add(a: int, b: int) { return a + b; }
@@ -1745,8 +1742,8 @@ do so without changing behavior - with or without `--no-opt` - and otherwise
 emits a normal call: when a name in the body would collide with a caller local,
 on deep inline recursion, when the call passes more arguments than there are
 parameters (too few is fine - the missing ones are `nil`), or when an argument
-is not provably of its parameter's declared type (the normal call is what checks
-it). Restrictions: the body may contain at most one `return`,
+is not provably of its parameter's declared type (the body's operations were
+chosen for that type). Restrictions: the body may contain at most one `return`,
 and only as its last statement - a `return` inside a nested block (`if`, loop,
 `try`) is a compile error. Arguments are always evaluated exactly once, left to
 right. Note that `VM.PatchFunction` does not affect call sites that were
@@ -2919,7 +2916,7 @@ either way. Without `-g` every frame reports line 0; with it, the real line
 (lines past 65,535 all report 65,535).
 
 Overhead: a compiled `.flx` grows by typically 7-17%, and each source line in a
-hot loop costs one extra dispatch per iteration when the code is interpreted.
+hot loop costs one extra dispatch per iteration.
 
 ### Breakpoints
 
@@ -2939,9 +2936,6 @@ breakpoint 1 at app.fls:12 (processData)
 [Step] processData (app.fls:13) [fiber 1]
 (fdb)                      # an empty line repeats the last step
 ```
-
-`--debug` disables the JIT: a JIT-compiled function runs natively and never
-reports its lines, so breakpoints inside one could not fire.
 
 If an exception is never caught, `--debug` opens the prompt at the throw site
 with every frame still standing, so you can read the values that caused it:
@@ -2993,8 +2987,7 @@ items[1] = (int) -7
 
 `bt` walks the stack, `up`/`down` pick a frame, `locals` and `p <path>` inspect
 it, `list` shows the surrounding source, `dis` shows the bytecode around the
-instruction the frame is stopped at (and `dis ir <fn>` the JIT IR of a compiled
-function), and `help` lists everything. Inspection never changes the program:
+instruction the frame is stopped at, and `help` lists everything. Inspection never changes the program:
 the prompt allocates nothing and raises nothing.
 
 The prompt opens when stdin is a terminal, so a `breakpoint` left in committed
@@ -3117,9 +3110,9 @@ exit:
 ```
 [Profile] 1000 Hz: 812 samples on script code (812.0 ms), 2 in the VM, 40.0 ms waiting, 855.0 ms wall
 [Profile] objects: 12034 allocated, 61 live at peak, 12 live at start
-     %      self     total   objects  function                          location                interpreted because
-  91.3%       741       741     12000  hot                               script.fls:4            a parameter is untyped, or not a JIT type (...)
-   8.7%        71       812        20  Main                              script.fls:11           reads a global variable
+     %      self     total   objects  function                          location
+  91.3%       741       741     12000  hot                               script.fls:4
+   8.7%        71       812        20  Main                              script.fls:11
 ```
 
 `self` is the samples taken while the function was running, including the
@@ -3135,23 +3128,7 @@ running: loading and the scheduler. "waiting" is wall time with no CPU use:
 I/O waits and sleeps. When more than one fiber took samples, a second table
 lists the fibers by their entry function.
 
-A function the JIT has compiled to native code has no sampling points of its
-own, so its time is charged to the interpreted function that called it; run
-with `--jit-disable` when you want exact attribution.
-
-Every row is therefore a function that ran in the interpreter, and the last
-column says why - the same reason `--check` gives, without a second run:
-
-| Column says | Meaning |
-|-------------|---------|
-| a `--check` reason | The function is not JIT-eligible; fix what it names to make it native |
-| `compiled, but these calls failed the native entry check` | Native code exists, but the arguments these calls passed did not match it - most often a `[int]`/`[float]` parameter given an array that is not internally typed - so they ran interpreted |
-| `eligible, but the backend did not compile it` | The analyzer accepted the function and the native compiler declined it, for example because its body is too large |
-| `top-level code is never compiled` | Statements outside any function |
-| `not JIT-eligible; --check on the source says why` | The code was loaded from a `.flx`, which does not keep the reason |
-
-With `--jit-disable` the column is left out, since everything is interpreted
-by request. Lines need debug info
+Lines need debug info
 (`-g`); without it the table shows files only. The profiler is part of
 `flarisvm`, not of the runtime-only `flaris`. macOS and Linux sample from the
 process CPU timer; Windows ticks a sampler thread at up to 1000 Hz and counts a
@@ -3177,7 +3154,7 @@ flarisvm --exec app.flx
 - Use `Debug.Assert` liberally in test code
 - Use `Debug.GuardAddress` for hard-to-find memory corruption
 
-> See **Reference R11** for the complete Debug module API and opcode reference.
+> See **Reference R9** for the complete Debug module API and opcode reference.
 
 ---
 
@@ -3983,7 +3960,7 @@ flarispm add https://example.com/MyLib.flx --key <ed25519-pubkey-hex>
 
 Git/source packages are compiled locally and left unsigned on purpose - a signature applied at install time would attest to *you*, not the publisher - so they rely on the git ref plus fingerprint instead. To enforce signatures at runtime, trust the publisher's key (`flarisvm --import-key <name> <pubkey>`) and run with `--require-signed`.
 
-**A `.flx` is executable code, not a sandbox.** It can touch the filesystem, spawn processes, and (with `--unsafe`) call FFI and raw memory - so only run bytecode you trust, and pin third-party libraries to a known hash. Note that the JIT widens the trust surface: JIT-compiled code omits the interpreter's runtime type checks, so a `.flx` is JIT-compiled only when it is signed by a trusted key - anything else runs in the interpreter. See Reference R1 "Security model".
+**A `.flx` is executable code, not a sandbox.** It can touch the filesystem, spawn processes, and (with `--unsafe`) call FFI and raw memory - so only run bytecode you trust, and pin third-party libraries to a known hash. See Reference R1 "Security model".
 
 ---
 

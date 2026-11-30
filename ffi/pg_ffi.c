@@ -1,14 +1,17 @@
 // pg_ffi.c - PostgreSQL FFI plugin for Flaris
 //
 // Exposes 8 functions to the Flaris VM:
-//   pg_connect(connstr: string)                          - int   (PGconn* as opaque int64)
-//   pg_query(conn: int, sql: string)                    - array<object> | { error: string }
-//   pg_query_params(conn: int, sql: string, params: array) - array<object> | { error: string }
-//   pg_exec(conn: int, sql: string)                     - int   (affected row count, -1 on error)
-//   pg_exec_params(conn: int, sql: string, params: array) - int   (affected row count, -1 on error)
-//   pg_scalar_int(conn: int, sql: string)               - int | nil
-//   pg_scalar_string(conn: int, sql: string)            - string | nil
-//   pg_close(conn: int)                                 - bool
+//   pg_connect(connstr: string)                          - ptr   (the connection handle, nil on error)
+//   pg_query(conn: ptr, sql: string)                    - array<object> | { error: string }
+//   pg_query_params(conn: ptr, sql: string, params: array) - array<object> | { error: string }
+//   pg_exec(conn: ptr, sql: string)                     - int   (affected row count, -1 on error)
+//   pg_exec_params(conn: ptr, sql: string, params: array) - int   (affected row count, -1 on error)
+//   pg_scalar_int(conn: ptr, sql: string)               - int | nil
+//   pg_scalar_string(conn: ptr, sql: string)            - string | nil
+//   pg_close(conn: ptr)                                 - bool
+//
+// The handle is an opaque pointer the script can only hand back: a number is
+// not a connection, and neither is another plugin's pointer (PG_CONN_TAG).
 //
 // Build from the repo root (ffi_object.h sits next to this file):
 //
@@ -205,37 +208,46 @@ static int ffi_pg_param_ok(const FfiObject *v) {
     }
 }
 
+// ── The connection handle ────────────────────────────────────────────────────
+
+// Tag on every handle pg_connect returns: tells a connection from any other pointer.
+#define PG_CONN_TAG 0x50475351u // "PGSQ"
+
+// The connection behind a handle argument; NULL for anything pg_connect did not return.
+static PGconn *conn_of(const FfiObject *arg) {
+    return FFI_PTR_IS(*arg, PG_CONN_TAG) ? (PGconn *)AS_POINTER(*arg) : NULL;
+}
+
 // ── Exported functions ───────────────────────────────────────────────────────
 
-// pg_connect(connstr: string) - int
-// Returns the PGconn* cast to int64. Returns 0 on failure.
+// pg_connect(connstr: string) - ptr
+// Returns the connection's handle, or nil on failure.
 PG_EXPORT FfiObject pg_connect(FfiObject *args, int argc) {
     REQUIRE_ARGC(1);
     REQUIRE_TYPE(0, FFIVAL_STRING);
 
     const char *connstr = args[0].string.data;
-    if (!connstr) return make_int(0);
+    if (!connstr) return make_nil();
 
     PGconn *conn = PQconnectdb(connstr);
-    if (!conn) return make_int(0);
+    if (!conn) return make_nil();
 
     if (PQstatus(conn) != CONNECTION_OK) {
         PQfinish(conn);
-        return make_int(0);
+        return make_nil();
     }
 
-    return make_int((int64_t)(uintptr_t)conn);
+    return ffi_pointer(conn, PG_CONN_TAG);
 }
 
-// pg_query(conn: int, sql: string) - array<object> | { error: string }
+// pg_query(conn: ptr, sql: string) - array<object> | { error: string }
 // Each row becomes a Flaris object with column names as keys.
 // Typed: INT/FLOAT/BOOL columns are returned as native types, not strings.
 PG_EXPORT FfiObject pg_query(FfiObject *args, int argc) {
     REQUIRE_ARGC(2);
-    REQUIRE_TYPE(0, FFIVAL_INT);
     REQUIRE_TYPE(1, FFIVAL_STRING);
 
-    PGconn *conn = (PGconn *)(uintptr_t)(uint64_t)args[0].ival;
+    PGconn *conn = conn_of(&args[0]);
     if (!conn) return make_error("invalid connection handle");
 
     const char *sql = args[1].string.data;
@@ -256,18 +268,17 @@ PG_EXPORT FfiObject pg_query(FfiObject *args, int argc) {
     return out;
 }
 
-// pg_query_params(conn: int, sql: string, params: array) - array<object> | { error: string }
+// pg_query_params(conn: ptr, sql: string, params: array) - array<object> | { error: string }
 // Parameterized query - safe alternative to string interpolation.
 // Params array elements: int, float, bool, string - text-format PostgreSQL params.
 // nil elements become SQL NULL.
 // Use $1, $2, ... placeholders in the SQL string.
 PG_EXPORT FfiObject pg_query_params(FfiObject *args, int argc) {
     REQUIRE_ARGC(3);
-    REQUIRE_TYPE(0, FFIVAL_INT);
     REQUIRE_TYPE(1, FFIVAL_STRING);
     REQUIRE_TYPE(2, FFIVAL_ARRAY);
 
-    PGconn *conn = (PGconn *)(uintptr_t)(uint64_t)args[0].ival;
+    PGconn *conn = conn_of(&args[0]);
     if (!conn) return make_error("invalid connection handle");
 
     const char *sql = args[1].string.data;
@@ -316,16 +327,15 @@ PG_EXPORT FfiObject pg_query_params(FfiObject *args, int argc) {
     return out;
 }
 
-// pg_exec(conn: int, sql: string) - int
+// pg_exec(conn: ptr, sql: string) - int
 // Execute a DML statement (INSERT / UPDATE / DELETE / DDL).
 // Returns the number of affected rows, or -1 on error.
 // Use pg_exec_params for safe parameterized DML.
 PG_EXPORT FfiObject pg_exec(FfiObject *args, int argc) {
     REQUIRE_ARGC(2);
-    REQUIRE_TYPE(0, FFIVAL_INT);
     REQUIRE_TYPE(1, FFIVAL_STRING);
 
-    PGconn *conn = (PGconn *)(uintptr_t)(uint64_t)args[0].ival;
+    PGconn *conn = conn_of(&args[0]);
     if (!conn) return make_int(-1);
 
     const char *sql = args[1].string.data;
@@ -346,16 +356,15 @@ PG_EXPORT FfiObject pg_exec(FfiObject *args, int argc) {
     return make_int(count);
 }
 
-// pg_exec_params(conn: int, sql: string, params: array) - int
+// pg_exec_params(conn: ptr, sql: string, params: array) - int
 // Parameterized DML - use $1, $2, ... placeholders.
 // Returns affected row count, or -1 on error.
 PG_EXPORT FfiObject pg_exec_params(FfiObject *args, int argc) {
     REQUIRE_ARGC(3);
-    REQUIRE_TYPE(0, FFIVAL_INT);
     REQUIRE_TYPE(1, FFIVAL_STRING);
     REQUIRE_TYPE(2, FFIVAL_ARRAY);
 
-    PGconn *conn = (PGconn *)(uintptr_t)(uint64_t)args[0].ival;
+    PGconn *conn = conn_of(&args[0]);
     if (!conn) return make_int(-1);
 
     const char *sql = args[1].string.data;
@@ -400,14 +409,13 @@ PG_EXPORT FfiObject pg_exec_params(FfiObject *args, int argc) {
     return make_int(count);
 }
 
-// pg_scalar_int(conn: int, sql: string) - int | nil
+// pg_scalar_int(conn: ptr, sql: string) - int | nil
 // Fast path for queries that return a single integer (COUNT, MAX, etc.)
 PG_EXPORT FfiObject pg_scalar_int(FfiObject *args, int argc) {
     REQUIRE_ARGC(2);
-    REQUIRE_TYPE(0, FFIVAL_INT);
     REQUIRE_TYPE(1, FFIVAL_STRING);
 
-    PGconn *conn = (PGconn *)(uintptr_t)(uint64_t)args[0].ival;
+    PGconn *conn = conn_of(&args[0]);
     if (!conn) return make_nil();
 
     const char *sql = args[1].string.data;
@@ -432,14 +440,13 @@ PG_EXPORT FfiObject pg_scalar_int(FfiObject *args, int argc) {
     return out;
 }
 
-// pg_scalar_string(conn: int, sql: string) - string | nil
+// pg_scalar_string(conn: ptr, sql: string) - string | nil
 // Fast path for queries that return a single string value.
 PG_EXPORT FfiObject pg_scalar_string(FfiObject *args, int argc) {
     REQUIRE_ARGC(2);
-    REQUIRE_TYPE(0, FFIVAL_INT);
     REQUIRE_TYPE(1, FFIVAL_STRING);
 
-    PGconn *conn = (PGconn *)(uintptr_t)(uint64_t)args[0].ival;
+    PGconn *conn = conn_of(&args[0]);
     if (!conn) return make_nil();
 
     const char *sql = args[1].string.data;
@@ -463,13 +470,12 @@ PG_EXPORT FfiObject pg_scalar_string(FfiObject *args, int argc) {
     return out;
 }
 
-// pg_close(conn: int) - bool
+// pg_close(conn: ptr) - bool
 // Closes the connection and frees libpq resources.
 PG_EXPORT FfiObject pg_close(FfiObject *args, int argc) {
     REQUIRE_ARGC(1);
-    REQUIRE_TYPE(0, FFIVAL_INT);
 
-    PGconn *conn = (PGconn *)(uintptr_t)(uint64_t)args[0].ival;
+    PGconn *conn = conn_of(&args[0]);
     if (!conn) return make_bool(0);
 
     PQfinish(conn);

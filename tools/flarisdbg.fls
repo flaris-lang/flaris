@@ -1,0 +1,594 @@
+// ==============================================================================================================
+//
+//                                                   FLARISDBG
+//                                              tools/flarisdbg.fls
+//
+// The (fdb) console debugger as a client of the Debug Adapter Protocol the VM serves. It runs the program
+// under `flarisvm --dap=<port>`, connects on loopback and turns each command into DAP requests, so the VM's
+// debugger core does the stepping, the breakpoints and the inspection for this tool as it does for VS Code.
+//
+// Usage: flarisvm flarisdbg.flx -- [--vm=<flarisvm>] [<vm flags>] <program> [<program args>]
+//
+// SECTIONS
+//   OUTPUT      our stderr, and the relay of the program's stdout and stderr.
+//   DAP CLIENT  Content-Length framed JSON over the socket; responses matched by seq, events queued.
+//   VALUES      a value rebuilt from its DAP children the way Console prints it.
+//   COMMANDS    the (fdb) prompt, one method per command.
+//   SESSION     start the VM, connect, configure, then serve stops until the program ends.
+//
+// What the built-in prompt had and this tool does not:
+//   `stack`         dropped: the operand stack is VM internals and DAP does not carry it.
+//   `b :<line>`     a breakpoint in any file; setBreakpoints always names one.
+// A VM without setFunctionBreakpoints answers `b <function>` with "not supported", lists other fibers' state
+// as "?" and may show the program's output after the stop it led up to.
+//
+// shortcut: the program's stdin is closed (EOF on its first read), because the prompt reads ours; forward it
+// while the program runs if a debugged program ever needs input.
+//
+// ==============================================================================================================
+
+// ==============================================================================================================
+//
+//                                                    OUTPUT
+//
+// ==============================================================================================================
+
+global _stderr = nil;
+
+fn eprint(msg: string) {
+    if (_stderr == nil) _stderr = Stream.Stderr();
+    Stream.WriteString(_stderr, msg + "\n");
+}
+
+// Copy one of the program's pipes to ours until it closes. The deadline hands over a partial line - a prompt
+// written with Console.Write - instead of holding it until a newline arrives.
+fn async relay(from, to) {
+    while (true) {
+        let b = await Stream.ReadAsync(from, 4096, 20);
+        if (b == nil) {
+            if (Stream.LastError() == 1) continue;
+            return nil;
+        }
+        if (len(b) == 0) return nil;
+        Stream.WriteString(to, Buffer.ToString(b));
+    }
+}
+
+// Read the VM's stderr until it listens: "ok", "busy" (the port is taken), "exited" (it stopped first, most
+// often on a compile error) or "timeout". Every other line is the VM's own diagnostics and goes through.
+fn async awaitListening(err) {
+    while (true) {
+        let line = await Stream.ReadLineAsync(err, 10000);
+        if (line == nil) return Stream.LastError() == 1 ? "timeout" : "exited";
+        if (String.StartsWith(line, "DAP: listening on")) return "ok";
+        if (String.StartsWith(line, "DAP: cannot listen")) return "busy";
+        eprint(line);
+    }
+}
+
+// ==============================================================================================================
+//
+//                                                  DAP CLIENT
+//
+// ==============================================================================================================
+
+class Dap {
+    let sock = nil;
+    let seq: int = 1;
+    let events = []; // events that arrived while a response was awaited
+
+    fn Send(command, args) {
+        let s = this.seq;
+        this.seq = s + 1;
+        // ascii keeps the body one byte per character, so len() is the Content-Length.
+        let body = Json.Stringify({ seq: s, type: "request", command: command, arguments: args }, { ascii: true });
+        Stream.WriteString(this.sock, "Content-Length: " + len(body) + "\r\n\r\n" + body);
+        return s;
+    }
+
+    // One message, or nil once the VM has closed the connection.
+    fn async Read() {
+        let size = 0;
+        while (true) {
+            let line = await Stream.ReadLineAsync(this.sock);
+            if (line == nil) return nil;
+            if (line == "") break;
+            if (String.StartsWith(line, "Content-Length:")) size = Convert.ParseInt(String.Substr(line, 15)) ?? 0;
+        }
+        if (size <= 0) return nil;
+        let b = await Stream.ReadAsync(this.sock, size);
+        if (b == nil || len(b) < size) return nil;
+        return Json.Parse(Buffer.ToString(b));
+    }
+
+    fn async Request(command, args) {
+        let s = this.Send(command, args);
+        while (true) {
+            let m = await this.Read();
+            if (m == nil) return { success: false, message: "the VM closed the connection" };
+            if (m.type == "event") Array.Append(this.events, m);
+            else if (m.request_seq == s) return m;
+        }
+    }
+
+    fn async NextEvent() {
+        if (len(this.events) > 0) {
+            let e = this.events[0];
+            Array.RemoveAt(this.events, 0);
+            return e;
+        }
+        while (true) {
+            let m = await this.Read();
+            if (m == nil || m.type == "event") return m;
+        }
+    }
+}
+
+// ==============================================================================================================
+//
+//                                                    VALUES
+//
+// ==============================================================================================================
+
+const MAX_DEPTH = 4;   // nesting levels expanded before a value is shown in its short form
+const MAX_CHILDREN = 100; // elements shown per array or object, then "..."
+
+fn isCompound(type) {
+    return type == "array" || type == "object" || type == "instance" || type == "exception";
+}
+
+fn unquote(s) {
+    return len(s) >= 2 && String.StartsWith(s, "\"") ? String.Substr(s, 1, len(s) - 2) : s;
+}
+
+// ==============================================================================================================
+//
+//                                                   COMMANDS
+//
+// ==============================================================================================================
+
+class Fdb {
+    let dap = nil;
+    let thread: int = 0;   // the fiber that stopped
+    let frames = [];       // its stack, innermost first
+    let level: int = 0;    // the selected frame
+    let breaks = [];       // {id, file, line, vmId, hits}; ids are ours, the VM renumbers on every resend
+    let nextId: int = 1;
+    let lastStep = "";     // an empty line repeats it
+
+    // A value as Console prints it: the VM renders only leaves, so a compound is rebuilt from its children.
+    fn async Render(value, type, ref, depth) {
+        if (!isCompound(type) || depth >= MAX_DEPTH) return type == "string" ? unquote(value) : value;
+        let kids = [];
+        if (ref != 0) {
+            let r = await this.dap.Request("variables", { variablesReference: ref, start: 0, count: MAX_CHILDREN + 1 });
+            if (r.success) kids = r.body.variables;
+        }
+        let parts = [];
+        iter (i from 0 to len(kids)) {
+            if (i == MAX_CHILDREN) {
+                Array.Append(parts, "...");
+                break;
+            }
+            let k = kids[i];
+            let s = await this.Render(k.value, k.type, k.variablesReference, depth + 1);
+            Array.Append(parts, type == "array" || type == "instance" ? s : k.name + ": " + s);
+        }
+        let inner = String.Join(parts, ", ");
+        if (type == "array") return "[" + inner + "]";
+        if (type == "instance") {
+            let brace = String.IndexOf(value, " {");
+            return "Instance: " + (brace > 0 ? String.Substr(value, 0, brace) : value) + ", {" + inner + "}";
+        }
+        return "{" + inner + "}";
+    }
+
+    fn FrameLine(i) {
+        let f = this.frames[i];
+        return (i == this.level ? "->" : "  ") + " #" + String.PadRight("" + i, 2) + " " + f.name + " (" +
+            f.source.path + ":" + f.line + ")";
+    }
+
+    fn CmdBacktrace() {
+        if (len(this.frames) == 0) Console.WriteLine("no active fiber");
+        iter (i from 0 to len(this.frames)) Console.WriteLine(this.FrameLine(i));
+    }
+
+    fn SelectLevel(n) {
+        let maxLevel = Math.Max(len(this.frames) - 1, 0);
+        if (n < 0 || n > maxLevel) {
+            Console.WriteLine("no frame at that level (0-" + maxLevel + ")");
+            return;
+        }
+        this.level = n;
+        Console.WriteLine(this.FrameLine(n));
+    }
+
+    fn async CmdLocals() {
+        let f = this.frames[this.level];
+        let sc = await this.dap.Request("scopes", { frameId: f.id });
+        let r = sc.success ? await this.dap.Request("variables", { variablesReference: sc.body.scopes[0].variablesReference }) : sc;
+        let vars = r.success ? r.body.variables : [];
+        if (len(vars) == 0) {
+            Console.WriteLine("no locals in this frame");
+            return;
+        }
+        let named = false;
+        iter (i from 0 to len(vars)) {
+            let v = vars[i];
+            // The VM names a slot without debug info "slotN".
+            let unnamed = String.StartsWith(v.name, "slot") && Convert.ParseInt(String.Substr(v.name, 4)) != nil;
+            named = named || !unnamed;
+            Console.WriteLine("  [" + i + "] " + String.PadRight(unnamed ? "<unnamed>" : v.name, 16) + " = (" + v.type +
+                ") " + await this.Render(v.value, v.type, v.variablesReference, 0));
+        }
+        if (!named) Console.WriteLine("(no names: chunk compiled with --strip)");
+    }
+
+    fn async CmdPrint(arg) {
+        if (arg == "") {
+            Console.WriteLine("usage: p <name>[.field][[index]]");
+            return;
+        }
+        let r = await this.dap.Request("evaluate", { expression: arg, frameId: this.frames[this.level].id, context: "repl" });
+        if (!r.success) {
+            Console.WriteLine(arg + ": " + r.message);
+            return;
+        }
+        let b = r.body;
+        Console.WriteLine(arg + " = (" + b.type + ") " + await this.Render(b.result, b.type, b.variablesReference, 0));
+    }
+
+    fn CmdList() {
+        let f = this.frames[this.level];
+        let lines = File.ReadLines(f.source.path);
+        if (lines == nil) {
+            Console.WriteLine("source not available (" + f.source.path + ")");
+            return;
+        }
+        let last = Math.Min(f.line + 5, len(lines));
+        iter (n from Math.Max(f.line - 5, 1) to last + 1) {
+            Console.WriteLine((n == f.line ? "->" : "  ") + " " + String.PadLeft("" + n, 4) + "  " + lines[n - 1]);
+        }
+    }
+
+    // The low 24 bits of a DAP address are the bytecode offset; the frame id rides above them.
+    fn IpOf(address) {
+        return Convert.ParseInt("0x" + String.Substr(address, len(address) - 6)) ?? 0;
+    }
+
+    fn async CmdDisassemble(arg) {
+        let half = 6;
+        if (arg != "") {
+            half = Convert.ParseInt(arg) ?? 0;
+            if (half <= 0) {
+                Console.WriteLine("usage: dis [<instructions>|ir]");
+                return;
+            }
+        }
+        half = Math.Min(half, 64);
+        let f = this.frames[this.level];
+        let r = await this.dap.Request("disassemble",
+            { memoryReference: f.instructionPointerReference, instructionOffset: -half, instructionCount: 2 * half });
+        if (!r.success) {
+            Console.WriteLine("no bytecode for this frame");
+            return;
+        }
+        let cur = this.IpOf(f.instructionPointerReference);
+        Console.WriteLine("bytecode at ip=" + cur + " in " + f.name + ":");
+        // Up to `half` before the current instruction and half - 1 after it, also near the start of the chunk,
+        // where the window the VM returns slides forward instead.
+        let after = -1;
+        foreach (ins in r.body.instructions) {
+            let ip = this.IpOf(ins.address);
+            if (ip >= cur) after = after + 1;
+            if (after >= half) break;
+            Console.WriteLine((ip == cur ? ">> " : "   ") + "[" + String.PadLeft("" + ip, 4, '0') + "] " + ins.instruction);
+        }
+    }
+
+    fn async CmdFibers() {
+        let r = await this.dap.Request("threads", {});
+        let threads = r.success ? r.body.threads : [];
+        if (len(threads) == 0) Console.WriteLine("no live fibers");
+        foreach (t in threads) {
+            let st = await this.dap.Request("stackTrace", { threadId: t.id });
+            let fr = st.success ? st.body.stackFrames : [];
+            // The VM names a thread "fiber <id> (<state>) <what it waits on>".
+            let open = String.IndexOf(t.name, "(");
+            let close = String.IndexOf(t.name, ")");
+            let state = open >= 0 && close > open ? String.Substr(t.name, open + 1, close - open - 1) : "?";
+            let wait = close > open ? String.Trim(String.Substr(t.name, close + 1)) : "";
+            let row = (t.id == this.thread ? "->" : "  ") + " #" + String.PadRight("" + t.id, 3) + " " +
+                String.PadRight(state, 11) + " frames=" + String.PadRight("" + len(fr), 3) +
+                (len(fr) == 0 ? "  <no frames>" : "  " + fr[0].name + " (" + fr[0].source.path + ":" + fr[0].line + ")");
+            Console.WriteLine(row + (wait == "" ? "" : "  " + wait));
+        }
+    }
+
+    // DAP replaces a whole set on every change: the line breakpoints of one file, or all function breakpoints.
+    // A function is resolved again on each resend; its file and line come back from the VM.
+    fn async Sync(changed) {
+        let list = [];
+        let mine = [];
+        foreach (b in this.breaks) {
+            if (changed.name != "" ? b.name != "" : b.name == "" && b.file == changed.file) {
+                Array.Append(list, changed.name != "" ? { name: b.name } : { line: b.line });
+                Array.Append(mine, b);
+            }
+        }
+        let r = changed.name != "" ? await this.dap.Request("setFunctionBreakpoints", { breakpoints: list }) :
+            await this.dap.Request("setBreakpoints", { source: { path: changed.file }, breakpoints: list });
+        iter (i from 0 to len(mine)) {
+            let got = r.success ? r.body.breakpoints[i] : { id: 0, message: r.message };
+            mine[i].vmId = got.id ?? 0;
+            mine[i].message = got.message ?? "cannot set a breakpoint there";
+            if (changed.name != "" && mine[i].vmId != 0) {
+                mine[i].line = got.line;
+                mine[i].file = got.source == nil ? "" : got.source.path;
+            }
+        }
+    }
+
+    fn Where(b) {
+        return (b.file == "" ? "<any file>" : b.file) + ":" + b.line;
+    }
+
+    // `b [<file>:]<line>`: a bare line is in the selected frame's file; a name that is not a number is a function.
+    fn async CmdBreak(arg) {
+        if (arg == "") {
+            Console.WriteLine("usage: b [<file>:]<line> | b <function>");
+            return;
+        }
+        let colon = String.LastIndexOf(arg, ":");
+        let isFunction = colon < 0 && !(arg[0] >= '0' && arg[0] <= '9');
+        let file = colon >= 0 ? String.Substr(arg, 0, colon) : this.frames[this.level].source.path;
+        let line = isFunction ? 0 : Convert.ParseInt(colon >= 0 ? String.Substr(arg, colon + 1) : arg);
+        if (!isFunction && (file == "" || line == nil || line <= 0 || line > 65535)) {
+            Console.WriteLine("cannot set a breakpoint at '" + arg + "'");
+            return;
+        }
+        let b = { id: this.nextId, name: isFunction ? arg : "", file: isFunction ? "" : file, line: line, vmId: 0, hits: 0, message: "" };
+        Array.Append(this.breaks, b);
+        await this.Sync(b);
+        if (b.vmId == 0) {
+            Array.RemoveAt(this.breaks, len(this.breaks) - 1);
+            await this.Sync(b);
+            Console.WriteLine(isFunction ? arg + ": " + b.message : "cannot set a breakpoint at '" + arg + "'");
+            return;
+        }
+        this.nextId = this.nextId + 1;
+        Console.WriteLine("breakpoint " + b.id + " at " + this.Where(b) + (isFunction ? " (" + arg + ")" : ""));
+    }
+
+    fn async CmdDelete(arg) {
+        if (arg == "") {
+            // One breakpoint per set the VM holds, to resend each set empty.
+            let sets = [];
+            let keys = [];
+            foreach (b in this.breaks) {
+                let key = b.name != "" ? "(function)" : b.file;
+                if (!Array.Contains(keys, key)) {
+                    Array.Append(keys, key);
+                    Array.Append(sets, b);
+                }
+            }
+            this.breaks = [];
+            foreach (b in sets) await this.Sync(b);
+            Console.WriteLine("all breakpoints deleted");
+            return;
+        }
+        let id = Convert.ParseInt(arg) ?? 0;
+        iter (i from 0 to len(this.breaks)) {
+            if (this.breaks[i].id == id) {
+                let gone = this.breaks[i];
+                Array.RemoveAt(this.breaks, i);
+                await this.Sync(gone);
+                Console.WriteLine("breakpoint " + id + " deleted");
+                return;
+            }
+        }
+        Console.WriteLine("no breakpoint " + id);
+    }
+
+    fn CmdInfo() {
+        if (len(this.breaks) == 0) Console.WriteLine("no breakpoints");
+        foreach (b in this.breaks) Console.WriteLine("  " + b.id + "  " + this.Where(b) + "  hits=" + b.hits);
+    }
+
+    fn CmdHelp() {
+        Console.WriteLine("  s / n              step into / step over one source line");
+        Console.WriteLine("  finish             run until the selected frame returns");
+        Console.WriteLine("  <enter>            repeat the last step");
+        Console.WriteLine("  b [<file>:]<line>  set a line breakpoint");
+        Console.WriteLine("  delete [<id>]      delete one breakpoint, or all of them");
+        Console.WriteLine("  info               list breakpoints and their hit counts");
+        Console.WriteLine("  bt                 backtrace, innermost frame first");
+        Console.WriteLine("  frame <n>          select frame <n>");
+        Console.WriteLine("  up / down [n]      move <n> frames outward / inward (default 1)");
+        Console.WriteLine("  locals             locals of the selected frame");
+        Console.WriteLine("  p <path>           print a value: name, name.field, name[0]");
+        Console.WriteLine("  list               source around the selected frame");
+        Console.WriteLine("  dis [n]            bytecode around the selected frame, n instructions either side");
+        Console.WriteLine("  fibers             every live fiber, its state and what it waits on");
+        Console.WriteLine("  c                  continue execution");
+        Console.WriteLine("  q                  quit the program");
+        Console.WriteLine("  help               this list");
+    }
+
+    // The banner, then commands until one resumes the program or ends it.
+    fn async OnStopped(body) {
+        this.thread = body.threadId ?? 0;
+        let st = await this.dap.Request("stackTrace", { threadId: this.thread });
+        this.frames = st.success ? st.body.stackFrames : [];
+        this.level = 0;
+
+        // A line breakpoint stop names the VM's id; show ours and count the hit.
+        let detail = body.description ?? body.reason;
+        if (body.reason == "breakpoint" && String.StartsWith(detail, "Breakpoint ")) {
+            let vmId = Convert.ParseInt(String.Substr(detail, 11));
+            foreach (b in this.breaks) {
+                if (b.vmId == vmId) {
+                    b.hits = b.hits + 1;
+                    detail = "Breakpoint " + b.id;
+                }
+            }
+        }
+
+        // shortcut: the VM flushes the program's output before it reports a stop, but the relays still have to
+        // read it from the pipe; a moment lets them print it ahead of the banner. Under heavy load it can lose
+        // that race - drain the pipes from here instead if it ever shows.
+        Fiber.Sleep(30);
+        if (body.reason == "exception") Console.WriteLine("(post-mortem: the program cannot resume; `c` and `q` both exit)");
+        let where = len(this.frames) == 0 ? "<anon> (<unknown>:0)" :
+            this.frames[0].name + " (" + this.frames[0].source.path + ":" + this.frames[0].line + ")";
+        Console.WriteLine("\n[" + detail + "] " + where + (this.thread != 0 ? " [fiber " + this.thread + "]" : ""));
+
+        while (true) {
+            Console.Write("(fdb) ");
+            let input = Console.ReadLine();
+            if (input == nil) {
+                Console.WriteLine(""); // EOF: behave as `continue` rather than hang
+                await this.dap.Request("continue", { threadId: this.thread });
+                return;
+            }
+            let text = String.Trim(input);
+            if (text == "") {
+                if (this.lastStep == "") continue;
+                text = this.lastStep;
+            }
+            let space = String.IndexOf(String.Replace(text, "\t", " "), " ");
+            let cmd = space < 0 ? text : String.Substr(text, 0, space);
+            let arg = space < 0 ? "" : String.Trim(String.Substr(text, space + 1));
+
+            if (cmd == "c" || cmd == "cont" || cmd == "continue") {
+                await this.dap.Request("continue", { threadId: this.thread });
+                return;
+            }
+            if (cmd == "q" || cmd == "quit") {
+                await this.dap.Request("terminate", {});
+                return;
+            }
+            let step = cmd == "s" || cmd == "step" ? "stepIn" : (cmd == "n" || cmd == "next" ? "next" :
+                (cmd == "finish" || cmd == "fin" ? "stepOut" : ""));
+            if (step != "") {
+                this.lastStep = step == "stepIn" ? "s" : (step == "next" ? "n" : "finish");
+                await this.dap.Request(step, { threadId: this.thread });
+                return;
+            }
+
+            if (cmd == "help" || cmd == "h" || cmd == "?") this.CmdHelp();
+            else if (cmd == "b" || cmd == "break") await this.CmdBreak(arg);
+            else if (cmd == "delete" || cmd == "d") await this.CmdDelete(arg);
+            else if (cmd == "info") this.CmdInfo();
+            else if (cmd == "bt" || cmd == "backtrace" || cmd == "where") this.CmdBacktrace();
+            else if (len(this.frames) == 0 && (cmd == "locals" || cmd == "p" || cmd == "print" || cmd == "l" ||
+                     cmd == "list" || cmd == "dis" || cmd == "disas")) Console.WriteLine("no frame to inspect");
+            else if (cmd == "locals") await this.CmdLocals();
+            else if (cmd == "p" || cmd == "print") await this.CmdPrint(arg);
+            else if (cmd == "l" || cmd == "list") this.CmdList();
+            else if (cmd == "dis" || cmd == "disas") await this.CmdDisassemble(arg);
+            else if (cmd == "fibers") await this.CmdFibers();
+            else if (cmd == "frame" || cmd == "f") this.SelectLevel(arg == "" ? this.level : Convert.ParseInt(arg) ?? 0);
+            else if (cmd == "up") this.SelectLevel(this.level + (arg == "" ? 1 : Convert.ParseInt(arg) ?? 0));
+            else if (cmd == "down") this.SelectLevel(this.level - (arg == "" ? 1 : Convert.ParseInt(arg) ?? 0));
+            else Console.WriteLine("unknown command '" + cmd + "' (try 'help')");
+        }
+    }
+}
+
+// ==============================================================================================================
+//
+//                                                    SESSION
+//
+// ==============================================================================================================
+
+fn usage() {
+    eprint("Usage: flarisdbg [--vm=<flarisvm>] [<vm flags>] <program> [<program args>]");
+    eprint("Runs <program> under the VM's debugger and stops at the start of Main; type 'help' at the (fdb) prompt.");
+}
+
+fn async Main(): int {
+    let vm = "flarisvm";
+    let vmArgs = [];
+    let prog = nil;
+    let progArgs = [];
+    let args = Os.Args();
+    iter (i from 0 to len(args)) {
+        let a = args[i];
+        if (prog != nil) Array.Append(progArgs, a);
+        else if (a == "--" && i == 0) continue; // the separator the wrapper passes so flarisvm keeps out
+        else if (String.StartsWith(a, "--vm=")) vm = String.Substr(a, 5);
+        else if (a == "-h" || a == "--help") {
+            usage();
+            return 0;
+        } else if (String.StartsWith(a, "-")) Array.Append(vmArgs, a);
+        else prog = a;
+    }
+    if (prog == nil) {
+        usage();
+        return 1;
+    }
+
+    // A port a concurrent session holds makes the VM exit at once; another random one is tried.
+    let child = nil;
+    let outRelay = nil;
+    let port = 0;
+    let state = "busy";
+    iter (attempt from 0 to 5) {
+        port = Math.RandomInt(14000, 14899);
+        let argv = ["--dap=" + port];
+        foreach (a in vmArgs) Array.Append(argv, a);
+        Array.Append(argv, prog);
+        foreach (a in progArgs) Array.Append(argv, a);
+        child = Os.Spawn(vm, argv);
+        if (child == nil) {
+            eprint("flarisdbg: cannot start '" + vm + "' (give the VM with --vm=<path>)");
+            return 1;
+        }
+        Stream.Close(child.Stdin);
+        outRelay = relay(child.Stdout, Stream.Stdout());
+        Fiber.Resume(outRelay, true);
+        state = await awaitListening(child.Stderr);
+        if (state != "busy") break;
+        await Os.WaitAsync(child.Pid);
+        Fiber.Await(outRelay);
+    }
+    if (state != "ok") {
+        if (state != "exited") {
+            eprint("flarisdbg: " + vm + (state == "busy" ? " found no free port" : " did not start listening within 10s"));
+            Os.KillChild(child.Pid, 9);
+        }
+        let gone = await Os.WaitAsync(child.Pid);
+        Fiber.Await(outRelay);
+        return state == "exited" && gone.Exit != 0 ? gone.Exit : 1;
+    }
+    let errRelay = relay(child.Stderr, _stderr ?? Stream.Stderr());
+    Fiber.Resume(errRelay, true);
+
+    let sock = await Stream.ConnectAsync("tcp", "127.0.0.1", port, 5000);
+    if (sock == nil) {
+        eprint("flarisdbg: cannot connect to the VM on port " + port);
+        Os.KillChild(child.Pid, 9);
+        await Os.WaitAsync(child.Pid);
+        return 1;
+    }
+    let dap = new Dap();
+    dap.sock = sock;
+    await dap.Request("initialize", { clientID: "flarisdbg", adapterID: "flaris", linesStartAt1: true, columnsStartAt1: true });
+    await dap.Request("launch", {});
+    await dap.Request("configurationDone", {});
+
+    let fdb = new Fdb();
+    fdb.dap = dap;
+    while (true) {
+        let ev = await dap.NextEvent();
+        if (ev == nil || ev.event == "terminated") break;
+        if (ev.event == "stopped") await fdb.OnStopped(ev.body);
+    }
+    Stream.Close(sock);
+    let done = await Os.WaitAsync(child.Pid);
+    Fiber.Await(outRelay);
+    Fiber.Await(errRelay);
+    return done.Exit;
+}

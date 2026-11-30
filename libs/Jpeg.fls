@@ -1,0 +1,970 @@
+// =============================================================================
+// Jpeg.fls - JPEG decoder for Flaris.
+// Version: 1.0
+//
+// Decodes baseline, extended sequential (SOF1) and progressive (SOF2)
+// Huffman-coded JPEG into the block of 32-bit 0xAARRGGBB words, row-major,
+// stride == width, that Png, Tiff and Graphics use. The arithmetic is
+// libjpeg-turbo's default - its integer ("islow") IDCT, its fancy (triangle)
+// upsampling of 2x1, 1x2 and 2x2 subsampled chroma, and its fixed-point
+// YCbCr->RGB tables - so the pixels are the ones libjpeg-turbo produces, and
+// with it Pillow, ImageMagick and most browsers; tests/test_jpeg.fls holds the
+// two to an exact match.
+//
+// Usage:
+//   import { Jpeg } from library("Jpeg", "1.0");
+//
+//   let img = Jpeg.Load("photo.jpg");     // { Width, Height, Pixels, Components,
+//                                         //   Progressive, Orientation } | nil
+//   let same = Jpeg.Decode(bytes);
+//   let head = Jpeg.Info(bytes);          // the same fields but Pixels, from the
+//                                         // headers alone - nothing is decoded
+//   Jpeg.IsJpeg(bytes)                    // starts with FF D8 FF
+//
+//   Graphics.FromFile and Graphics.DrawImage read JPEG through this library.
+//
+// Supported: 1 component (grayscale), 3 (YCbCr, or RGB when an Adobe marker
+// says transform 0 or the component ids are 'R' 'G' 'B'), 4 (Adobe CMYK and
+// YCCK, converted to RGB as Pillow does); 8-bit samples; sampling factors 1-4
+// in any combination; restart intervals; 8- and 16-bit quantization tables.
+// Not supported (nil): arithmetic coding, 12-bit samples, lossless and
+// hierarchical JPEG - all rare outside medical imaging.
+//
+// Orientation is the EXIF orientation tag, 1 (upright) when there is none.
+// The pixels are returned as stored, not rotated: a phone photo with 6 or 8
+// comes back on its side.
+//
+// Limits: 16384 pixels per side (the Gfx surface cap) and maxPixels (default
+// Jpeg.MAX_PIXELS, 64 M) - the size comes from the file, so both are checked
+// before anything is allocated for it:
+//     Jpeg.Decode(bytes, { maxPixels: 4096 * 4096 })
+// A progressive image holds every coefficient until its last scan, 8 bytes
+// each: 12 bytes per pixel for 4:2:0 colour, 24 for 4:4:4. Measured on an
+// Apple M5: a 1024 x 768 photo decodes in 0.1 to 0.2 s.
+//
+// Damaged or truncated data gives nil, never an exception.
+// =============================================================================
+
+// ---- tables built once, read-only afterwards ----------------------------------
+
+// The zigzag scan as natural (row-major) indexes, walked rather than typed in.
+// 16 extra entries point at 63, as in libjpeg, so a run that overshoots the
+// block in damaged data writes there instead of past the end.
+fn _naturalOrder(): [int] {
+    let zz = Array.Create(80, Type.Int);
+    var k = 0;
+    iter (s from 0 to 15) {
+        iter (i from 0 to s + 1) {
+            let a = (s % 2 == 0) ? s - i : i;       // even diagonals run upwards
+            let row = a;
+            let col = s - a;
+            if (row < 8 && col < 8) { zz[k] = row * 8 + col; k += 1; }
+        }
+    }
+    iter (i from 64 to 80) { zz[i] = 63; }
+    return zz;
+}
+
+// libjpeg's post-IDCT range limit, indexed by (value & 1023): value + 128
+// clamped to 0..255 for -512..511, and wrapping the same way outside.
+fn _idctLimit(): block {
+    let t = Buffer.Create(1024, 1);
+    iter (i from 0 to 1024) {
+        if (i < 128) { t[i] = 128 + i; }
+        else if (i < 512) { t[i] = 255; }
+        else if (i < 896) { t[i] = 0; }
+        else { t[i] = i - 896; }
+    }
+    return t;
+}
+
+fn _fix16(x: float): int { return int(x * 65536.0 + 0.5); }
+
+// jdcolor.c's tables: [Cr->R, Cb->B, Cr->G, Cb->G], each indexed by the sample.
+fn _yccTables() {
+    let crr = Array.Create(256, Type.Int);
+    let cbb = Array.Create(256, Type.Int);
+    let crg = Array.Create(256, Type.Int);
+    let cbg = Array.Create(256, Type.Int);
+    let half = 32768;
+    iter (i from 0 to 256) {
+        let x = i - 128;
+        crr[i] = (_fix16(1.402) * x + half) >> 16;
+        cbb[i] = (_fix16(1.772) * x + half) >> 16;
+        crg[i] = -_fix16(0.71414) * x;
+        cbg[i] = -_fix16(0.34414) * x + half;
+    }
+    return [crr, cbb, crg, cbg];
+}
+
+global _ZZ: [int] = _naturalOrder();
+global _LIMIT: block = _idctLimit();
+global _YCC = _yccTables();
+
+// ---- the integer IDCT (jidctint.c, jpeg_idct_islow) --------------------------
+//
+// c holds 64 dequantized coefficients in natural order from `co`; ws is a
+// 64-entry workspace. Writes 8 rows of 8 samples to out at off, stride apart.
+
+fn _idct(c: [int], co: int, ws: [int], out: block, off: int, stride: int, lim: block) {
+    // Pass 1: columns, into the workspace, scaled up by 2^2.
+    iter (col from 0 to 8) {
+        let b = co + col;
+        if (c[b + 8] == 0 && c[b + 16] == 0 && c[b + 24] == 0 && c[b + 32] == 0
+            && c[b + 40] == 0 && c[b + 48] == 0 && c[b + 56] == 0) {
+            let dc = c[b] * 4;
+            iter (r from 0 to 8) { ws[r * 8 + col] = dc; }
+            continue;
+        }
+        var z2 = c[b + 16];
+        var z3 = c[b + 48];
+        var z1 = (z2 + z3) * 4433;
+        var tmp2 = z1 + z3 * -15137;
+        var tmp3 = z1 + z2 * 6270;
+        z2 = c[b];
+        z3 = c[b + 32];
+        var tmp0 = (z2 + z3) * 8192;
+        var tmp1 = (z2 - z3) * 8192;
+        let tmp10 = tmp0 + tmp3;
+        let tmp13 = tmp0 - tmp3;
+        let tmp11 = tmp1 + tmp2;
+        let tmp12 = tmp1 - tmp2;
+        tmp0 = c[b + 56];
+        tmp1 = c[b + 40];
+        tmp2 = c[b + 24];
+        tmp3 = c[b + 8];
+        z1 = tmp0 + tmp3;
+        z2 = tmp1 + tmp2;
+        z3 = tmp0 + tmp2;
+        var z4 = tmp1 + tmp3;
+        let z5 = (z3 + z4) * 9633;
+        tmp0 = tmp0 * 2446;
+        tmp1 = tmp1 * 16819;
+        tmp2 = tmp2 * 25172;
+        tmp3 = tmp3 * 12299;
+        z1 = z1 * -7373;
+        z2 = z2 * -20995;
+        z3 = z3 * -16069 + z5;
+        z4 = z4 * -3196 + z5;
+        tmp0 = tmp0 + z1 + z3;
+        tmp1 = tmp1 + z2 + z4;
+        tmp2 = tmp2 + z2 + z3;
+        tmp3 = tmp3 + z1 + z4;
+        ws[col]      = (tmp10 + tmp3 + 1024) >> 11;
+        ws[56 + col] = (tmp10 - tmp3 + 1024) >> 11;
+        ws[8 + col]  = (tmp11 + tmp2 + 1024) >> 11;
+        ws[48 + col] = (tmp11 - tmp2 + 1024) >> 11;
+        ws[16 + col] = (tmp12 + tmp1 + 1024) >> 11;
+        ws[40 + col] = (tmp12 - tmp1 + 1024) >> 11;
+        ws[24 + col] = (tmp13 + tmp0 + 1024) >> 11;
+        ws[32 + col] = (tmp13 - tmp0 + 1024) >> 11;
+    }
+    // Pass 2: rows, out to the samples, descaled by 2^18 and range-limited.
+    iter (row from 0 to 8) {
+        let w = row * 8;
+        let o = off + row * stride;
+        if (ws[w + 1] == 0 && ws[w + 2] == 0 && ws[w + 3] == 0 && ws[w + 4] == 0
+            && ws[w + 5] == 0 && ws[w + 6] == 0 && ws[w + 7] == 0) {
+            let v = lim[((ws[w] + 16) >> 5) & 1023];
+            iter (i from 0 to 8) { out[o + i] = v; }
+            continue;
+        }
+        var z2 = ws[w + 2];
+        var z3 = ws[w + 6];
+        var z1 = (z2 + z3) * 4433;
+        var tmp2 = z1 + z3 * -15137;
+        var tmp3 = z1 + z2 * 6270;
+        var tmp0 = (ws[w] + ws[w + 4]) * 8192;
+        var tmp1 = (ws[w] - ws[w + 4]) * 8192;
+        let tmp10 = tmp0 + tmp3;
+        let tmp13 = tmp0 - tmp3;
+        let tmp11 = tmp1 + tmp2;
+        let tmp12 = tmp1 - tmp2;
+        tmp0 = ws[w + 7];
+        tmp1 = ws[w + 5];
+        tmp2 = ws[w + 3];
+        tmp3 = ws[w + 1];
+        z1 = tmp0 + tmp3;
+        z2 = tmp1 + tmp2;
+        z3 = tmp0 + tmp2;
+        var z4 = tmp1 + tmp3;
+        let z5 = (z3 + z4) * 9633;
+        tmp0 = tmp0 * 2446;
+        tmp1 = tmp1 * 16819;
+        tmp2 = tmp2 * 25172;
+        tmp3 = tmp3 * 12299;
+        z1 = z1 * -7373;
+        z2 = z2 * -20995;
+        z3 = z3 * -16069 + z5;
+        z4 = z4 * -3196 + z5;
+        tmp0 = tmp0 + z1 + z3;
+        tmp1 = tmp1 + z2 + z4;
+        tmp2 = tmp2 + z2 + z3;
+        tmp3 = tmp3 + z1 + z4;
+        out[o]     = lim[((tmp10 + tmp3 + 131072) >> 18) & 1023];
+        out[o + 7] = lim[((tmp10 - tmp3 + 131072) >> 18) & 1023];
+        out[o + 1] = lim[((tmp11 + tmp2 + 131072) >> 18) & 1023];
+        out[o + 6] = lim[((tmp11 - tmp2 + 131072) >> 18) & 1023];
+        out[o + 2] = lim[((tmp12 + tmp1 + 131072) >> 18) & 1023];
+        out[o + 5] = lim[((tmp12 - tmp1 + 131072) >> 18) & 1023];
+        out[o + 3] = lim[((tmp13 + tmp0 + 131072) >> 18) & 1023];
+        out[o + 4] = lim[((tmp13 - tmp0 + 131072) >> 18) & 1023];
+    }
+}
+
+// ---- Huffman tables and the bit reader ----------------------------------------
+
+// A table from a DHT segment: a 9-bit lookup ((length << 8) | symbol, 0 for a
+// longer code) plus the canonical code ranges for the codes of 10-16 bits.
+class _Huff {
+    let fast: [int] = nil;
+    let maxcode: [int] = nil;
+    let valptr: [int] = nil;
+    let mincode: [int] = nil;
+    let vals: [int] = nil;
+
+    // counts[1..16] and the symbols; nil when the counts describe no valid code.
+    fn static Build(counts: [int], vals: [int]) {
+        let h = new _Huff();
+        h.fast = Array.Create(512, Type.Int);
+        h.maxcode = Array.Create(18, Type.Int);
+        h.valptr = Array.Create(17, Type.Int);
+        h.mincode = Array.Create(17, Type.Int);
+        h.vals = vals;
+        var code = 0;
+        var k = 0;
+        iter (l from 1 to 17) {
+            h.valptr[l] = k;
+            h.mincode[l] = code;
+            iter (i from 0 to counts[l]) {
+                if (l <= 9) {
+                    let shift = 9 - l;
+                    let base = code << shift;
+                    iter (j from 0 to (1 << shift)) { h.fast[base + j] = (l << 8) | vals[k]; }
+                }
+                code += 1;
+                k += 1;
+            }
+            if (code > (1 << l)) { return nil; }
+            h.maxcode[l] = (counts[l] > 0) ? code - 1 : -1;
+            code = code << 1;
+        }
+        return h;
+    }
+}
+
+// Entropy-coded bytes: 0xFF 0x00 is a data 0xFF; any other 0xFF xx is a marker,
+// which ends the data - from there zero bits are fed, as libjpeg does.
+class _Bits {
+    let d: block = nil;
+    let n: int = 0;
+    let pos: int = 0;
+    let buf: int = 0;
+    let cnt: int = 0;
+    let marker: int = 0;       // the marker the data ran into, 0 while none
+    let markerPos: int = 0;    // where its 0xFF is
+    let padded: int = 0;       // zero bytes fed past the end of the file
+
+    fn Constructor(d: block, pos: int) {
+        this.d = d;
+        this.n = len(d);
+        this.pos = pos;
+    }
+
+    fn Fill() {
+        while (this.cnt <= 48) {
+            var b = 0;
+            if (this.marker == 0) {
+                if (this.pos >= this.n) {
+                    this.marker = -1;
+                    this.padded += 1;
+                } else {
+                    b = this.d[this.pos];
+                    if (b == 0xFF) {
+                        let nx = (this.pos + 1 < this.n) ? this.d[this.pos + 1] : -1;
+                        if (nx == 0) {
+                            this.pos += 2;
+                        } else {
+                            this.marker = (nx < 0) ? -1 : nx;
+                            this.markerPos = this.pos;
+                            b = 0;
+                        }
+                    } else {
+                        this.pos += 1;
+                    }
+                }
+            }
+            else if (this.marker < 0) { this.padded += 1; }
+            this.buf = (this.buf << 8) | b;
+            this.cnt += 8;
+        }
+    }
+
+    fn Bits(k: int): int {
+        if (k == 0) { return 0; }
+        if (this.cnt < k) { this.Fill(); }
+        this.cnt -= k;
+        let v = (this.buf >> this.cnt) & ((1 << k) - 1);
+        this.buf = this.buf & ((1 << this.cnt) - 1);
+        return v;
+    }
+
+    fn Bit(): int { return this.Bits(1); }
+
+    // The next Huffman symbol, -1 for a code the table does not have.
+    fn Decode(h: _Huff): int {
+        if (this.cnt < 16) { this.Fill(); }
+        let peek = (this.buf >> (this.cnt - 16)) & 0xFFFF;
+        let f = h.fast[peek >> 7];
+        if (f != 0) {
+            this.cnt -= f >> 8;
+            this.buf = this.buf & ((1 << this.cnt) - 1);
+            return f & 255;
+        }
+        var l = 10;
+        while (l <= 16) {
+            let code = peek >> (16 - l);
+            if (code <= h.maxcode[l]) {
+                this.cnt -= l;
+                this.buf = this.buf & ((1 << this.cnt) - 1);
+                let i = h.valptr[l] + code - h.mincode[l];
+                return (i >= 0 && i < len(h.vals)) ? h.vals[i] : -1;
+            }
+            l += 1;
+        }
+        return -1;
+    }
+
+    // An s-bit magnitude and its sign, as JPEG codes coefficient differences.
+    fn Receive(s: int): int {
+        let v = this.Bits(s);
+        return (v < (1 << (s - 1))) ? v - ((1 << s) - 1) : v;
+    }
+
+    // At a restart: drop the bits left in the byte and step over RSTn.
+    fn Restart(): bool {
+        this.buf = 0;
+        this.cnt = 0;
+        if (this.marker == 0) {
+            // Not reached yet: it should be next.
+            while (this.pos + 1 < this.n && !(this.d[this.pos] == 0xFF && this.d[this.pos + 1] != 0 && this.d[this.pos + 1] != 0xFF)) {
+                this.pos += 1;
+            }
+            if (this.pos + 1 >= this.n) { return false; }
+            this.marker = this.d[this.pos + 1];
+            this.markerPos = this.pos;
+        }
+        if (this.marker < 0xD0 || this.marker > 0xD7) { return false; }
+        this.pos = this.markerPos + 2;
+        this.marker = 0;
+        return true;
+    }
+}
+
+// ---- the decoder ---------------------------------------------------------------
+
+class _Comp {
+    let id: int = 0;
+    let h: int = 1;
+    let v: int = 1;
+    let tq: int = 0;
+    let dsW: int = 0;          // samples per line, before upsampling
+    let dsH: int = 0;
+    let bw: int = 0;           // blocks per line in a scan of this component alone
+    let bh: int = 0;
+    let aw: int = 0;           // blocks per line allocated: whole MCUs when interleaved
+    let ah: int = 0;
+    let plane: block = nil;    // aw*8 x ah*8 samples
+    let coef: [int] = nil;     // progressive: 64 coefficients per allocated block
+    let q: [int] = nil;        // the quantization table, latched at its first scan
+    let pred: int = 0;
+}
+
+class _Jpeg {
+    let d: block = nil;
+    let W: int = 0;
+    let H: int = 0;
+    let comps = [];
+    let nc: int = 0;
+    let hmax: int = 1;
+    let vmax: int = 1;
+    let mcusX: int = 0;
+    let mcusY: int = 0;
+    let progressive: bool = false;
+    let qt = [nil, nil, nil, nil];
+    let dc = [nil, nil, nil, nil];
+    let ac = [nil, nil, nil, nil];
+    let ri: int = 0;
+    let adobe: int = -1;       // the Adobe transform flag, -1 without the marker
+    let jfif: bool = false;
+    let orientation: int = 1;
+    let scans: int = 0;
+    let eobrun: int = 0;
+    let tmp: [int] = nil;
+    let ws: [int] = nil;
+
+    fn static U16(d: block, p: int): int { return (d[p] << 8) | d[p + 1]; }
+
+    fn Frame(p: int, n: int, maxPixels: int): bool {
+        let d = this.d;
+        if (n < 6 || d[p] != 8) { return false; }                  // 8-bit samples only
+        this.H = _Jpeg.U16(d, p + 1);
+        this.W = _Jpeg.U16(d, p + 3);
+        let nc = d[p + 5];
+        if (this.W < 1 || this.H < 1 || this.W > Jpeg.MAX_DIM || this.H > Jpeg.MAX_DIM) { return false; }
+        if (this.W * this.H > maxPixels) { return false; }
+        if (nc != 1 && nc != 3 && nc != 4) { return false; }
+        this.nc = nc;
+        if (n < 6 + nc * 3) { return false; }
+        this.comps = [];
+        iter (i from 0 to nc) {
+            let c = new _Comp();
+            c.id = d[p + 6 + i * 3];
+            c.h = d[p + 7 + i * 3] >> 4;
+            c.v = d[p + 7 + i * 3] & 15;
+            c.tq = d[p + 8 + i * 3];
+            if (c.h < 1 || c.h > 4 || c.v < 1 || c.v > 4 || c.tq > 3) { return false; }
+            Array.Append(this.comps, c);
+        }
+        if (nc == 1) { this.comps[0].h = 1; this.comps[0].v = 1; }    // one component: every block is an MCU
+        this.hmax = 1;
+        this.vmax = 1;
+        foreach (c in this.comps) {
+            this.hmax = Math.Max(this.hmax, c.h);
+            this.vmax = Math.Max(this.vmax, c.v);
+        }
+        this.mcusX = (this.W + 8 * this.hmax - 1) / (8 * this.hmax);
+        this.mcusY = (this.H + 8 * this.vmax - 1) / (8 * this.vmax);
+        foreach (c in this.comps) {
+            if (this.hmax % c.h != 0 || this.vmax % c.v != 0) { return false; }   // fractional sampling
+            c.dsW = (this.W * c.h + this.hmax - 1) / this.hmax;
+            c.dsH = (this.H * c.v + this.vmax - 1) / this.vmax;
+            c.bw = (c.dsW + 7) / 8;
+            c.bh = (c.dsH + 7) / 8;
+            c.aw = (nc == 1) ? c.bw : this.mcusX * c.h;
+            c.ah = (nc == 1) ? c.bh : this.mcusY * c.v;
+            c.plane = Buffer.Create(c.aw * 8 * c.ah * 8, 1);
+            if (this.progressive) { c.coef = Array.Create(c.aw * c.ah * 64, Type.Int); }
+        }
+        this.tmp = Array.Create(64, Type.Int);
+        this.ws = Array.Create(64, Type.Int);
+        return true;
+    }
+
+    fn Dqt(p: int, n: int): bool {
+        let d = this.d;
+        var at = p;
+        while (at < p + n) {
+            let pq = d[at] >> 4;
+            let id = d[at] & 15;
+            let size = (pq == 0) ? 64 : 128;
+            if (id > 3 || pq > 1 || at + 1 + size > p + n) { return false; }
+            let q = Array.Create(64, Type.Int);
+            iter (k from 0 to 64) {
+                q[_ZZ[k]] = (pq == 0) ? d[at + 1 + k] : _Jpeg.U16(d, at + 1 + k * 2);
+            }
+            this.qt[id] = q;
+            at += 1 + size;
+        }
+        return true;
+    }
+
+    fn Dht(p: int, n: int): bool {
+        let d = this.d;
+        var at = p;
+        while (at < p + n) {
+            if (at + 17 > p + n) { return false; }
+            let tc = d[at] >> 4;
+            let th = d[at] & 15;
+            if (tc > 1 || th > 3) { return false; }
+            let counts = Array.Create(17, Type.Int);
+            var total = 0;
+            iter (l from 1 to 17) { counts[l] = d[at + l]; total += counts[l]; }
+            if (total > 256 || at + 17 + total > p + n) { return false; }
+            let vals = Array.Create(total, Type.Int);
+            iter (i from 0 to total) { vals[i] = d[at + 17 + i]; }
+            let h = _Huff.Build(counts, vals);
+            if (h == nil) { return false; }
+            if (tc == 0) { this.dc[th] = h; } else { this.ac[th] = h; }
+            at += 17 + total;
+        }
+        return true;
+    }
+
+    fn App(m: int, p: int, n: int) {
+        let d = this.d;
+        if (m == 0xE0 && n >= 5 && d[p] == 0x4A && d[p + 1] == 0x46 && d[p + 2] == 0x49 && d[p + 3] == 0x46 && d[p + 4] == 0) {
+            this.jfif = true;
+        } else if (m == 0xEE && n >= 12 && d[p] == 0x41 && d[p + 1] == 0x64 && d[p + 2] == 0x6F && d[p + 3] == 0x62 && d[p + 4] == 0x65) {
+            this.adobe = d[p + 11];
+        } else if (m == 0xE1 && n >= 14 && d[p] == 0x45 && d[p + 1] == 0x78 && d[p + 2] == 0x69 && d[p + 3] == 0x66 && d[p + 4] == 0 && d[p + 5] == 0) {
+            this.Exif(p + 6, n - 6);
+        }
+    }
+
+    // The orientation tag (0x0112) of IFD0, in either byte order.
+    fn Exif(t: int, n: int) {
+        let d = this.d;
+        if (n < 8) { return; }
+        let le = d[t] == 0x49 && d[t + 1] == 0x49;
+        if (!le && !(d[t] == 0x4D && d[t + 1] == 0x4D)) { return; }
+        let u16 = fn(o: int): int { return le ? (d[t + o] | (d[t + o + 1] << 8)) : ((d[t + o] << 8) | d[t + o + 1]); };
+        let ifd = le ? (d[t + 4] | (d[t + 5] << 8) | (d[t + 6] << 16) | (d[t + 7] << 24))
+                     : ((d[t + 4] << 24) | (d[t + 5] << 16) | (d[t + 6] << 8) | d[t + 7]);
+        if (ifd < 8 || ifd + 2 > n) { return; }
+        let count = u16(ifd);
+        iter (i from 0 to count) {
+            let e = ifd + 2 + i * 12;
+            if (e + 12 > n) { return; }
+            if (u16(e) == 0x0112) {
+                let v = u16(e + 8);
+                if (v >= 1 && v <= 8) { this.orientation = v; }
+                return;
+            }
+        }
+    }
+
+    // One scan from its SOS header at p (n bytes); the position after its
+    // entropy-coded data, -1 when it cannot be decoded.
+    fn Scan(p: int, n: int): int {
+        let d = this.d;
+        if (len(this.comps) == 0 || n < 1) { return -1; }
+        let ns = d[p];
+        if (ns < 1 || ns > 4 || n != 4 + ns * 2) { return -1; }
+        let sc = [];
+        iter (i from 0 to ns) {
+            let cid = d[p + 1 + i * 2];
+            var c = nil;
+            foreach (x in this.comps) { if (x.id == cid) { c = x; } }
+            if (c == nil || Array.Contains(sc, c)) { return -1; }
+            c.pred = 0;
+            if (c.q == nil) {
+                c.q = this.qt[c.tq];
+                if (c.q == nil) { return -1; }
+            }
+            Array.Append(sc, c);
+            Array.Append(sc, d[p + 2 + i * 2]);
+        }
+        let ss = d[p + 1 + ns * 2];
+        let se = d[p + 2 + ns * 2];
+        let ah = d[p + 3 + ns * 2] >> 4;
+        let al = d[p + 3 + ns * 2] & 15;
+        if (this.progressive) {
+            if (ss > se || se > 63 || al > 13 || (ss == 0 && se != 0) || (ss > 0 && ns != 1)) { return -1; }
+        } else if (ss != 0 || se != 63 || ah != 0 || al != 0) {
+            return -1;
+        }
+        // Tables: DC for a sequential scan or a first DC scan, AC for the rest.
+        let dct = [];
+        let act = [];
+        iter (i from 0 to ns) {
+            let t = sc[i * 2 + 1];
+            let td = this.dc[(t >> 4) & 3];
+            let ta = this.ac[t & 3];
+            let needDc = !this.progressive || (ss == 0 && ah == 0);
+            let needAc = !this.progressive ? true : ss > 0;
+            if ((needDc && td == nil) || (needAc && ta == nil)) { return -1; }
+            Array.Append(dct, td);
+            Array.Append(act, ta);
+        }
+        this.scans += 1;
+        this.eobrun = 0;
+        let r = new _Bits(d, p + n);
+        let single = ns == 1;
+        let c0 = sc[0];
+        let total = single ? c0.bw * c0.bh : this.mcusX * this.mcusY;
+        var todo = this.ri;
+        iter (m from 0 to total) {
+            if (this.ri > 0) {
+                if (todo == 0) {
+                    if (!r.Restart()) { return -1; }
+                    todo = this.ri;
+                    iter (i from 0 to ns) { sc[i * 2].pred = 0; }
+                    this.eobrun = 0;
+                }
+                todo -= 1;
+            }
+            if (single) {
+                let bx = m % c0.bw;
+                let by = m / c0.bw;
+                if (!this.Block(r, c0, dct[0], act[0], bx, by, ss, se, ah, al)) { return -1; }
+            } else {
+                let mx = m % this.mcusX;
+                let my = m / this.mcusX;
+                iter (i from 0 to ns) {
+                    let c = sc[i * 2];
+                    iter (v from 0 to c.v) {
+                        iter (h from 0 to c.h) {
+                            if (!this.Block(r, c, dct[i], act[i], mx * c.h + h, my * c.v + v, ss, se, ah, al)) { return -1; }
+                        }
+                    }
+                }
+            }
+        }
+        // Bits taken from past the end of the file mean it was cut short. Zero
+        // bits fed at a marker are normal at the end of a scan, as in libjpeg.
+        if (r.padded * 8 > r.cnt) { return -1; }
+        return (r.marker > 0) ? r.markerPos : r.pos;
+    }
+
+    fn Block(r: _Bits, c: _Comp, dct, act, bx: int, by: int, ss: int, se: int, ah: int, al: int): bool {
+        if (!this.progressive) {
+            let t = this.tmp;
+            let q = c.q;
+            iter (i from 0 to 64) { t[i] = 0; }
+            let s0 = r.Decode(dct);
+            if (s0 < 0 || s0 > 16) { return false; }
+            c.pred = c.pred + ((s0 == 0) ? 0 : r.Receive(s0));
+            t[0] = c.pred * q[0];
+            var k = 1;
+            while (k < 64) {
+                let rs = r.Decode(act);
+                if (rs < 0) { return false; }
+                let s = rs & 15;
+                if (s == 0) {
+                    if (rs != 0xF0) { break; }
+                    k += 16;
+                } else {
+                    k += rs >> 4;
+                    let z = _ZZ[k];
+                    t[z] = r.Receive(s) * q[z];
+                    k += 1;
+                }
+            }
+            let stride = c.aw * 8;
+            _idct(t, 0, this.ws, c.plane, by * 8 * stride + bx * 8, stride, _LIMIT);
+            return true;
+        }
+        let co = c.coef;
+        let base = (by * c.aw + bx) * 64;
+        if (ss == 0) {
+            if (ah == 0) {
+                let s0 = r.Decode(dct);
+                if (s0 < 0 || s0 > 16) { return false; }
+                c.pred = c.pred + ((s0 == 0) ? 0 : r.Receive(s0));
+                co[base] = c.pred * (1 << al);
+            } else if (r.Bit() == 1) {
+                co[base] = co[base] | (1 << al);
+            }
+            return true;
+        }
+        if (ah == 0) {
+            if (this.eobrun > 0) { this.eobrun -= 1; return true; }
+            var k = ss;
+            while (k <= se) {
+                let rs = r.Decode(act);
+                if (rs < 0) { return false; }
+                let s = rs & 15;
+                let run = rs >> 4;
+                if (s == 0) {
+                    if (run < 15) {
+                        this.eobrun = (1 << run) - 1;
+                        if (run > 0) { this.eobrun += r.Bits(run); }
+                        break;
+                    }
+                    k += 16;
+                } else {
+                    k += run;
+                    co[base + _ZZ[k]] = r.Receive(s) * (1 << al);
+                    k += 1;
+                }
+            }
+            return true;
+        }
+        // AC refinement: one more bit for every coefficient already nonzero,
+        // and new coefficients of magnitude 1 placed among the zeros.
+        let p1 = 1 << al;
+        let m1 = -1 << al;
+        var k = ss;
+        if (this.eobrun > 0) {
+            this.eobrun -= 1;
+            while (k <= se) {
+                let z = base + _ZZ[k];
+                if (co[z] != 0 && r.Bit() == 1 && (co[z] & p1) == 0) { co[z] = co[z] + ((co[z] > 0) ? p1 : m1); }
+                k += 1;
+            }
+            return true;
+        }
+        while (k <= se) {
+            let rs = r.Decode(act);
+            if (rs < 0) { return false; }
+            let s = rs & 15;
+            var run = rs >> 4;
+            var val = 0;
+            if (s == 0) {
+                if (run < 15) {
+                    this.eobrun = (1 << run) - 1;
+                    if (run > 0) { this.eobrun += r.Bits(run); }
+                    run = 64;                        // refine the rest of this block, place nothing
+                }
+            } else {
+                if (s != 1) { return false; }
+                val = (r.Bit() == 1) ? p1 : m1;
+            }
+            while (k <= se) {
+                let z = base + _ZZ[k];
+                k += 1;
+                if (co[z] != 0) {
+                    if (r.Bit() == 1 && (co[z] & p1) == 0) { co[z] = co[z] + ((co[z] > 0) ? p1 : m1); }
+                } else {
+                    if (run == 0) {
+                        if (val != 0) { co[z] = val; }
+                        break;
+                    }
+                    run -= 1;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Progressive: dequantize every block and run the IDCT, once all scans are in.
+    fn Finish() {
+        let t = this.tmp;
+        foreach (c in this.comps) {
+            let stride = c.aw * 8;
+            let q = c.q ?? this.qt[c.tq];
+            if (q == nil) { continue; }
+            iter (by from 0 to c.ah) {
+                iter (bx from 0 to c.aw) {
+                    let base = (by * c.aw + bx) * 64;
+                    iter (i from 0 to 64) { t[i] = c.coef[base + i] * q[i]; }
+                    _idct(t, 0, this.ws, c.plane, by * 8 * stride + bx * 8, stride, _LIMIT);
+                }
+            }
+            c.coef = nil;
+        }
+    }
+
+    // One component at full resolution, W x H, as libjpeg-turbo upsamples it.
+    fn Upsample(c: _Comp): block {
+        let W = this.W;
+        let H = this.H;
+        let src = c.plane;
+        let sw = c.aw * 8;
+        let out = Buffer.Create(W * H, 1);
+        let hf = this.hmax / c.h;
+        let vf = this.vmax / c.v;
+        let dw = c.dsW;
+        let dh = c.dsH;
+        if (hf == 1 && vf == 1) {
+            iter (y from 0 to H) { Buffer.Copy(src, y * sw, out, y * W, W); }
+            return out;
+        }
+        if (hf == 2 && vf == 1 && dw > 2) {
+            let row = Buffer.Create(dw * 2, 1);
+            iter (y from 0 to H) {
+                let s = y * sw;
+                row[0] = src[s];
+                row[1] = (src[s] * 3 + src[s + 1] + 2) >> 2;
+                iter (x from 1 to dw - 1) {
+                    let a = src[s + x] * 3;
+                    row[2 * x] = (a + src[s + x - 1] + 1) >> 2;
+                    row[2 * x + 1] = (a + src[s + x + 1] + 2) >> 2;
+                }
+                let l = dw - 1;
+                row[2 * l] = (src[s + l] * 3 + src[s + l - 1] + 1) >> 2;
+                row[2 * l + 1] = src[s + l];
+                Buffer.Copy(row, 0, out, y * W, W);
+            }
+            return out;
+        }
+        if (hf == 1 && vf == 2) {
+            iter (y from 0 to H) {
+                let r = y >> 1;
+                let far = Math.Min(Math.Max(((y & 1) == 0) ? r - 1 : r + 1, 0), dh - 1);
+                let bias = ((y & 1) == 0) ? 1 : 2;
+                let s = r * sw;
+                let f = far * sw;
+                let o = y * W;
+                iter (x from 0 to W) { out[o + x] = (src[s + x] * 3 + src[f + x] + bias) >> 2; }
+            }
+            return out;
+        }
+        if (hf == 2 && vf == 2 && dw > 2) {
+            let row = Buffer.Create(dw * 2, 1);
+            let sum = Array.Create(dw, Type.Int);
+            iter (y from 0 to H) {
+                let r = y >> 1;
+                let far = Math.Min(Math.Max(((y & 1) == 0) ? r - 1 : r + 1, 0), dh - 1);
+                let s = r * sw;
+                let f = far * sw;
+                iter (x from 0 to dw) { sum[x] = src[s + x] * 3 + src[f + x]; }
+                row[0] = (sum[0] * 4 + 8) >> 4;
+                row[1] = (sum[0] * 3 + sum[1] + 7) >> 4;
+                iter (x from 1 to dw - 1) {
+                    row[2 * x] = (sum[x] * 3 + sum[x - 1] + 8) >> 4;
+                    row[2 * x + 1] = (sum[x] * 3 + sum[x + 1] + 7) >> 4;
+                }
+                let l = dw - 1;
+                row[2 * l] = (sum[l] * 3 + sum[l - 1] + 8) >> 4;
+                row[2 * l + 1] = (sum[l] * 4 + 7) >> 4;
+                Buffer.Copy(row, 0, out, y * W, W);
+            }
+            return out;
+        }
+        // Every other ratio, and narrow 2x images: each sample repeated.
+        iter (y from 0 to H) {
+            let s = (y / vf) * sw;
+            let o = y * W;
+            iter (x from 0 to W) { out[o + x] = src[s + x / hf]; }
+        }
+        return out;
+    }
+
+    fn Pixels(): block {
+        let W = this.W;
+        let H = this.H;
+        let n = W * H;
+        let px = Buffer.Create(n, 4);
+        let nc = len(this.comps);
+        if (nc == 1) {
+            let g = this.Upsample(this.comps[0]);
+            iter (i from 0 to n) {
+                let v = g[i];
+                px[i] = 0xFF000000 | (v << 16) | (v << 8) | v;
+            }
+            return px;
+        }
+        let p0 = this.Upsample(this.comps[0]);
+        let p1 = this.Upsample(this.comps[1]);
+        let p2 = this.Upsample(this.comps[2]);
+        let crr: [int] = _YCC[0];
+        let cbb: [int] = _YCC[1];
+        let crg: [int] = _YCC[2];
+        let cbg: [int] = _YCC[3];
+        let rgb = (nc == 3) && ((this.adobe == 0) || (!this.jfif && this.adobe < 0
+                  && this.comps[0].id == 82 && this.comps[1].id == 71 && this.comps[2].id == 66));
+        if (nc == 3) {
+            iter (i from 0 to n) {
+                var r = p0[i];
+                var g = p1[i];
+                var b = p2[i];
+                if (!rgb) {
+                    let y = r;
+                    r = Math.Min(Math.Max(y + crr[p2[i]], 0), 255);
+                    g = Math.Min(Math.Max(y + ((cbg[p1[i]] + crg[p2[i]]) >> 16), 0), 255);
+                    b = Math.Min(Math.Max(y + cbb[p1[i]], 0), 255);
+                }
+                px[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            }
+            return px;
+        }
+        // Four components: CMYK, or YCCK (YCbCr standing in for 255 - CMY).
+        // Adobe writes them inverted; Pillow undoes that and then computes
+        // R = (255 - K) * (255 - C) / 255 in its own rounding.
+        let p3 = this.Upsample(this.comps[3]);
+        let ycck = this.adobe > 0;                     // libjpeg: transform 0 is CMYK, any other YCCK
+        let inverted = this.adobe >= 0;
+        iter (i from 0 to n) {
+            var c = p0[i];
+            var m = p1[i];
+            var yy = p2[i];
+            if (ycck) {
+                let y = p0[i];
+                c = 255 - Math.Min(Math.Max(y + crr[p2[i]], 0), 255);
+                m = 255 - Math.Min(Math.Max(y + ((cbg[p1[i]] + crg[p2[i]]) >> 16), 0), 255);
+                yy = 255 - Math.Min(Math.Max(y + cbb[p1[i]], 0), 255);
+            }
+            var k = p3[i];
+            if (inverted) { c = 255 - c; m = 255 - m; yy = 255 - yy; k = 255 - k; }
+            let nk = 255 - k;
+            let tc = c * nk + 128;
+            let tm = m * nk + 128;
+            let ty = yy * nk + 128;
+            let r = Math.Min(Math.Max(nk - (((tc >> 8) + tc) >> 8), 0), 255);
+            let g = Math.Min(Math.Max(nk - (((tm >> 8) + tm) >> 8), 0), 255);
+            let b = Math.Min(Math.Max(nk - (((ty >> 8) + ty) >> 8), 0), 255);
+            px[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+        }
+        return px;
+    }
+
+    // Walk the markers. pixels false: stop at the first scan, for Info.
+    fn Run(maxPixels: int, pixels: bool): bool {
+        let d = this.d;
+        let n = len(d);
+        if (n < 4 || d[0] != 0xFF || d[1] != 0xD8) { return false; }
+        var pos = 2;
+        while (pos + 1 < n) {
+            if (d[pos] != 0xFF) { pos += 1; continue; }             // stray bytes between segments
+            let m = d[pos + 1];
+            if (m == 0xFF) { pos += 1; continue; }                   // fill bytes
+            if (m == 0) { pos += 2; continue; }                      // a stuffed byte left after a scan
+            pos += 2;
+            if (m == 0xD9) { break; }
+            if (m == 0x01 || (m >= 0xD0 && m <= 0xD8)) { continue; }
+            if (pos + 2 > n) { return false; }
+            let seg = _Jpeg.U16(d, pos);
+            if (seg < 2 || pos + seg > n) { return false; }
+            let p = pos + 2;
+            let len2 = seg - 2;
+            if (m == 0xC0 || m == 0xC1 || m == 0xC2) {
+                if (len(this.comps) > 0) { return false; }          // a second frame
+                this.progressive = m == 0xC2;
+                if (!pixels) {
+                    if (len2 < 6 || d[p] != 8) { return false; }
+                    this.H = _Jpeg.U16(d, p + 1);
+                    this.W = _Jpeg.U16(d, p + 3);
+                    this.nc = d[p + 5];
+                    return this.W > 0 && this.H > 0;
+                }
+                if (!this.Frame(p, len2, maxPixels)) { return false; }
+            } else if (m >= 0xC3 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) {
+                return false;                                        // lossless, hierarchical, arithmetic
+            } else if (m == 0xC4) {
+                if (!this.Dht(p, len2)) { return false; }
+            } else if (m == 0xDB) {
+                if (!this.Dqt(p, len2)) { return false; }
+            } else if (m == 0xDD) {
+                if (len2 < 2) { return false; }
+                this.ri = _Jpeg.U16(d, p);
+            } else if (m == 0xDA) {
+                let next = this.Scan(p, len2);
+                if (next < 0) { return false; }
+                pos = next;
+                continue;
+            } else if (m >= 0xE0 && m <= 0xEF) {
+                this.App(m, p, len2);
+            }
+            pos += seg;
+        }
+        if (this.scans == 0) { return false; }
+        if (this.progressive) { this.Finish(); }
+        return true;
+    }
+}
+
+class Jpeg {
+    const MAX_DIM = 16384;
+    const MAX_PIXELS = 67108864;
+
+    fn static IsJpeg(bytes): bool {
+        return Type.IsBlock(bytes) && len(bytes) >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
+    }
+
+    fn static Decode(bytes, opts?) : object|nil {
+        if (!Jpeg.IsJpeg(bytes)) { return nil; }
+        let j = new _Jpeg();
+        j.d = bytes;
+        let maxPixels = (opts != nil) ? (Object.TryGet(opts, "maxPixels", nil) ?? Jpeg.MAX_PIXELS) : Jpeg.MAX_PIXELS;
+        if (!j.Run(maxPixels, true)) { return nil; }
+        return { Width: j.W, Height: j.H, Pixels: j.Pixels(), Components: j.nc,
+                 Progressive: j.progressive, Orientation: j.orientation };
+    }
+
+    fn static Load(path: string, opts?) : object|nil {
+        let bytes = File.ReadAllBytes(path);
+        return (bytes == nil) ? nil : Jpeg.Decode(bytes, opts);
+    }
+
+    fn static Info(bytes) : object|nil {
+        if (!Jpeg.IsJpeg(bytes)) { return nil; }
+        let j = new _Jpeg();
+        j.d = bytes;
+        if (!j.Run(Jpeg.MAX_PIXELS, false)) { return nil; }
+        return { Width: j.W, Height: j.H, Components: j.nc, Progressive: j.progressive, Orientation: j.orientation };
+    }
+}
+
+export { Jpeg };

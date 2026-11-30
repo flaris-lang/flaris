@@ -1,0 +1,1754 @@
+// ==============================================================================================================
+//
+//                                                 FLARISFMT
+//                                            tools/flarisfmt.fls
+//
+// Canonical .fls layout. The VM has no formatter; this is it, with its own tokenizer, because the
+// layout needs the comments the compiler's tokenizer drops.
+//
+//   flarisfmt <file.fls|->          formatted source to stdout (`-` reads stdin)
+//   flarisfmt --write <file.fls>    rewrite the file in place when it changes
+//   flarisfmt --check <file.fls>    exit 1 when the file is not formatted (a CI gate)
+//   options: --indent=N (1-16, default 4)   --width=N (40-400, default 100)   --tabs
+//
+// The VM reads every flag it knows up to the first argument it does not, and --check is a VM flag
+// too - so run it as `flarisvm flarisfmt.fls -- --check x.fls`. A leading `--` is dropped here.
+//
+// The contract: every token is copied verbatim out of the source and only the whitespace between tokens
+// is chosen; the output is tokenized again and must give the input's exact token stream, or nothing is
+// written and the exit code is 1. A format can only move whitespace.
+//
+//   source ─► collect ─► prepass ─► emit ─► output ─► collect again ─► sameTokens? ─► result, else fail
+//
+// shortcut: the round trip re-tokenizes with this file's own tokenizer, not the compiler's, so the two
+// can drift; when the language gains or changes a token, update TOKENS and TOKENIZER in the same change.
+//
+// SECTIONS   TOKENS  ·  TOKENIZER  ·  COLLECT  ·  PREPASS  ·  SPACING & WIDTH  ·  WRITER & GROUPS  ·
+//            EMIT  ·  ROUND TRIP  ·  ENTRY POINT
+//
+// ==============================================================================================================
+
+// ==============================================================================================================
+//                                                    TOKENS
+// ==============================================================================================================
+
+// The compiler's token kinds in its order, plus CommentLine and CommentBlock: trivia there, tokens here.
+enum T {
+    Identifier, Keyword, IntLit, FloatLit, CharLit,
+    Eq, Neq, Lt, Gt, Lte, Gte, Assign, ApproxEq,
+    Plus, Minus, Multiply, Divide, Modulo, Power, Xor, BitOr, BitAnd, And, Or, Not, BitNot,
+    NullCoalescing, Increment, Decrement, Shl, Shr, Ushr,
+    PlusAssign, MinusAssign, MultiplyAssign, DivideAssign, ModuloAssign, PowerAssign,
+    ShlAssign, ShrAssign, UshrAssign, XorAssign, AndAssign, OrAssign,
+    LParen, RParen, LBrace, RBrace, LBracket, RBracket, Comma, Dot, Semicolon, Colon,
+    StrLit, Question, Arrow, Unknown, NullCoalescingAssign, In, Is,
+    CommentLine, CommentBlock, Error, StrInterp, Eof
+}
+
+// tokenizer.h's KeywordType, same order.
+enum K {
+    Fn, Let, For, Nil, While, If, Else, Return, Switch, Case, Default, Iter, From, To, Foreach,
+    Unknown, Try, In, Is, As, Catch, Break, Continue, True, False, Const, Export, Import, Class,
+    This, Throw, Yield, Async, Await, New, Enum, Breakpoint, Static, Guard, Inline, Super,
+    Finally, Library, Global, Do, Capture, Reserved
+}
+
+// Stamped by the prepass. A bracket carries the kind of group it opens or closes (also the emit
+// loop's group-stack kind); a ':' carries one of the colon roles.
+enum R { Top, Block, Switch, Object, List, Paren, Bracket, Ternary, KeyValue, CaseLabel, Extends }
+
+const FORCE_BREAK = 536870911;   // "never flat": wider than any margin, still safe to add a few of
+const MAX_DEPTH = 512;           // bracket nesting the prepass tracks; deeper shares the last slot
+const MAX_TOKEN_LENGTH = 1024;   // bytes in one identifier or number (consts.h)
+const MAX_INTERP_HOLES = 15;     // MAX_CALL_ARGUMENTS - 1
+
+// `in` / `is` are operator tokens, not keywords; `var` is `let`; reserved words have no construct yet.
+global KEYWORDS = {
+    "as": K.As, "do": K.Do, "fn": K.Fn, "if": K.If, "to": K.To,
+    "for": K.For, "new": K.New, "let": K.Let, "nil": K.Nil, "try": K.Try, "var": K.Let,
+    "case": K.Case, "else": K.Else, "iter": K.Iter, "from": K.From, "this": K.This, "true": K.True,
+    "enum": K.Enum,
+    "async": K.Async, "guard": K.Guard, "await": K.Await, "break": K.Break, "catch": K.Catch,
+    "class": K.Class, "const": K.Const, "false": K.False, "super": K.Super, "throw": K.Throw,
+    "while": K.While, "yield": K.Yield, "match": K.Reserved, "trait": K.Reserved,
+    "defer": K.Reserved, "using": K.Reserved,
+    "export": K.Export, "import": K.Import, "return": K.Return, "static": K.Static,
+    "switch": K.Switch, "inline": K.Inline, "global": K.Global, "struct": K.Reserved,
+    "public": K.Reserved,
+    "default": K.Default, "foreach": K.Foreach, "finally": K.Finally, "library": K.Library,
+    "capture": K.Capture, "private": K.Reserved,
+    "continue": K.Continue, "abstract": K.Reserved, "override": K.Reserved,
+    "interface": K.Reserved, "protected": K.Reserved, "namespace": K.Reserved,
+    "breakpoint": K.Breakpoint
+};
+
+class FTok {
+    let type: int = 0;
+    let kw: int = 0;
+    let start: int = 0;          // byte span in the source
+    let end: int = 0;
+    let line: int = 0;
+    let endLine: int = 0;
+    let text: string = "";       // the span's bytes, verbatim
+    let width: int = 0;          // display width, FORCE_BREAK for a token spanning lines
+    let mate: int = -1;          // matching bracket index, -1 if none/unbalanced
+    let prevSig: int = -1;       // previous non-comment token, -1 at start
+    let role: int = 0;
+    let prefixOp: bool = false;     // unary/prefix: no space after
+    let postfixOp: bool = false;    // postfix ++/--: no space before
+    let tightBefore: bool = false;  // hugs what precedes it (type union '|')
+    let tightAfter: bool = false;   // hugs what follows it (type union '|', cast ')')
+    let blankBefore: bool = false;
+    let ownLine: bool = false;      // started a line in the source
+    let doBlock: bool = false;      // '{'/'}' of a `do { ... } while (...)` body
+    let msg = nil;                  // T.Error: the message
+    let col: int = 0;               // T.Error: 1-based byte column
+}
+
+fn isComment(t): bool {
+    return t.type == T.CommentLine || t.type == T.CommentBlock;
+}
+
+fn isAssign(ty: int): bool {
+    return ty == T.Assign || (ty >= T.PlusAssign && ty <= T.OrAssign) || ty == T.NullCoalescingAssign;
+}
+
+// A keyword that is an ordinary name outside its own construct (tokenizer.c IsContextualKeyword).
+fn isContextualKeyword(k: int): bool {
+    return k == K.As || k == K.Default || k == K.Do || k == K.From || k == K.Global ||
+        k == K.Inline || k == K.Iter || k == K.Library || k == K.Static || k == K.To;
+}
+
+// ==============================================================================================================
+//                                                   TOKENIZER
+// ==============================================================================================================
+
+fn isIdentStart(c): bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+fn isIdentContinue(c): bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= '0' && c <= '9');
+}
+
+fn isDigit(c): bool {
+    return c >= '0' && c <= '9';
+}
+
+fn hexVal(c): int {
+    if (c >= '0' && c <= '9') return int(c) - 48;
+    if (c >= 'a' && c <= 'f') return int(c) - 87;
+    if (c >= 'A' && c <= 'F') return int(c) - 55;
+    return -1;
+}
+
+// Bytes in the valid UTF-8 sequence at s[i], or 0 (utils/utf8.c Utf8DecodeAt).
+fn utf8Len(s: string, i: int, n: int): int {
+    let b0 = int(s[i]);
+    if (b0 < 0x80) return 1;
+    if ((b0 & 0xC0) == 0x80) return 0;
+    if ((b0 & 0xE0) == 0xC0) {
+        if (i + 1 >= n) return 0;
+        let b1 = int(s[i + 1]);
+        if ((b1 & 0xC0) != 0x80) return 0;
+        if ((((b0 & 0x1F) << 6) | (b1 & 0x3F)) < 0x80) return 0;
+        return 2;
+    }
+    if ((b0 & 0xF0) == 0xE0) {
+        if (i + 2 >= n) return 0;
+        let b1 = int(s[i + 1]);
+        let b2 = int(s[i + 2]);
+        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return 0;
+        let v = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+        if (v < 0x800 || (v >= 0xD800 && v <= 0xDFFF)) return 0;
+        return 3;
+    }
+    if ((b0 & 0xF8) == 0xF0) {
+        if (i + 3 >= n) return 0;
+        let b1 = int(s[i + 1]);
+        let b2 = int(s[i + 2]);
+        let b3 = int(s[i + 3]);
+        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return 0;
+        let v = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+        if (v < 0x10000 || v > 0x10FFFF) return 0;
+        return 4;
+    }
+    return 0;
+}
+
+// Index after the closing delimiter of a nested "..." or '...' inside an interpolation hole, or -1
+// when a newline or the end of input comes first.
+fn skipNestedQuoted(s: string, n: int, i: int, q): int {
+    i++;
+    while (i < n) {
+        let c = s[i];
+        if (c == '\\') {
+            i += 2;
+            continue;
+        }
+        if (c == q) return i + 1;
+        if (c == '\n') return -1;
+        i++;
+    }
+    return -1;
+}
+
+fn allBlank(s: string, start: int, end: int): bool {
+    let i = start;
+    while (i < end) {
+        let c = s[i];
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') return false;
+        i++;
+    }
+    return true;
+}
+
+// The span of every token, its line range and its lexical errors, exactly as compiler/tokenizer.c
+// draws them with keepTrivia on; token values are never decoded, the formatter copies the source.
+class Tokenizer {
+    let code: string = "";
+    let n: int = 0;
+    let pos: int = 0;
+    let line: int = 1;
+    let lineStart: int = 0;      // byte offset where the current line starts, for error columns
+    let tokStart: int = 0;
+    let bidi: int = -1;          // first bidirectional control, reported once before anything else
+    let bidiName: string = "";   // its code point in hex, for the message
+    let us: bool = false;        // digit run: saw a '_' separator
+    let digits: int = 0;         // digit run: digits seen
+    let escErr = nil;            // escape: message, nil when well-formed
+    let escLen: int = 0;         // escape: bytes it decodes to in a "..." string, for the 64 KB limit
+    let interpErr = nil;
+    let interpErrPos: int = 0;
+
+    fn Constructor(code: string) {
+        this.code = code;
+        this.n = len(code);
+        // Bidirectional controls (U+202A-U+202E, U+2066-U+2069) make rendered source differ from
+        // compiled source ("Trojan Source").
+        let cps = [0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069];
+        let names = ["202A", "202B", "202C", "202D", "202E", "2066", "2067", "2068", "2069"];
+        iter (i from 0 to len(cps)) {
+            let at = String.IndexOf(code, "" + char(cps[i]));
+            if (at >= 0 && (this.bidi < 0 || at < this.bidi)) {
+                this.bidi = at;
+                this.bidiName = names[i];
+            }
+        }
+        if (this.n >= 3 && int(code[0]) == 0xEF && int(code[1]) == 0xBB && int(code[2]) == 0xBF) {
+            this.pos = 3; // a BOM is not a token
+            this.lineStart = 3;
+        }
+    }
+
+    fn _make(type: int, kw: int, startLine: int) {
+        let t = new FTok();
+        t.type = type;
+        t.kw = kw;
+        t.start = this.tokStart;
+        t.end = this.pos;
+        t.line = startLine;
+        t.endLine = this.line;
+        return t;
+    }
+
+    fn _error(msg: string, line: int, col: int) {
+        let t = this._make(T.Error, K.Unknown, line);
+        t.msg = msg;
+        t.col = col;
+        return t;
+    }
+
+    fn _op(type: int, width: int, startLine: int) {
+        this.pos = this.pos + width;
+        return this._make(type, K.Unknown, startLine);
+    }
+
+    fn _peek(k: int) {
+        let i = this.pos + k;
+        return i < this.n ? this.code[i] : '\0';
+    }
+
+    fn _col(): int {
+        return this.pos - this.lineStart + 1;
+    }
+
+    // Move the cursor to `to`, counting the newlines it passes.
+    fn _advanceTo(to: int) {
+        if (to > this.n) to = this.n;
+        let s = this.code;
+        let nl = String.IndexOfFrom(s, "\n", this.pos);
+        while (nl >= 0 && nl < to) {
+            this.line = this.line + 1;
+            this.lineStart = nl + 1;
+            nl = String.IndexOfFrom(s, "\n", nl + 1);
+        }
+        if (to > this.pos) this.pos = to;
+    }
+
+    fn Next() {
+        let s = this.code;
+        let n = this.n;
+
+        if (this.bidi >= 0) {
+            let bp = this.bidi;
+            this.bidi = -1;
+            let line = 1;
+            let ls = 0;
+            iter (i from 0 to bp) {
+                if (s[i] == '\n') {
+                    line++;
+                    ls = i + 1;
+                }
+            }
+            this.tokStart = this.pos;
+            return this._error("bidirectional control character U+" + this.bidiName + " is not allowed in source", line, bp - ls + 1);
+        }
+
+        // ---- whitespace: ' ' and \t \n \v \f \r ----
+        let p = this.pos;
+        while (p < n) {
+            let c = s[p];
+            if (c == '\n') {
+                p++;
+                this.line = this.line + 1;
+                this.lineStart = p;
+            } else if (c == ' ' || (c >= '\t' && c <= '\r')) {
+                p++;
+            } else {
+                break;
+            }
+        }
+        this.pos = p;
+        this.tokStart = p;
+        if (p >= n) return this._make(T.Eof, K.Unknown, this.line);
+
+        let startLine = this.line;
+        let startCol = p - this.lineStart + 1;
+        let c0 = s[p];
+        let c1 = p + 1 < n ? s[p + 1] : '\0';
+
+        // ---- comments ----
+        if (c0 == '/' && c1 == '/') {
+            let nl = String.IndexOfFrom(s, "\n", p);
+            this.pos = nl < 0 ? n : nl;
+            return this._make(T.CommentLine, K.Unknown, startLine);
+        }
+        if (c0 == '/' && c1 == '*') {
+            if (!this._blockComment())
+                return this._error("unterminated block comment (block comments nest, so every /* needs its own */)", startLine, startCol);
+            return this._make(T.CommentBlock, K.Unknown, startLine);
+        }
+
+        // ---- identifiers, keywords, `in` / `is` ----
+        if (isIdentStart(c0)) {
+            let q = p + 1;
+            while (q < n && isIdentContinue(s[q])) q++;
+            this.pos = q;
+            let length = q - p;
+            if (length > MAX_TOKEN_LENGTH)
+                return this._error("identifier exceeds the maximum length of 1024 bytes", startLine, startCol);
+            if (length >= 2 && length <= 10) {
+                let word = String.Substr(s, p, length);
+                if (word == "in") return this._make(T.In, K.Unknown, startLine);
+                if (word == "is") return this._make(T.Is, K.Unknown, startLine);
+                let k = KEYWORDS[word];
+                if (k != nil) return this._make(T.Keyword, k, startLine);
+            }
+            return this._make(T.Identifier, K.Unknown, startLine);
+        }
+
+        if (isDigit(c0)) return this._number(startLine, startCol);
+
+        // ---- strings: a run of 3+ quotes opens a raw string ----
+        if (c0 == '"') {
+            let run = 1;
+            while (p + run < n && s[p + run] == '"') run++;
+            if (run >= 3) return this._rawString(run, startLine, startCol);
+            return this._string(startLine, startCol);
+        }
+        if (c0 == '$' && c1 == '"') return this._interpolated(startLine, startCol);
+
+        // ---- operators, longest match first ----
+        switch (c0) {
+            case '=':
+                if (c1 == '=') return this._op(T.Eq, 2, startLine);
+                if (c1 == '>') return this._op(T.Arrow, 2, startLine);
+                return this._op(T.Assign, 1, startLine);
+            case '!':
+                if (c1 == '=') return this._op(T.Neq, 2, startLine);
+                return this._op(T.Not, 1, startLine);
+            case '<':
+                if (c1 == '=') return this._op(T.Lte, 2, startLine);
+                if (c1 == '<') {
+                    if (this._peek(2) == '=') return this._op(T.ShlAssign, 3, startLine);
+                    return this._op(T.Shl, 2, startLine);
+                }
+                return this._op(T.Lt, 1, startLine);
+            case '>':
+                if (c1 == '=') return this._op(T.Gte, 2, startLine);
+                if (c1 == '>') {
+                    if (this._peek(2) == '>') {
+                        if (this._peek(3) == '=') return this._op(T.UshrAssign, 4, startLine);
+                        return this._op(T.Ushr, 3, startLine);
+                    }
+                    if (this._peek(2) == '=') return this._op(T.ShrAssign, 3, startLine);
+                    return this._op(T.Shr, 2, startLine);
+                }
+                return this._op(T.Gt, 1, startLine);
+            case '&':
+                if (c1 == '&') return this._op(T.And, 2, startLine);
+                if (c1 == '=') return this._op(T.AndAssign, 2, startLine);
+                return this._op(T.BitAnd, 1, startLine);
+            case '|':
+                if (c1 == '|') return this._op(T.Or, 2, startLine);
+                if (c1 == '=') return this._op(T.OrAssign, 2, startLine);
+                return this._op(T.BitOr, 1, startLine);
+            case '?':
+                if (c1 == '?') {
+                    if (this._peek(2) == '=') return this._op(T.NullCoalescingAssign, 3, startLine);
+                    return this._op(T.NullCoalescing, 2, startLine);
+                }
+                if (c1 == '.')
+                    return this._error("'?.' is not supported: '.' and '[i]' already yield nil for a nil object; use guard(x) to raise on nil", startLine, startCol);
+                return this._op(T.Question, 1, startLine);
+            case '+':
+                if (c1 == '+') return this._op(T.Increment, 2, startLine);
+                if (c1 == '=') return this._op(T.PlusAssign, 2, startLine);
+                return this._op(T.Plus, 1, startLine);
+            case '-':
+                if (c1 == '-') return this._op(T.Decrement, 2, startLine);
+                if (c1 == '=') return this._op(T.MinusAssign, 2, startLine);
+                return this._op(T.Minus, 1, startLine);
+            case '*':
+                if (c1 == '=') return this._op(T.MultiplyAssign, 2, startLine);
+                return this._op(T.Multiply, 1, startLine);
+            case '/':
+                if (c1 == '=') return this._op(T.DivideAssign, 2, startLine);
+                return this._op(T.Divide, 1, startLine);
+            case '%':
+                if (c1 == '=') return this._op(T.ModuloAssign, 2, startLine);
+                return this._op(T.Modulo, 1, startLine);
+            case '^':
+                if (c1 == '^') {
+                    if (this._peek(2) == '=') return this._op(T.PowerAssign, 3, startLine);
+                    return this._op(T.Power, 2, startLine);
+                }
+                if (c1 == '=') return this._op(T.XorAssign, 2, startLine);
+                return this._op(T.Xor, 1, startLine);
+            case '(': return this._op(T.LParen, 1, startLine);
+            case ')': return this._op(T.RParen, 1, startLine);
+            case '{': return this._op(T.LBrace, 1, startLine);
+            case '}': return this._op(T.RBrace, 1, startLine);
+            case '[': return this._op(T.LBracket, 1, startLine);
+            case ']': return this._op(T.RBracket, 1, startLine);
+            case ',': return this._op(T.Comma, 1, startLine);
+            case '.': return this._op(T.Dot, 1, startLine);
+            case ':': return this._op(T.Colon, 1, startLine);
+            case ';': return this._op(T.Semicolon, 1, startLine);
+            case '~': return this._op(T.BitNot, 1, startLine);
+            case '\'': return this._char(startLine, startCol);
+            default:
+                // ≈ is E2 89 88; anything else unknown is one whole code point (one byte if invalid).
+                if (int(c0) == 0xE2 && int(c1) == 0x89 && int(this._peek(2)) == 0x88)
+                    return this._op(T.ApproxEq, 3, startLine);
+                let k = utf8Len(s, p, n);
+                return this._op(T.Unknown, k > 0 ? k : 1, startLine);
+        }
+    }
+
+    // Block comments nest: an inner /* must be closed before the outer one.
+    fn _blockComment(): bool {
+        let s = this.code;
+        let p = this.pos + 2;
+        let depth = 1;
+        while (depth > 0) {
+            let close = String.IndexOfFrom(s, "*/", p);
+            if (close < 0) {
+                this._advanceTo(this.n);
+                return false;
+            }
+            let open = String.IndexOfFrom(s, "/*", p);
+            if (open >= 0 && open < close) {
+                depth++;
+                p = open + 2;
+            } else {
+                depth--;
+                p = close + 2;
+            }
+        }
+        this._advanceTo(p);
+        return true;
+    }
+
+    // Digits in `base` with '_' separators between them (tokenizer.c ScanDigitRun).
+    fn _digitRun(base: int, afterPrefix: bool) {
+        let s = this.code;
+        let n = this.n;
+        let p = this.pos;
+        let err = nil;
+        let prevDigit = afterPrefix;
+        while (p < n) {
+            let c = s[p];
+            if (c == '_') {
+                if (!prevDigit && err == nil) err = "misplaced '_' in numeric literal (separators must sit between digits)";
+                this.us = true;
+                prevDigit = false;
+            } else {
+                let dig = base == 16 ? hexVal(c) >= 0 : isDigit(c);
+                if (!dig) break;
+                if (base == 2 && c > '1' && err == nil) err = "invalid digit in binary literal (only 0 and 1 are allowed)";
+                if (base == 8 && c > '7' && err == nil) err = "invalid digit in octal literal (only 0-7 are allowed)";
+                this.digits = this.digits + 1;
+                prevDigit = true;
+            }
+            p++;
+        }
+        this.pos = p;
+        if (!prevDigit && this.us && err == nil) err = "misplaced '_' in numeric literal (separators must sit between digits)";
+        return err;
+    }
+
+    fn _number(startLine: int, startCol: int) {
+        let s = this.code;
+        let n = this.n;
+        let p = this.pos;
+        let isFloat = false;
+        let err = nil;
+        this.us = false;
+        this.digits = 0;
+        let b = p + 1 < n ? s[p + 1] : '\0';
+        if (s[p] == '0' && (b == 'x' || b == 'X' || b == 'b' || b == 'B' || b == 'o' || b == 'O')) {
+            let radix = (b == 'x' || b == 'X') ? 16 : ((b == 'b' || b == 'B') ? 2 : 8);
+            this.pos = p + 2;
+            err = this._digitRun(radix, true);
+            if (err == nil && this.digits == 0) err = "numeric literal has no digits after its radix prefix";
+        } else {
+            err = this._digitRun(10, false);
+            if (this.pos + 1 < n && s[this.pos] == '.' && isDigit(s[this.pos + 1])) {
+                isFloat = true;
+                this.pos = this.pos + 1;
+                let e = this._digitRun(10, false);
+                if (err == nil) err = e;
+            }
+            if (this.pos < n && (s[this.pos] == 'e' || s[this.pos] == 'E')) {
+                let expStart = this.pos;
+                this.pos = this.pos + 1;
+                if (this.pos < n && (s[this.pos] == '+' || s[this.pos] == '-')) this.pos = this.pos + 1;
+                if (this.pos < n && isDigit(s[this.pos])) {
+                    isFloat = true;
+                    let e = this._digitRun(10, false);
+                    if (err == nil) err = e;
+                } else {
+                    this.pos = expStart; // no exponent digits: the 'e' is a glued suffix
+                }
+            }
+        }
+        if (this.pos < n && isIdentContinue(s[this.pos])) {
+            if (err == nil) err = "invalid suffix on numeric literal (a letter or '_' glued to a number; an exponent needs digits, e.g. 1e5)";
+            while (this.pos < n && isIdentContinue(s[this.pos])) this.pos = this.pos + 1;
+        }
+        if (this.pos - p > MAX_TOKEN_LENGTH)
+            return this._error("numeric literal exceeds the maximum length of 1024 bytes", startLine, startCol);
+        if (err != nil) return this._error(err, startLine, startCol);
+        if (isFloat && float(String.Replace(String.Substr(s, p, this.pos - p), "_", "")) >= Math.Infinity)
+            return this._error("float literal is out of range for a 64-bit float (max ~1.8e308)", startLine, startCol);
+        return this._make(isFloat ? T.FloatLit : T.IntLit, K.Unknown, startLine);
+    }
+
+    // Bytes taken by the escape whose letter is at code[i]; this.escErr says what is wrong with it and
+    // this.escLen how many bytes it decodes to (tokenizer.c DecodeEscape, minus the decoding).
+    fn _escape(i: int, charMode: bool): int {
+        let s = this.code;
+        let n = this.n;
+        this.escErr = nil;
+        this.escLen = 0;
+        let e = s[i];
+        if (e == 'n' || e == 'r' || e == 't' || e == 'b' || e == 'f' || e == 'a' || e == 'v' ||
+            e == '\\' || e == '"' || e == '\'') {
+            this.escLen = 1;
+            return 1;
+        }
+        if (e == '0') {
+            if (!charMode) this.escErr = "embedded NUL (\\0) in string literal - Flaris strings cannot hold NUL, use a Buffer for binary data";
+            return 1;
+        }
+        if (e == 'x') {
+            if (i + 2 < n) {
+                let hi = hexVal(s[i + 1]);
+                let lo = hexVal(s[i + 2]);
+                if (hi >= 0 && lo >= 0) {
+                    if (!charMode && hi == 0 && lo == 0)
+                        this.escErr = "embedded NUL (\\x00) in string literal - Flaris strings cannot hold NUL, use a Buffer for binary data";
+                    else this.escLen = 1;
+                    return 3;
+                }
+            }
+            this.escErr = "malformed \\x escape: expected exactly two hex digits (\\x41)";
+            return 1;
+        }
+        if (e == 'u') {
+            let cp = 0;
+            let total = 0;
+            // \u{H..H}: 1-6 hex digits, at most U+10FFFF
+            let j = i + 2;
+            let digits = 0;
+            let braced = i + 1 < n && s[i + 1] == '{';
+            while (braced && j < n && s[j] != '}') {
+                let v = hexVal(s[j]);
+                if (v < 0 || digits >= 6) {
+                    braced = false;
+                } else {
+                    cp = (cp << 4) | v;
+                    digits++;
+                    j++;
+                }
+            }
+            if (braced && digits > 0 && j < n && cp <= 0x10FFFF) {
+                total = 1 + (j - i);
+            } else {
+                // \uXXXX
+                cp = 0;
+                if (i + 4 >= n) {
+                    this.escErr = "malformed \\u escape: expected \\uXXXX or \\u{1-6 hex digits}";
+                    return 1;
+                }
+                iter (k from 1 to 5) {
+                    let v = hexVal(s[i + k]);
+                    if (v < 0) {
+                        this.escErr = "malformed \\u escape: expected \\uXXXX or \\u{1-6 hex digits}";
+                        return 1;
+                    }
+                    cp = (cp << 4) | v;
+                }
+                total = 5;
+            }
+            if (charMode && cp >= 0xD800 && cp <= 0xDFFF) this.escErr = "surrogate code point (U+D800-U+DFFF) is not a valid char";
+            this.escLen = cp < 0x80 ? 1 : (cp < 0x800 ? 2 : (cp < 0x10000 ? 3 : 4)); // a surrogate becomes U+FFFD: 3
+            return total;
+        }
+        let shown = int(e) >= 0x20 && int(e) < 0x7F ? e : '?';
+        this.escErr = "unknown escape '\\" + shown + "' - write \\\\ for a backslash, or use a raw \"\"\"...\"\"\" string";
+        return 1;
+    }
+
+    // "..." - ends at the closing quote; a newline before it is an error left unconsumed.
+    fn _string(startLine: int, startCol: int) {
+        let s = this.code;
+        let n = this.n;
+        let p = this.pos + 1;
+        let err = nil;
+        let decoded = 0;
+        while (p < n) {
+            let c = s[p];
+            if (c == '"') {
+                this.pos = p + 1;
+                if (err != nil) return this._error(err, startLine, startCol);
+                return this._make(T.StrLit, K.Unknown, startLine);
+            }
+            if (c == '\n') {
+                this.pos = p;
+                return this._error(err ?? "unterminated string literal (newline before closing quote); use \\n, a line continuation or \"\"\"...\"\"\"", startLine, startCol);
+            }
+            p++;
+            if (c != '\\') {
+                decoded++;
+                if (err == nil && decoded > 65536) err = "string literal exceeds the maximum length of 65536 bytes";
+                continue;
+            }
+            if (p >= n) break;
+            let e = s[p];
+            if (e == '\n' || e == '\r') {
+                // line continuation: backslash + LF or CRLF
+                p++;
+                if (e == '\r' && p < n && s[p] == '\n') p++;
+                this.line = this.line + 1;
+                this.lineStart = p;
+                continue;
+            }
+            if (err != nil) {
+                p++;
+                continue;
+            }
+            p += this._escape(p, false);
+            err = this.escErr;
+            decoded += this.escLen;
+            if (err == nil && decoded > 65536) err = "string literal exceeds the maximum length of 65536 bytes";
+        }
+        this.pos = p > n ? n : p;
+        return this._error(err ?? "unterminated string literal (end of input before closing quote)", startLine, startCol);
+    }
+
+    // '...' - exactly one code point, raw or escaped.
+    fn _char(startLine: int, startCol: int) {
+        let s = this.code;
+        let n = this.n;
+        let p = this.pos + 1;
+        let err = nil;
+        if (p >= n || s[p] == '\n' || s[p] == '\r') {
+            this.pos = p > n ? n : p;
+            return this._error("unterminated char literal", startLine, startCol);
+        }
+        let c = s[p];
+        if (c == '\'') {
+            p++;
+            if (p < n && s[p] == '\'') p++;
+            this.pos = p;
+            return this._error("empty char literal (write '\\'' for a quote)", startLine, startCol);
+        }
+        if (c == '\\') {
+            p++;
+            if (p >= n || s[p] == '\n' || s[p] == '\r') {
+                this.pos = p > n ? n : p;
+                return this._error("unterminated char literal", startLine, startCol);
+            }
+            p += this._escape(p, true);
+            err = this.escErr;
+        } else {
+            let k = utf8Len(s, p, n);
+            if (k == 0) err = "invalid UTF-8 in char literal";
+            else p += k;
+        }
+        if (err == nil && p < n && s[p] == '\'') {
+            this.pos = p + 1;
+            return this._make(T.CharLit, K.Unknown, startLine);
+        }
+        if (err == nil)
+            err = (p < n && s[p] != '\n' && s[p] != '\r') ? "char literal holds more than one code point - use a string" : "unterminated char literal";
+        while (p < n && s[p] != '\'' && s[p] != '\n' && s[p] != '\r') p++;
+        if (p < n && s[p] == '\'') p++;
+        this.pos = p;
+        return this._error(err, startLine, startCol);
+    }
+
+    // A run of `quotes` (>= 3) quotes up to the next run of exactly that many. The multi-line form's
+    // indentation rule is checked; the value is never built.
+    fn _rawString(quotes: int, startLine: int, startCol: int) {
+        let s = this.code;
+        let n = this.n;
+        let p = this.pos + quotes;
+        let start = p;
+        let end = -1;
+        while (p < n) {
+            if (s[p] == '"') {
+                let run = 0;
+                while (p + run < n && s[p + run] == '"') run++;
+                p += run;
+                if (run > quotes) {
+                    this._advanceTo(p);
+                    return this._error("raw string content may not contain " + str(quotes) + " consecutive quotes; open the literal with more quotes", startLine, startCol);
+                }
+                if (run == quotes) {
+                    end = p - quotes;
+                    break;
+                }
+                continue;
+            }
+            p++;
+        }
+        this._advanceTo(p);
+        if (end < 0) return this._error("unterminated raw string (end of input before the closing quotes)", startLine, startCol);
+        if (end - start > 65536) return this._error("string literal exceeds the maximum length of 65536 bytes", startLine, startCol);
+
+        // Multi-line form: the opener is followed only by whitespace and a newline, and the closer
+        // sits on its own line; every content line must then start with the closer's indentation.
+        let q = start;
+        while (q < end && (s[q] == ' ' || s[q] == '\t')) q++;
+        let bodyStart = -1;
+        if (q < end && s[q] == '\n') bodyStart = q + 1;
+        else if (q + 1 < end && s[q] == '\r' && s[q + 1] == '\n') bodyStart = q + 2;
+        let closerLine = end;
+        while (closerLine > start && s[closerLine - 1] != '\n') closerLine--;
+        let ownLine = bodyStart >= 0 && closerLine >= bodyStart;
+        let k = closerLine;
+        while (ownLine && k < end) {
+            if (s[k] != ' ' && s[k] != '\t') ownLine = false;
+            k++;
+        }
+        if (!ownLine) return this._make(T.StrLit, K.Unknown, startLine);
+
+        let indentLen = end - closerLine;
+        let indent = String.Substr(s, closerLine, indentLen);
+        let at = bodyStart;
+        let lineNo = startLine + 1;
+        while (at < closerLine) {
+            let eol = String.IndexOfFrom(s, "\n", at);
+            let ln = eol - at;
+            if (ln > 0 && s[eol - 1] == '\r') ln--;
+            let blank = true;
+            k = at;
+            while (k < at + ln) {
+                if (s[k] != ' ' && s[k] != '\t') {
+                    blank = false;
+                    break;
+                }
+                k++;
+            }
+            if (!blank && (ln < indentLen || String.Substr(s, at, indentLen) != indent))
+                return this._error("raw string line does not start with the closing delimiter's indentation", lineNo, 1);
+            at = eol + 1;
+            lineNo++;
+        }
+        return this._make(T.StrLit, K.Unknown, startLine);
+    }
+
+    fn _interpFail(msg: string, at: int): int {
+        this.interpErr = msg;
+        this.interpErrPos = at;
+        return -1;
+    }
+
+    // Walk an interpolated string's body from code[i] to its closing quote; returns that quote's
+    // offset, or -1 with interpErr set (tokenizer.c InterpScan, without the parts).
+    fn _interpScan(i: int): int {
+        let s = this.code;
+        let n = this.n;
+        let holes = 0;
+        while (i < n) {
+            let c = s[i];
+            if (c == '\\') {
+                i += 2;
+                continue;
+            }
+            if (c == '"') return i;
+            if (c == '\n')
+                return this._interpFail("unterminated interpolated string (newline before closing quote); use \\n or a line continuation", i);
+            if (c == '}') {
+                if (i + 1 < n && s[i + 1] == '}') {
+                    i += 2;
+                    continue;
+                }
+                return this._interpFail("unescaped '}' in interpolated string; write }} for a literal brace", i);
+            }
+            if (c != '{') {
+                i++;
+                continue;
+            }
+            if (i + 1 < n && s[i + 1] == '{') {
+                i += 2;
+                continue;
+            }
+            if (holes >= MAX_INTERP_HOLES) return this._interpFail("too many interpolation holes (maximum 15)", i);
+
+            let holeOpen = i;
+            i++;
+            let exprStart = i;
+            let exprEnd = -1;
+            let depth = 0;
+            while (i < n) {
+                c = s[i];
+                if (c == '$' && i + 1 < n && s[i + 1] == '"') {
+                    let e = this._interpScan(i + 2);
+                    if (e < 0) return -1;
+                    i = e + 1;
+                    continue;
+                }
+                if (c == '"' || c == '\'') {
+                    let e = skipNestedQuoted(s, n, i, c);
+                    if (e < 0) return this._interpFail("unterminated interpolation hole (missing '}')", holeOpen);
+                    i = e;
+                    continue;
+                }
+                if (c == '(' || c == '[' || c == '{') {
+                    depth++;
+                    i++;
+                    continue;
+                }
+                if (c == ')' || c == ']') {
+                    if (depth == 0) return this._interpFail("unbalanced closing bracket in interpolation hole", i);
+                    depth--;
+                    i++;
+                    continue;
+                }
+                if (c == '}') {
+                    if (depth > 0) {
+                        depth--;
+                        i++;
+                        continue;
+                    }
+                    exprEnd = i;
+                    break;
+                }
+                i++;
+            }
+            if (i >= n || s[i] != '}') return this._interpFail("unterminated interpolation hole (missing '}')", holeOpen);
+            if (allBlank(s, exprStart, exprEnd)) return this._interpFail("empty interpolation hole", holeOpen);
+            holes++;
+            i++;
+        }
+        return this._interpFail("unterminated interpolated string (end of input before closing quote)", i);
+    }
+
+    // $"..." - only the extent; a hole may hold nested strings, brackets and newlines.
+    fn _interpolated(startLine: int, startCol: int) {
+        let s = this.code;
+        let n = this.n;
+        let open = this.pos + 1;
+        if (this._peek(2) == '"' && this._peek(3) == '"') {
+            let p = open + 3;
+            while (p + 2 < n && !(s[p] == '"' && s[p + 1] == '"' && s[p + 2] == '"')) p++;
+            this._advanceTo(p + 2 < n ? p + 3 : n);
+            return this._error("raw interpolated strings ($\"\"\"...\"\"\") are not supported", startLine, startCol);
+        }
+        let close = this._interpScan(open + 1);
+        if (close < 0) {
+            this._advanceTo(this.interpErrPos);
+            let line = this.line;
+            let col = this._col();
+            let after = skipNestedQuoted(s, n, open, '"');
+            if (after > 0) this._advanceTo(after);
+            return this._error(this.interpErr, line, col);
+        }
+        this._advanceTo(close + 1);
+        return this._make(T.StrInterp, K.Unknown, startLine);
+    }
+}
+
+// ==============================================================================================================
+//                                                    COLLECT
+// ==============================================================================================================
+
+// Keywords in name positions, mirroring parser.c: after '.', as an object key before ':' (case and
+// default excepted, they are labels), and a contextual keyword anywhere but the start of a statement.
+// Reclassified as identifiers so every spacing rule treats them as the names they are.
+fn promoteKeywordNames(v) {
+    let n = len(v);
+    let prev = -1;
+    iter (i from 0 to n) {
+        let t = v[i];
+        if (isComment(t)) continue;
+        let ty = t.type;
+        if (ty == T.Keyword || ty == T.In || ty == T.Is) {
+            let next = i + 1;
+            while (next < n && isComment(v[next])) next++;
+            let pt = prev >= 0 ? v[prev].type : -1;
+            let label = ty == T.Keyword && (t.kw == K.Case || t.kw == K.Default);
+            let objKey = !label && next < n && v[next].type == T.Colon && (pt == T.LBrace || pt == T.Comma);
+            let stmtStart = prev < 0 || pt == T.Semicolon || pt == T.LBrace || pt == T.RBrace || pt == T.Colon;
+            let contextual = ty == T.Keyword && isContextualKeyword(t.kw) && !stmtStart;
+            if (pt == T.Dot || objKey || contextual) {
+                t.type = T.Identifier;
+                t.kw = K.Unknown;
+            }
+        }
+        prev = i;
+    }
+}
+
+// Every token including comments, with blank-line and own-line flags; nil (and a message on stderr)
+// on a lexical error.
+fn collect(src: string) {
+    let tz = new Tokenizer(src);
+    let v = [];
+    let prevEndLine = 1;
+    while (true) {
+        let t = tz.Next();
+        if (t.type == T.Error) {
+            eprint("Error: " + str(t.line) + ":" + str(t.col) + ": " + t.msg);
+            return nil;
+        }
+        let first = len(v) == 0;
+        t.blankBefore = !first && t.line - prevEndLine > 1;
+        t.ownLine = first || t.line > prevEndLine;
+        if (t.type == T.CommentLine) {
+            while (t.end > t.start) {
+                let c = src[t.end - 1];
+                if (c != ' ' && c != '\t' && c != '\r') break;
+                t.end = t.end - 1;
+            }
+        }
+        t.text = String.Substr(src, t.start, t.end - t.start);
+        t.width = t.endLine != t.line ? FORCE_BREAK : String.Utf8Length(t.text);
+        prevEndLine = t.endLine;
+        Array.Append(v, t);
+        if (t.type == T.Eof) break;
+    }
+    promoteKeywordNames(v);
+    return v;
+}
+
+// ==============================================================================================================
+//                                                    PREPASS
+// ==============================================================================================================
+
+// True where a '{' would continue an expression rather than open a block: the previous token cannot
+// end a value.
+fn opensObjectLiteral(p): bool {
+    let ty = p.type;
+    if (isAssign(ty)) return true;
+    switch (ty) {
+        case T.LParen, T.LBracket, T.Comma, T.Question, T.Arrow, T.Plus, T.Minus, T.Multiply,
+            T.Divide, T.Modulo, T.Power, T.NullCoalescing, T.And, T.Or, T.In, T.Is:
+            return true;
+        case T.Colon:
+            return p.role != R.CaseLabel; // a case label's ':' ends a statement
+        case T.Keyword:
+            return p.kw == K.Return || p.kw == K.Yield || p.kw == K.Throw || p.kw == K.Await;
+        default:
+            return false;
+    }
+}
+
+// True where a + - ++ -- sits in prefix position: the previous token does not end a value.
+fn isPrefixPosition(p): bool {
+    if (p == nil) return true;
+    switch (p.type) {
+        case T.Identifier, T.IntLit, T.FloatLit, T.StrLit, T.StrInterp, T.CharLit,
+            T.RParen, T.RBracket, T.RBrace, T.Increment, T.Decrement:
+            return false;
+        case T.Keyword:
+            let k = p.kw;
+            return !(k == K.True || k == K.False || k == K.Nil || k == K.This || k == K.Super);
+        default:
+            return true;
+    }
+}
+
+// Whether a token can begin a value, for telling `(int)x` (a cast) from `(a) + b`. Prefix operators
+// are left out: `(a) - b` and `(int)-b` look the same here, and a loose cast beats a tight minus.
+fn startsValue(t): bool {
+    switch (t.type) {
+        case T.Identifier, T.IntLit, T.FloatLit, T.StrLit, T.StrInterp, T.CharLit, T.LParen, T.LBracket:
+            return true;
+        case T.Keyword:
+            let k = t.kw;
+            return k == K.This || k == K.Super || k == K.New || k == K.True || k == K.False || k == K.Nil;
+        default:
+            return false;
+    }
+}
+
+class Group {
+    let kind: int = 0;          // R.Top .. R.Bracket
+    let flat: bool = false;     // rendered without internal line breaks
+    let indent: int = 0;        // indent level to restore at the closer
+    let openIdx: int = 0;       // token index of the opening bracket
+    let caseBody: bool = false; // R.Switch: inside a case body (indent + 1)
+}
+
+class Fmt {
+    let src: string = "";
+    let t = nil;
+    let n: int = 0;
+    let indentWidth: int = 4;
+    let maxWidth: int = 100;
+    let useTabs: bool = false;
+
+    let out = nil;              // output pieces, joined at the end
+    let outLen: int = 0;
+    let g = nil;                // group stack; g[0] is the outermost pseudo-group
+    let gTop: int = 0;
+
+    let indent: int = 0;
+    let virtualIndent: int = 0; // brace-less if/while/for bodies awaiting their ';'
+    let suppressUntil: int = 0; // token index (exclusive) up to which line breaks are held back
+    let col: int = 0;
+    let nl: string = "\n";      // line terminator echoed from the source
+    let pendingNl: int = 0;     // 0 none, 1 newline, 2 blank line
+    let pendingSpace: bool = false;
+    let justOpened: bool = false; // suppress a blank line right after an opener
+
+    fn Constructor(src: string, toks, indentWidth: int, maxWidth: int, useTabs: bool) {
+        this.src = src;
+        this.t = toks;
+        this.n = len(toks);
+        this.indentWidth = indentWidth;
+        this.maxWidth = maxWidth;
+        this.useTabs = useTabs;
+        this.out = [];
+        this.g = [new Group()];
+    }
+
+    // ---- prepass: match brackets and stamp the role of every ambiguous token ----
+
+    fn Prepass() {
+        let t = this.t;
+        let n = this.n;
+        let stack = Array.Create(MAX_DEPTH, Type.Int);       // token index of each open bracket
+        let ternary = Array.Create(MAX_DEPTH + 1, Type.Int); // open '?' per depth
+        let depth = 0;
+        let inType = false; // between a type annotation's ':' and the end of the type
+        let header = 0;     // role the next '{' takes after import/export/class/enum/switch
+        let pendingCase = false;
+        let pendingDo = false;
+        let prevSig = -1;
+
+        iter (i from 0 to n) {
+            let tk = t[i];
+            tk.prevSig = prevSig;
+            if (isComment(tk)) continue;
+            let p = prevSig >= 0 ? t[prevSig] : nil;
+            let ty = tk.type;
+            let td = depth < MAX_DEPTH ? depth : MAX_DEPTH;
+
+            switch (ty) {
+                case T.Keyword:
+                    let k = tk.kw;
+                    if (k == K.Import || k == K.Export) header = R.List;
+                    else if (k == K.Class || k == K.Enum) header = R.Block;
+                    else if (k == K.Switch) header = R.Switch;
+                    else if (k == K.Case || k == K.Default) pendingCase = true;
+                    else if (k == K.Do) pendingDo = true;
+                    break;
+                case T.Question:
+                    ternary[td] = ternary[td] + 1;
+                    break;
+                case T.Colon:
+                    if (pendingCase) {
+                        tk.role = R.CaseLabel;
+                        pendingCase = false;
+                    } else if (ternary[td] > 0) {
+                        tk.role = R.Ternary;
+                        ternary[td] = ternary[td] - 1;
+                    } else if (header == R.Block) {
+                        tk.role = R.Extends; // `class A : B` - the only header with a ':'
+                    } else {
+                        tk.role = R.KeyValue;
+                        // `{ a: x|y }` is a key with a bitwise-or value; anywhere else a ':'
+                        // introduces a type, where '|' is a union.
+                        inType = !(depth > 0 && depth <= MAX_DEPTH && t[stack[depth - 1]].role == R.Object);
+                    }
+                    break;
+                case T.Semicolon:
+                    ternary[td] = 0;
+                    if (depth == 0) header = 0;
+                    break;
+                case T.BitOr:
+                    if (inType) {
+                        tk.tightBefore = true;
+                        tk.tightAfter = true;
+                    }
+                    break;
+                case T.Plus, T.Minus:
+                    tk.prefixOp = isPrefixPosition(p);
+                    break;
+                case T.Not, T.BitNot:
+                    tk.prefixOp = true;
+                    break;
+                case T.Increment, T.Decrement:
+                    if (isPrefixPosition(p)) tk.prefixOp = true;
+                    else tk.postfixOp = true;
+                    break;
+                default:
+                    break;
+            }
+
+            if (inType && !(ty == T.Identifier || ty == T.BitOr || ty == T.Keyword ||
+                            ty == T.LBracket || ty == T.RBracket || ty == T.Colon))
+                inType = false;
+
+            if (ty == T.LParen || ty == T.LBracket || ty == T.LBrace) {
+                if (ty == T.LParen) {
+                    tk.role = R.Paren;
+                } else if (ty == T.LBracket) {
+                    tk.role = R.Bracket;
+                } else {
+                    tk.role = header != 0 ? header : ((p != nil && opensObjectLiteral(p)) ? R.Object : R.Block);
+                    header = 0;
+                    if (pendingDo && tk.role == R.Block) {
+                        tk.doBlock = true;
+                        pendingDo = false;
+                    }
+                }
+                if (depth < MAX_DEPTH) stack[depth] = i;
+                depth++;
+                ternary[depth < MAX_DEPTH ? depth : MAX_DEPTH] = 0;
+            } else if ((ty == T.RParen || ty == T.RBracket || ty == T.RBrace) && depth > 0) {
+                depth--;
+                if (depth < MAX_DEPTH) {
+                    let open = stack[depth];
+                    let o = t[open];
+                    o.mate = i;
+                    tk.mate = open;
+                    tk.role = o.role;
+                    tk.doBlock = o.doBlock;
+                    // `(int)x` - a one-identifier paren in value position followed by a value is a
+                    // cast, and hugs its operand.
+                    if (ty == T.RParen && i == open + 2 && t[open + 1].type == T.Identifier &&
+                        isPrefixPosition(o.prevSig >= 0 ? t[o.prevSig] : nil) && i + 1 < n && startsValue(t[i + 1]))
+                        tk.tightAfter = true;
+                    if (o.role == R.Switch) pendingCase = false;
+                }
+            }
+            prevSig = i;
+        }
+    }
+
+    // ---- spacing: one space before token `cur` when both land on one line? ----
+    // Used by the writer and the width measurement alike, so the two can never disagree.
+
+    fn spaceBefore(cur: int): bool {
+        let t = this.t;
+        let c = t[cur];
+        let pi = c.prevSig;
+        if (pi < 0) return false;
+        if (isComment(c)) return true; // a comment is always set off from code on its line
+        if (c.postfixOp || c.tightBefore) return false;
+        let p = t[pi];
+        let ct = c.type;
+        switch (ct) {
+            case T.Comma, T.Semicolon, T.RParen, T.RBracket, T.Dot:
+                return false;
+            case T.Colon:
+                return c.role == R.Ternary || c.role == R.Extends;
+            case T.RBrace:
+                return p.type != T.LBrace; // `{}` stays tight
+            default:
+                break;
+        }
+        if (p.prefixOp || p.tightAfter) return false;
+        let pt = p.type;
+        if (pt == T.LParen || pt == T.LBracket || pt == T.Dot) return false;
+        if (ct == T.LParen) {
+            // Call/parameter parens hug their callee; a control-flow keyword's do not.
+            if (pt == T.Identifier || pt == T.RParen || pt == T.RBracket) return false;
+            if (pt == T.Keyword) {
+                let k = p.kw;
+                return !(k == K.This || k == K.Super || k == K.Library || k == K.Fn || k == K.Throw || k == K.Capture);
+            }
+            return true;
+        }
+        if (ct == T.LBracket) // index vs array literal
+            return !(pt == T.Identifier || pt == T.RParen || pt == T.RBracket || pt == T.StrLit || pt == T.StrInterp);
+        return true;
+    }
+
+    // Width of tokens [from..to] on one line, or FORCE_BREAK if the range can never be flat (a
+    // comment, a multi-line literal, a block the author wrote across lines). With `openEnd` the
+    // token at `to` is a group the caller lets break, so only the text ahead of it counts.
+    fn flatWidth(from: int, to: int, openEnd: bool): int {
+        let t = this.t;
+        let w = 0;
+        let k = from;
+        while (k <= to) {
+            let tk = t[k];
+            if (tk.endLine != tk.line || isComment(tk)) return FORCE_BREAK;
+            if (tk.type == T.LBrace && tk.role != R.Object && tk.role != R.List && !(openEnd && k == to)) {
+                let m = tk.mate;
+                if (m < 0 || t[m].line != tk.line) return FORCE_BREAK;
+            }
+            if (k > from && this.spaceBefore(k)) w++;
+            w += tk.width;
+            if (w >= FORCE_BREAK) return FORCE_BREAK;
+            k++;
+        }
+        return w;
+    }
+
+    // ---- writer ----
+
+    fn put(s: string) {
+        Array.Append(this.out, s);
+        this.outLen = this.outLen + len(s);
+    }
+
+    fn writeIndent() {
+        let levels = this.indent + this.virtualIndent;
+        if (levels < 0) levels = 0;
+        if (levels > 0) {
+            if (this.useTabs) this.put(String.Repeat("\t", levels));
+            else this.put(String.Create(levels * this.indentWidth));
+        }
+        this.col = levels * this.indentWidth;
+    }
+
+    // Emit the whitespace queued for the next token. Indentation is written here rather than after a
+    // newline, so a blank line never carries trailing spaces.
+    fn flush() {
+        if (this.pendingNl > 0) {
+            iter (k from 0 to this.pendingNl) this.put(this.nl);
+            this.writeIndent();
+        } else if (this.pendingSpace && this.outLen > 0) {
+            this.put(" ");
+            this.col = this.col + 1;
+        }
+        this.pendingNl = 0;
+        this.pendingSpace = false;
+    }
+
+    fn writeTok(i: int) {
+        let tk = this.t[i];
+        let text = tk.text;
+        if (len(text) == 0) return;
+        this.put(text);
+        if (tk.endLine == tk.line) {
+            this.col = this.col + tk.width;
+            return;
+        }
+        let last = String.LastIndexOf(text, "\n");
+        if (last >= 0) this.col = String.Utf8Length(String.Substr(text, last + 1));
+        else this.col = this.col + String.Utf8Length(text);
+    }
+
+    // ---- group stack ----
+
+    fn push(kind: int, flat: bool, openIdx: int) {
+        this.gTop = this.gTop + 1;
+        let g = nil;
+        if (this.gTop < len(this.g)) {
+            g = this.g[this.gTop];
+        } else {
+            g = new Group();
+            Array.Append(this.g, g);
+        }
+        g.kind = kind;
+        g.flat = flat;
+        g.indent = this.indent;
+        g.openIdx = openIdx;
+        g.caseBody = false;
+    }
+
+    fn pop() {
+        if (this.gTop > 0) this.gTop = this.gTop - 1;
+    }
+
+    // ---- emit helpers ----
+
+    fn nextSig(i: int): int {
+        let t = this.t;
+        let k = i + 1;
+        while (k < this.n) {
+            let tk = t[k];
+            if (!isComment(tk) && tk.type != T.Eof) return k;
+            k++;
+        }
+        return -1;
+    }
+
+    // One past the last token of the case group starting at `colon` - a run of chained `case X:`
+    // labels plus the statements under them. Stops at the next unchained label or the switch's '}'.
+    fn caseGroupEnd(colon: int, switchClose: int): int {
+        let t = this.t;
+        let k = colon + 1;
+        while (k < switchClose) {
+            let tk = t[k];
+            if (tk.type == T.Keyword && (tk.kw == K.Case || tk.kw == K.Default)) {
+                let pk = tk.prevSig;
+                if (!(pk >= 0 && t[pk].type == T.Colon && t[pk].role == R.CaseLabel)) return k;
+            }
+            let ty = tk.type;
+            if ((ty == T.LParen || ty == T.LBracket || ty == T.LBrace) && tk.mate > k) {
+                k = tk.mate + 1; // skip nested groups: only this level matters
+                continue;
+            }
+            k++;
+        }
+        return switchClose;
+    }
+
+    // The opener of a trailing {...}/[...] argument that runs to the end of the group -
+    // `bench("x", 20, fn() { ... })` - or -1. Such a group keeps its head on one line and lets only
+    // that last argument expand.
+    fn lastArgOpener(open: int, close: int): int {
+        let t = this.t;
+        let last = -1;
+        let k = close - 1;
+        while (k > open) {
+            if (!isComment(t[k])) {
+                last = k;
+                break;
+            }
+            k--;
+        }
+        if (last < 0) return -1;
+        if (t[last].type != T.RBrace && t[last].type != T.RBracket) return -1;
+        let lastOpen = t[last].mate;
+        return lastOpen > open ? lastOpen : -1;
+    }
+
+    // Whether the group holds a separator at its own level - whether breaking it spreads anything out.
+    fn hasTopLevelComma(open: int, close: int): bool {
+        let t = this.t;
+        let k = open + 1;
+        while (k < close) {
+            let tk = t[k];
+            if (tk.type == T.Comma) return true;
+            let ty = tk.type;
+            if ((ty == T.LParen || ty == T.LBracket || ty == T.LBrace) && tk.mate > k) k = tk.mate;
+            k++;
+        }
+        return false;
+    }
+
+    // A group renders on one line when it fits the margin and holds nothing that forces a break.
+    // Braces also keep the author's choice: a body written across lines stays across lines.
+    fn decideFlat(i: int): bool {
+        let t = this.t;
+        let tk = t[i];
+        let m = tk.mate;
+        if (m < 0) return true;     // unbalanced source: leave the run alone
+        if (m == i + 1) return true; // empty group
+        let kind = tk.role;
+        if ((kind == R.Block || kind == R.Switch || kind == R.Object) && t[m].line != tk.line) return false;
+
+        let w = this.flatWidth(i, m, false);
+        if (w < FORCE_BREAK) {
+            if (this.col + w <= this.maxWidth) return true;
+            if (kind == R.Block || kind == R.Switch) return false; // a block splits at its statements
+            // Over the margin but nothing at this level to spread: breaking would only strand the
+            // content between a lone opener and closer.
+            return !this.hasTopLevelComma(i, m);
+        }
+        if (kind == R.Paren || kind == R.Bracket) {
+            let lastOpen = this.lastArgOpener(i, m);
+            // Only a head the author wrote on one line, so a second format does not hug what the
+            // first spread out.
+            if (lastOpen > 0 && t[lastOpen].line == tk.line) {
+                let head = this.flatWidth(i, lastOpen, true);
+                if (head < FORCE_BREAK && this.col + head <= this.maxWidth) return true;
+            }
+        }
+        return false;
+    }
+
+    fn isControlHeaderParen(openIdx: int): bool {
+        let t = this.t;
+        let pk = t[openIdx].prevSig;
+        if (pk < 0 || t[pk].type != T.Keyword) return false;
+        let k = t[pk].kw;
+        if (k == K.While) {
+            // The `while` of a do-while trails a body instead of introducing one.
+            let bk = t[pk].prevSig;
+            return !(bk >= 0 && t[bk].type == T.RBrace && t[bk].doBlock);
+        }
+        return k == K.If || k == K.For || k == K.Foreach || k == K.Catch;
+    }
+
+    // A line break may follow token i: not inside a flat group, not inside a one-line case clause.
+    fn breaksAllowed(i: int): bool {
+        return !this.g[this.gTop].flat && i >= this.suppressUntil;
+    }
+
+    // Whether tokens [from, end) may stay on the author's `line`: they end on it and fit the margin.
+    // Trailing comments ride the line and count toward its width.
+    fn fitsAuthorsLine(from: int, end: int, line: int): bool {
+        let t = this.t;
+        if (t[end - 1].endLine != line) return false;
+        let last = end - 1;
+        while (last >= from && isComment(t[last])) last--;
+        if (last < from) return false;
+        let w = this.flatWidth(from, last, false);
+        let k = last + 1;
+        while (k < end) {
+            w += 1 + t[k].width;
+            k++;
+        }
+        return w < FORCE_BREAK && this.col + 1 + w <= this.maxWidth;
+    }
+
+    // End of a brace-less control body: the next ';' at this bracket level, or -1.
+    fn statementEnd(from: int): int {
+        let t = this.t;
+        let k = from;
+        while (k < this.n) {
+            let tk = t[k];
+            let ty = tk.type;
+            if (ty == T.Semicolon) return k;
+            if (ty == T.Eof || ty == T.RBrace) return -1;
+            if ((ty == T.LParen || ty == T.LBracket || ty == T.LBrace) && tk.mate > k) k = tk.mate;
+            k++;
+        }
+        return -1;
+    }
+
+    // A brace-less control body gets its own indented line, released by the ';' that ends it.
+    fn openVirtualBody(i: int) {
+        if (!this.breaksAllowed(i)) return;
+        let t = this.t;
+        let nx = this.nextSig(i);
+        if (nx < 0 || t[nx].type == T.LBrace || t[nx].type == T.Semicolon) return;
+        // `if (cond) return false;` on one line keeps it.
+        let end = this.statementEnd(nx);
+        if (end > 0 && this.fitsAuthorsLine(nx, end + 1, t[i].line)) {
+            // Exclusive at the ';': the statement stays on the header's line, the break after it fires.
+            if (end > this.suppressUntil) this.suppressUntil = end;
+            return;
+        }
+        this.virtualIndent = this.virtualIndent + 1;
+        this.pendingNl = 1;
+    }
+
+    fn afterCloser(i: int, closed: int) {
+        if (!this.breaksAllowed(i)) return; // the enclosing group is flat
+        let t = this.t;
+        if (closed == R.Paren) {
+            let op = t[i].mate;
+            if (op >= 0 && this.isControlHeaderParen(op)) this.openVirtualBody(i);
+            return;
+        }
+        if (closed != R.Block && closed != R.Switch) return; // an object/array/list closer continues the expression
+        let nx = this.nextSig(i);
+        if (nx < 0) {
+            this.pendingNl = 1;
+            return;
+        }
+        let nt = t[nx];
+        let ty = nt.type;
+        if (ty == T.Semicolon || ty == T.Comma || ty == T.RParen || ty == T.RBracket || ty == T.RBrace || ty == T.Dot)
+            return; // spacing decides
+        if (ty == T.Keyword) {
+            let k = nt.kw;
+            if (k == K.Else || k == K.Catch || k == K.Finally) return;
+            if (k == K.While && t[i].doBlock) return; // `do { ... } while (cond);`
+        }
+        this.pendingNl = 1;
+    }
+
+    // ---- emit: the single linear walk ----
+
+    fn Emit() {
+        let t = this.t;
+        let n = this.n;
+        let i = 0;
+        while (i < n) {
+            let tk = t[i];
+            let ty = tk.type;
+            if (ty == T.Eof) break;
+            let g = this.g[this.gTop];
+
+            // ---- closer of the open group ----
+            if ((ty == T.RParen || ty == T.RBracket || ty == T.RBrace) && this.gTop > 0 && tk.mate >= 0) {
+                if (g.flat) {
+                    this.pendingSpace = this.spaceBefore(i);
+                } else {
+                    this.indent = g.indent;
+                    this.pendingNl = 1;
+                    this.pendingSpace = false;
+                }
+                this.justOpened = false;
+                this.flush();
+                this.writeTok(i);
+                let closed = g.kind;
+                this.pop();
+                this.afterCloser(i, closed);
+                i++;
+                continue;
+            }
+
+            // ---- case/default sit one level out from the case body ----
+            if (ty == T.Keyword && (tk.kw == K.Case || tk.kw == K.Default) && g.kind == R.Switch && !g.flat &&
+                i >= this.suppressUntil) {
+                if (g.caseBody) {
+                    this.indent = g.indent + 1;
+                    g.caseBody = false;
+                }
+                this.pendingNl = 1;
+            }
+
+            // ---- leading whitespace ----
+            if (tk.blankBefore && this.pendingNl == 1 && !this.justOpened) this.pendingNl = 2;
+            this.justOpened = false;
+
+            if (isComment(tk)) {
+                if (!tk.ownLine) {
+                    // A trailing comment annotates the code to its left and keeps that line.
+                    this.pendingNl = 0;
+                    this.pendingSpace = true;
+                } else if (this.outLen > 0 && this.pendingNl == 0) {
+                    this.pendingNl = tk.blankBefore ? 2 : 1;
+                }
+            }
+
+            if (this.pendingNl == 0) this.pendingSpace = this.spaceBefore(i);
+            this.flush();
+
+            let opener = ty == T.LParen || ty == T.LBracket || ty == T.LBrace;
+            let flat = opener ? this.decideFlat(i) : false;
+            this.writeTok(i);
+
+            if (opener) {
+                this.push(tk.role, flat, i);
+                if (!flat) {
+                    this.indent = this.indent + 1;
+                    this.pendingNl = 1;
+                    this.justOpened = true;
+                }
+                i++;
+                continue;
+            }
+
+            // ---- breaks after this token ----
+            if (ty == T.CommentLine) {
+                this.pendingNl = 1;
+            } else if (ty == T.Semicolon) {
+                if (g.kind != R.Paren && this.breaksAllowed(i)) {
+                    this.virtualIndent = 0;
+                    this.pendingNl = 1;
+                }
+            } else if (ty == T.Comma) {
+                if (g.kind != R.Top && this.breaksAllowed(i)) this.pendingNl = 1;
+            } else if (ty == T.Colon && tk.role == R.CaseLabel) {
+                if (g.kind == R.Switch && this.breaksAllowed(i)) {
+                    // `case X: stmt;` written on one line keeps it.
+                    let close = t[g.openIdx].mate;
+                    let end = close > 0 ? this.caseGroupEnd(i, close) : i + 1;
+                    if (this.fitsAuthorsLine(i + 1, end, tk.line)) {
+                        this.suppressUntil = end;
+                    } else {
+                        g.caseBody = true;
+                        this.indent = g.indent + 2;
+                        this.pendingNl = 1;
+                    }
+                }
+            } else if (ty == T.Keyword && (tk.kw == K.Else || tk.kw == K.Do)) {
+                let nx = this.nextSig(i);
+                let elseIf = tk.kw == K.Else && nx >= 0 && t[nx].type == T.Keyword && t[nx].kw == K.If;
+                if (!elseIf) this.openVirtualBody(i);
+            }
+            i++;
+        }
+    }
+}
+
+// ==============================================================================================================
+//                                                  ROUND TRIP
+// ==============================================================================================================
+
+// The output must tokenize to exactly the input's token stream - same tokens, same order, the same
+// bytes, comments included. That is the whole safety property: whitespace may move, nothing else.
+fn sameTokens(a, b): bool {
+    let n = len(a);
+    if (n != len(b)) return false;
+    iter (i from 0 to n) {
+        let x = a[i];
+        let y = b[i];
+        if (x.type != y.type || x.kw != y.kw || x.text != y.text) return false;
+    }
+    return true;
+}
+
+// Formatted text, or nil on a lexical error or a failed round trip.
+fn formatSource(src: string, indentWidth: int, maxWidth: int, useTabs: bool) {
+    let toks = collect(src);
+    if (toks == nil) return nil;
+    let f = new Fmt(src, toks, indentWidth, maxWidth, useTabs);
+
+    let firstNl = String.IndexOf(src, "\n");
+    if (firstNl > 0 && src[firstNl - 1] == '\r') f.nl = "\r\n";
+    // A BOM is not a token; carry it through so the file keeps its encoding marker.
+    if (len(src) >= 3 && int(src[0]) == 0xEF && int(src[1]) == 0xBB && int(src[2]) == 0xBF)
+        f.put(String.Substr(src, 0, 3));
+
+    f.Prepass();
+    f.Emit();
+
+    // Exactly one trailing newline, never trailing blanks.
+    let out = String.Join(f.out, "");
+    let e = len(out);
+    while (e > 0) {
+        let c = out[e - 1];
+        if (c != '\n' && c != '\r' && c != ' ' && c != '\t') break;
+        e--;
+    }
+    out = e > 0 ? String.Substr(out, 0, e) + f.nl : "";
+
+    let verify = collect(out);
+    if (verify == nil || !sameTokens(toks, verify)) return nil;
+    return out;
+}
+
+// ==============================================================================================================
+//                                                 ENTRY POINT
+// ==============================================================================================================
+
+global _stderr = nil;
+
+fn eprint(msg: string) {
+    if (_stderr == nil) _stderr = Stream.Stderr();
+    Stream.WriteString(_stderr, msg + "\n");
+}
+
+fn usage() {
+    eprint("usage: flarisfmt [--write | --check] [--indent=N] [--width=N] [--tabs] <file.fls | ->");
+}
+
+// N from --name=N within [lo, hi], or -1.
+fn intOpt(a: string, prefix: string, lo: int, hi: int): int {
+    let v = String.Substr(a, len(prefix));
+    if (!String.IsNumeric(v)) return -1;
+    let n = int(v);
+    return (n < lo || n > hi) ? -1 : n;
+}
+
+fn Main(): int {
+    let indentWidth = 4;
+    let maxWidth = 100;
+    let useTabs = false;
+    let mode = 0; // 0 stdout, 1 --write, 2 --check
+    let file = nil;
+
+    foreach (a in Os.Args()) {
+        if (a == "--") continue;
+        if (a == "--write") mode = 1;
+        else if (a == "--check") mode = 2;
+        else if (a == "--tabs") useTabs = true;
+        else if (String.StartsWith(a, "--indent=")) {
+            indentWidth = intOpt(a, "--indent=", 1, 16);
+            if (indentWidth < 0) {
+                eprint("Error: --indent= takes 1-16");
+                VM.Exit(1);
+            }
+        } else if (String.StartsWith(a, "--width=")) {
+            maxWidth = intOpt(a, "--width=", 40, 400);
+            if (maxWidth < 0) {
+                eprint("Error: --width= takes 40-400");
+                VM.Exit(1);
+            }
+        } else if (a == "-h" || a == "--help") {
+            usage();
+            return 0;
+        } else if (file == nil) {
+            file = a;
+        } else {
+            usage();
+            VM.Exit(1);
+        }
+    }
+    if (file == nil) {
+        usage();
+        VM.Exit(1);
+    }
+
+    let isStdin = file == "-";
+    let display = isStdin ? "<stdin>" : file;
+    let src = isStdin ? Buffer.ToString(Stream.ReadAll(Stream.Stdin())) : File.ReadText(file);
+    if (src == nil) {
+        eprint("Error: could not read source '" + display + "'");
+        VM.Exit(1);
+    }
+    // As the VM's source reader: a NUL byte (every .flx has them) is unreadable, and a #! script is
+    // not source - so --write can never rewrite bytecode.
+    // shortcut: invalid UTF-8 is formatted rather than refused (no validity builtin to ask).
+    if (String.IndexOf(src, Buffer.ToString(Buffer.Create(1, 1))) >= 0) { // "" + char(0) is "", not NUL
+        eprint("Error: could not read source '" + display + "'");
+        VM.Exit(1);
+    }
+    if (String.StartsWith(src, "#!")) {
+        eprint("Error: '" + display + "' is not Flaris source.");
+        VM.Exit(1);
+    }
+
+    let formatted = formatSource(src, indentWidth, maxWidth, useTabs);
+    if (formatted == nil) {
+        eprint("Error: could not format '" + display + "'");
+        VM.Exit(1);
+    }
+
+    let changed = formatted != src;
+    if (mode == 2) {
+        if (changed) {
+            eprint(display + ": not formatted");
+            VM.Exit(1);
+        }
+    } else if (mode == 1 && !isStdin) {
+        if (changed && !File.WriteText(file, formatted)) {
+            eprint("Error: could not write '" + file + "'");
+            VM.Exit(1);
+        }
+    } else {
+        let out = Stream.Stdout();
+        Stream.WriteString(out, formatted);
+        Stream.Flush(out);
+    }
+    return 0;
+}

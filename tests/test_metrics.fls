@@ -1,0 +1,171 @@
+// test_metrics.fls - Prometheus metrics (libs/Metrics.fls).
+//
+//   flarisvm tests/test_metrics.fls --libs='./libs'
+//
+// The exposition text is compared whole, so a change in format shows as a
+// diff. Its syntax was checked once with Prometheus's own linter
+// (promtool check metrics) and the prometheus_client parser; the shapes below
+// are the ones that passed. The HTTP part runs an HttpServer and a Router in
+// this VM and scrapes them with the async client.
+
+import { Metrics } from library("Metrics", "1.0");
+import { Router } from library("Router", "1.0");
+import { HttpServer } from library("HttpServer", "1.0");
+import { Http } from library("Http", "1.0");
+
+global passed = 0;
+global failed = 0;
+
+fn check(cond, label: string) {
+    if (cond) { passed += 1; }
+    else { failed += 1; Console.WriteLine("FAIL: " + label); }
+}
+
+fn raises(f, label: string) {
+    var code = 0;
+    try { f(); } catch (e) { code = e.Code; }
+    check(code == Exception.InvalidArguments, label);
+}
+
+fn testExposition() {
+    Console.WriteLine("--- exposition");
+    let m = new Metrics();
+    let jobs = m.Counter("jobs_total", "Jobs finished.", ["result"]);
+    let up = m.Gauge("up", "1 when the service runs.");
+    let q = m.Gauge("queue_length", "Jobs waiting,\nper queue.", ["queue"]);
+    let t = m.Histogram("job_seconds", "Time per job.", nil, [0.1, 1, 5]);
+    let s = m.Histogram("size_bytes", "Payload size.", ["kind"], [100, 1000]);
+    jobs.Inc({ result: "ok" });
+    jobs.Inc({ result: "ok" });
+    jobs.Add(2.5, { result: "failed \"hard\"\\ \n" });
+    up.Set(1);
+    q.Set(7, { queue: "mail" });
+    q.Dec({ queue: "mail" });
+    q.Inc({ queue: "sms" });
+    t.Observe(0.1);                    // on a bound: counts in that bucket
+    t.Observe(0.5);
+    t.Observe(30);
+    s.Observe(512, { kind: "json" });
+    let want = "# HELP jobs_total Jobs finished.\n"
+             + "# TYPE jobs_total counter\n"
+             + "jobs_total{result=\"ok\"} 2\n"
+             + "jobs_total{result=\"failed \\\"hard\\\"\\\\ \\n\"} 2.5\n"
+             + "# HELP up 1 when the service runs.\n"
+             + "# TYPE up gauge\n"
+             + "up 1\n"
+             + "# HELP queue_length Jobs waiting,\\nper queue.\n"
+             + "# TYPE queue_length gauge\n"
+             + "queue_length{queue=\"mail\"} 6\n"
+             + "queue_length{queue=\"sms\"} 1\n"
+             + "# HELP job_seconds Time per job.\n"
+             + "# TYPE job_seconds histogram\n"
+             + "job_seconds_bucket{le=\"0.1\"} 1\n"
+             + "job_seconds_bucket{le=\"1\"} 2\n"
+             + "job_seconds_bucket{le=\"5\"} 2\n"
+             + "job_seconds_bucket{le=\"+Inf\"} 3\n"
+             + "job_seconds_sum 30.6\n"
+             + "job_seconds_count 3\n"
+             + "# HELP size_bytes Payload size.\n"
+             + "# TYPE size_bytes histogram\n"
+             + "size_bytes_bucket{kind=\"json\",le=\"100\"} 0\n"
+             + "size_bytes_bucket{kind=\"json\",le=\"1000\"} 1\n"
+             + "size_bytes_bucket{kind=\"json\",le=\"+Inf\"} 1\n"
+             + "size_bytes_sum{kind=\"json\"} 512\n"
+             + "size_bytes_count{kind=\"json\"} 1\n";
+    let got = m.Expose();
+    check(got == want, "the exposition text, whole");
+    if (got != want) { Console.WriteLine(got); }
+    check(jobs.Value({ result: "ok" }) == 2.0 && up.Value() == 1.0, "Value reads a series back");
+    let tv = t.Value();
+    check(tv.count == 3 && tv.sum > 30.59 && tv.sum < 30.61, "Value of a histogram is its count and sum");
+
+    let fresh = new Metrics();
+    fresh.Counter("a_total", "A.");
+    fresh.Counter("b_total", "B.", ["x"]);
+    check(fresh.Expose() == "# HELP a_total A.\n# TYPE a_total counter\na_total 0\n# HELP b_total B.\n# TYPE b_total counter\n",
+          "an unlabelled metric shows 0 at once; a labelled one has no series yet");
+    let g = fresh.Gauge("temp", "T.");
+    g.Set(-3.25);
+    check(String.Contains(fresh.Expose(), "temp -3.25\n"), "a gauge can go below zero");
+    g.Set(1e308 * 10.0);
+    check(String.Contains(fresh.Expose(), "temp +Inf\n"), "infinity is written +Inf");
+    check(len(Metrics.DefaultBuckets()) == 11 && Metrics.DefaultBuckets()[0] == 0.005, "the default buckets");
+    check(Metrics.ContentType() == "text/plain; version=0.0.4; charset=utf-8", "the exposition content type");
+}
+
+fn testMistakes() {
+    Console.WriteLine("--- mistakes raise");
+    let m = new Metrics();
+    let c = m.Counter("c_total", "C.", ["a", "b"]);
+    let plain = m.Gauge("g", "G.");
+    raises(fn() { m.Counter("c_total", "again"); }, "a name registered twice");
+    raises(fn() { m.Gauge("bad-name", "x"); }, "a name with a dash");
+    raises(fn() { m.Gauge("1abc", "x"); }, "a name starting with a digit");
+    raises(fn() { m.Gauge("ok", "x", ["__reserved"]); }, "a label name starting with __");
+    raises(fn() { m.Gauge("ok2", "x", ["a", "a"]); }, "a label named twice");
+    raises(fn() { m.Histogram("h", "x", ["le"]); }, "a histogram label le");
+    raises(fn() { m.Histogram("h2", "x", nil, [1, 1]); }, "buckets not ascending");
+    raises(fn() { c.Inc(); }, "a labelled metric without labels");
+    raises(fn() { c.Inc({ a: "1" }); }, "a missing label");
+    raises(fn() { c.Inc({ a: "1", z: "2" }); }, "an unknown label");
+    raises(fn() { c.Add(-1, { a: "1", b: "2" }); }, "a counter cannot go down");
+    raises(fn() { plain.Set("12"); }, "a string value");
+    raises(fn() { plain.Inc({ a: "1" }); }, "labels on a metric without any");
+    check(m.Expose() == "# HELP c_total C.\n# TYPE c_total counter\n# HELP g G.\n# TYPE g gauge\ng 0\n",
+          "a refused update changes nothing");
+}
+
+fn scrape(url: string) {
+    return Fiber.Await(Http.RequestAsync("GET", url, nil, nil, nil, { timeoutMs: 2000 }));
+}
+
+fn testHttp() {
+    Console.WriteLine("--- HttpServer and Router");
+    let m = new Metrics();
+    let srv = new HttpServer({ port: 0, host: "127.0.0.1" });
+    srv.Get("/hello", fn(_req, res) { res.Text("hi"); });
+    srv.Get("/metrics", m.Handler());
+    srv.OnAccess(m.HttpObserver());
+    let base = "http://127.0.0.1:" + str(srv.ListenAsync());
+    scrape(base + "/hello");
+    scrape(base + "/hello");
+    scrape(base + "/missing");
+    let odd = Fiber.Await(Http.RequestAsync("BREW", base + "/hello", nil, nil, nil, { timeoutMs: 2000 }));
+    let r = scrape(base + "/metrics");
+    check(r != nil && r.status == 200 && r.headers["content-type"] == Metrics.ContentType(), "/metrics answers with the exposition type");
+    let body = (r == nil) ? "" : r.body;
+    check(String.Contains(body, "http_requests_total{method=\"GET\",code=\"200\"} 2\n"), "two GET 200s counted");
+    check(String.Contains(body, "http_requests_total{method=\"GET\",code=\"404\"} 1\n"), "the 404 counted");
+    check(odd != nil && String.Contains(body, "http_requests_total{method=\"other\",code=\"" + str(odd.status) + "\"} 1\n"),
+          "a method outside the standard ones counts as other");
+    check(String.Contains(body, "http_request_duration_seconds_count{method=\"GET\"} 3\n"), "the requests are timed");
+    check(!String.Contains(body, "BREW"), "the client's method name never becomes a label");
+    let again = scrape(base + "/metrics");
+    check(again != nil && String.Contains(again.body, "code=\"200\"} 3\n"), "the first scrape is counted by the second");
+    check(m.HttpObserver() != nil, "a second HttpObserver reuses the two metrics");
+    srv.Stop(1000);
+
+    let app = new Router();
+    let hits = m.Counter("hits_total", "Router hits.");
+    app.Get("/hit", fn(_req) { hits.Inc(); return { status: 200, body: "ok", headers: { "Content-Type": "text/plain" } }; });
+    app.Get("/metrics", fn(_req) { return { status: 200, body: m.Expose(), headers: { "Content-Type": Metrics.ContentType() } }; });
+    Fiber.Run(fn() { app.Listen(0, { host: "127.0.0.1" }); });
+    var waited = 0;
+    while (app.Port() == 0 && waited < 2000) { Fiber.Sleep(5); waited += 5; }
+    let rbase = "http://127.0.0.1:" + str(app.Port());
+    scrape(rbase + "/hit");
+    let rr = scrape(rbase + "/metrics");
+    check(rr != nil && rr.headers["content-type"] == Metrics.ContentType() && String.Contains(rr.body, "hits_total 1\n"),
+          "the documented Router route serves the same text");
+    app.Stop(1000);
+}
+
+fn Main(): int {
+    testExposition();
+    testMistakes();
+    testHttp();
+    Console.WriteLine("");
+    Console.WriteLine("Tests run: " + str(passed + failed) + ", failed: " + str(failed));
+    if (failed == 0) { Console.WriteLine("✅ All Metrics tests passed!"); }
+    return failed == 0 ? 0 : 1;
+}

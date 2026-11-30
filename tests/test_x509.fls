@@ -1,0 +1,228 @@
+// test_x509.fls - the X509 library against OpenSSL.
+//
+// tests/x509/ comes from tests/make_x509_fixtures.sh: a small PKI, chains
+// captured from public servers, signatures over one message, and
+// expected.json - what OpenSSL reads from every certificate and decides about
+// every chain. Each field and each verdict here is compared with OpenSSL's.
+
+import { X509, PublicKey, Pem } from library("X509", "1.0");
+import { Util } from library("Util", "1.0");
+import { BigInt } from library("BigInt", "1.0");
+
+global passed = 0;
+global failed = 0;
+
+fn check(cond, label: string) {
+    if (cond) { passed += 1; } else { failed += 1; Console.WriteLine("FAIL: " + label); }
+}
+
+fn read(name: string) { return File.ReadText("tests/x509/" + name); }
+fn cert(name: string) { return X509.Parse(read(name)); }
+fn certs(names) {
+    let out = [];
+    foreach (n in names) { Array.Append(out, cert(n)); }
+    return out;
+}
+
+fn sameList(a, b): bool {
+    if (len(a) != len(b)) return false;
+    iter (i from 0 to len(a)) { if (a[i] != b[i]) return false; }
+    return true;
+}
+
+fn testFields(ex) {
+    foreach (want, name in ex.certs) {
+        let c = cert(name);
+        if (c == nil) { check(false, name + " parses"); continue; }
+        check(c.subject == want.subject, name + " subject: " + c.subject + " / " + want.subject);
+        check(c.issuer == want.issuer, name + " issuer: " + c.issuer + " / " + want.issuer);
+        check(c.serial == want.serial, name + " serial " + c.serial + " / " + want.serial);
+        check(c.notBefore == want.notBefore && c.notAfter == want.notAfter, name + " validity");
+        check(c.fingerprint == want.fingerprint, name + " fingerprint");
+        check(c.sigAlg == want.sigAlg, name + " sigAlg " + c.sigAlg + " / " + want.sigAlg);
+        check(c.isCA == want.isCA, name + " isCA");
+        check(c.subjectKeyId == want.subjectKeyId && c.authorityKeyId == want.authorityKeyId, name + " key identifiers");
+        foreach (k in ["dns", "ip", "email", "uri"]) {
+            check(sameList(c.san[k], want.san[k]), name + " san." + k + ": " + Json.Stringify(c.san[k]) + " / " + Json.Stringify(want.san[k]));
+        }
+        check(c.publicKey != nil && c.version == 3, name + " has a key it can read, v3");
+    }
+    let leaf = cert("leaf-ec.pem");
+    check(leaf.keyUsage != nil && sameList(leaf.keyUsage, ["digitalSignature"]) && sameList(leaf.extKeyUsage, ["serverAuth"]), "keyUsage and extKeyUsage names");
+    check(Json.Stringify(leaf.subjectAttrs) == Json.Stringify([["C", "SE"], ["O", "Ex, ample \"Q\""], ["OU", "Åsa;<x>"], ["CN", "www.example.test"]]), "subjectAttrs in order, unescaped");
+    let inter = cert("inter-ec.pem");
+    check(inter.isCA && inter.pathLen == 0 && Array.Contains(inter.keyUsage, "keyCertSign"), "basicConstraints pathlen 0, keyCertSign");
+    check(cert("leaf-client.pem").subject == ex.certs["leaf-client.pem"].subject && String.Contains(cert("leaf-client.pem").subject, "+"), "a multi-valued RDN joins with +");
+    check(cert("root-ed.pem").publicKey.kty == "OKP" && inter.publicKey.crv == "P-384" && leaf.publicKey.crv == "P-256"
+          && cert("root-rsa.pem").publicKey.bits == 4096, "key types: Ed25519, P-384, P-256, RSA 4096");
+    check(X509.Parse(leaf.der).fingerprint == leaf.fingerprint && X509.Parse(Buffer.ToString(leaf.der)) != nil, "DER as a block or a string");
+    check(len(X509.ParseAll(read("real-github.com.pem"))) >= 2, "ParseAll reads a served chain");
+}
+
+fn testChains(ex) {
+    foreach (c in ex.chains) {
+        let r = X509.Verify(cert(c.leaf), { intermediates: certs(c.intermediates), roots: certs(c.roots),
+                                            time: ex.time, hostname: c.hostname, purpose: c.purpose });
+        if (c.name == "name constraints") {
+            check(!r.ok && String.Contains(r.error, "name constraints"), "name constraints: refused, not supported (OpenSSL accepts)");
+            continue;
+        }
+        check(r.ok == c.openssl, c.name + ": ok=" + str(r.ok) + " like OpenSSL" + (r.ok ? "" : " (" + str(r.error) + ")"));
+    }
+    let v = fn(leaf, inter, roots, extra) {
+        let o = { intermediates: certs(inter), roots: certs(roots), time: ex.time };
+        if (extra != nil) { foreach (x, k in extra) { o[k] = x; } }
+        return X509.Verify(cert(leaf), o);
+    };
+    let ok = v("leaf-ec.pem", ["inter-ec.pem"], ["root-rsa.pem"], nil);
+    check(ok.ok && len(ok.chain) == 3 && ok.chain[2].subject == "CN=Flaris Test Root R1,O=Flaris Test,C=SE", "the chain runs leaf, intermediate, root");
+    let why = fn(r, part: string) { return !r.ok && String.Contains(r.error, part); };
+    check(why(v("leaf-expired.pem", ["inter-ec.pem"], ["root-rsa.pem"], nil), "expired"), "expired says so");
+    check(why(v("leaf-future.pem", ["inter-ec.pem"], ["root-rsa.pem"], nil), "not valid yet"), "not valid yet says so");
+    check(why(v("leaf-notca.pem", ["inter-notca.pem"], ["root-rsa.pem"], nil), "not a CA"), "not a CA says so");
+    check(why(v("leaf-noks.pem", ["inter-noks.pem"], ["root-rsa.pem"], nil), "not for signing certificates"), "missing keyCertSign says so");
+    check(why(v("leaf-sub.pem", ["sub-ca.pem", "inter-ec.pem"], ["root-rsa.pem"], nil), "path length"), "path length says so");
+    check(why(v("leaf-crit.pem", ["inter-ec.pem"], ["root-rsa.pem"], nil), "unsupported critical extension 1.3.6.1.4.1.55555.1"), "the unknown critical extension is named");
+    check(why(v("leaf-client.pem", ["inter-ec.pem"], ["root-rsa.pem"], { purpose: "serverAuth" }), "not for serverAuth"), "the purpose is named");
+    check(why(v("leaf-ec.pem", ["inter-ec.pem"], ["root-rsa.pem"], { hostname: "evil.test" }), "not for host evil.test"), "the host is named");
+    check(why(v("leaf-ec.pem", ["inter-ec.pem"], ["root-evil.pem"], nil), "no trusted issuer"), "a root with the right name and the wrong key is no issuer");
+    check(why(v("leaf-ec.pem", ["inter-ec.pem"], [], nil), "no roots"), "no roots is refused");
+    check(why(v("leaf-ec.pem", ["inter-ec.pem"], ["root-rsa.pem"], { time: cert("root-rsa.pem").notAfter + 1 }), "expired"), "an expired root fails the chain");
+    // A forged signature: the leaf with one signature byte changed.
+    let leaf = cert("leaf-ec.pem");
+    let bad = Buffer.Slice(leaf.der, 0, len(leaf.der));
+    bad[len(bad) - 5] = bad[len(bad) - 5] ^ 1;
+    let forged = X509.Verify(X509.Parse(bad), { intermediates: certs(["inter-ec.pem"]), roots: certs(["root-rsa.pem"]), time: ex.time });
+    check(!forged.ok && String.Contains(forged.error, "bad signature"), "a changed signature byte fails: " + str(forged.error));
+    // PEM text and DER go in as well as parsed certificates.
+    check(X509.Verify(read("leaf-ec.pem"), { intermediates: [read("inter-ec.pem")], roots: [cert("root-rsa.pem").der], time: ex.time }).ok, "Verify takes PEM text and DER");
+
+    foreach (r in ex.real) {
+        let chain = X509.ParseAll(read(r.file));
+        let res = X509.Verify(chain[0], { intermediates: chain, roots: X509.ParseAll(read(r.root)), time: r.time, hostname: r.hostname });
+        check(res.ok == r.openssl, r.hostname + ": the served chain verifies like OpenSSL (" + str(res.error) + ")");
+        check(chain[0].subject == r.leaf.subject && chain[0].fingerprint == r.leaf.fingerprint && sameList(chain[0].san.dns, r.leaf.san.dns), r.hostname + ": leaf fields like OpenSSL");
+    }
+}
+
+fn testHosts() {
+    let c = cert("leaf-ec.pem");
+    let yes = ["www.example.test", "WWW.Example.TEST", "www.example.test.", "foo.api.example.test", "192.0.2.7", "2001:db8::1", "[2001:db8::1]", "2001:0db8:0:0:0:0:0:1"];
+    let no = ["example.test", "api.example.test", "a.b.api.example.test", "xwww.example.test", "192.0.2.8", "2001:db8::2", "", ".api.example.test", "*.api.example.test"];
+    foreach (h in yes) { check(X509.MatchesHost(c, h), "matches " + h); }
+    foreach (h in no) { check(!X509.MatchesHost(c, h), "does not match " + h); }
+    check(!X509.MatchesHost(cert("root-rsa.pem"), "Flaris Test Root R1"), "the common name is never used");
+}
+
+fn testKeys(ex) {
+    let msg = ex.message;
+    let rsa = PublicKey.FromPem(read("leaf-pss.pub.pem"));
+    let p256 = PublicKey.FromPem(read("leaf-ec.pub.pem"));
+    let p384 = PublicKey.FromPem(read("inter-ec.pub.pem"));
+    let ed = PublicKey.FromPem(read("leaf-ed.pub.pem"));
+    check(rsa.kty == "RSA" && rsa.bits == 2048 && p256.crv == "P-256" && p384.crv == "P-384" && ed.crv == "Ed25519", "FromPem reads RSA, P-256, P-384, Ed25519");
+    let emLen = (rsa.bits + 6) / 8;
+    let cases = [
+        ["pkcs1-sha256", rsa, "rsa-pkcs1-sha256", nil], ["pkcs1-sha512", rsa, "rsa-pkcs1-sha512", nil],
+        ["pss-sha256", rsa, "rsa-pss-sha256", nil], ["pss-sha384-max", rsa, "rsa-pss-sha384", { saltLen: emLen - 48 - 2 }],
+        ["ecdsa-p256-sha256", p256, "ecdsa-sha256", nil], ["ecdsa-p384-sha384", p384, "ecdsa-sha384", nil],
+        ["ecdsa-p384-sha256", p384, "ecdsa-sha256", nil], ["ecdsa-p256-sha512", p256, "ecdsa-sha512", nil],
+        ["ed25519", ed, "ed25519", nil]
+    ];
+    foreach (c in cases) {
+        let sig = Util.Base64DecodeBlock(ex.signatures[c[0]]);
+        check(PublicKey.Verify(c[1], c[2], msg, sig, c[3]), c[0] + " verifies");
+        check(!PublicKey.Verify(c[1], c[2], msg + ".", sig, c[3]), c[0] + " fails on another message");
+        let flipped = Buffer.Slice(sig, 0, len(sig));
+        flipped[len(sig) / 2] = flipped[len(sig) / 2] ^ 0x10;
+        check(!PublicKey.Verify(c[1], c[2], msg, flipped, c[3]), c[0] + " fails with a changed byte");
+    }
+    let pssMax = Util.Base64DecodeBlock(ex.signatures["pss-sha384-max"]);
+    check(!PublicKey.Verify(rsa, "rsa-pss-sha384", msg, pssMax), "PSS with the wrong salt length fails");
+    let es = Util.Base64DecodeBlock(ex.signatures["ecdsa-p256-sha256"]);
+    check(!PublicKey.Verify(rsa, "ecdsa-sha256", msg, es) && !PublicKey.Verify(p256, "rsa-pkcs1-sha256", msg, es), "a key of the wrong type fails");
+    check(!PublicKey.Verify(p256, "ecdsa-sha1", msg, es) && !PublicKey.Verify(p256, "nonsense", msg, es) && !PublicKey.Verify(nil, "ed25519", msg, es), "unknown algorithms and non-keys fail");
+
+    // JWK: P-384 and Ed25519 as well as what Jwt reads.
+    let b64 = fn(x, n: int) {
+        let raw = BigInt.ToBytes(x);
+        let out = Buffer.Create(n, 1);
+        iter (i from 0 to len(raw)) { out[n - len(raw) + i] = raw[i]; }
+        return Util.Base64UrlEncode(out);
+    };
+    let j384 = PublicKey.FromJwk({ kty: "EC", crv: "P-384", x: b64(p384.x, 48), y: b64(p384.y, 48), alg: "ES384", kid: "k" });
+    check(j384 != nil && BigInt.Eq(j384.x, p384.x) && j384.kid == "k" && j384.alg == "ES384", "a P-384 JWK");
+    check(PublicKey.Verify(j384, "ecdsa-sha384", msg, Util.Base64DecodeBlock(ex.signatures["ecdsa-p384-sha384"])), "and it verifies");
+    check(PublicKey.FromJwk({ kty: "EC", crv: "P-384", x: b64(p384.x, 48), y: b64(p384.y, 48), alg: "ES256" }) == nil, "a JWK alg that does not fit the key is refused");
+    check(PublicKey.FromJwk({ kty: "EC", crv: "P-384", x: b64(p384.y, 48), y: b64(p384.x, 48) }) == nil, "a point off the curve is refused");
+    let jed = PublicKey.FromJwk(Json.Stringify({ kty: "OKP", crv: "Ed25519", x: Util.Base64UrlEncode(Util.HexToBin(ed.pub)) }));
+    check(jed != nil && jed.pub == ed.pub, "an Ed25519 JWK");
+    check(PublicKey.FromJwk({ kty: "OKP", crv: "Ed25519", x: "AAAA", use: "enc" }) == nil, "a JWK for encryption is refused");
+
+    // PEM and DER.
+    let blocks = Pem.Decode(read("real-github.com.pem") + "junk\n" + read("leaf-ec.pub.pem"));
+    check(len(blocks) >= 3 && blocks[0].label == "CERTIFICATE" && blocks[len(blocks) - 1].label == "PUBLIC KEY", "Pem.Decode finds every block by label");
+    let pub = read("leaf-ec.pub.pem");
+    check(Pem.Encode("PUBLIC KEY", Pem.Decode(pub)[0].der) == pub, "Pem.Encode writes what OpenSSL writes");
+    check(PublicKey.FromDer(Pem.Decode(pub)[0].der) != nil && PublicKey.FromDer(Buffer.Create(3, 1)) == nil, "FromDer");
+    check(PublicKey.FromPem(read("leaf-ec.pem")) == nil, "a certificate is not a public key");
+}
+
+// Every truncation and a few thousand byte changes of a real certificate:
+// Parse gives nil or a certificate and never raises, nor does Verify on what
+// still parses.
+fn testHostile(ex) {
+    let der = cert("leaf-ec.pem").der;
+    let n = len(der);
+    let roots = certs(["root-rsa.pem"]);
+    let inter = certs(["inter-ec.pem"]);
+    var raised = 0;
+    var parsed = 0;
+    iter (cut from 0 to n) {
+        try { if (X509.Parse(Buffer.Slice(der, 0, cut)) != nil) { parsed += 1; } } catch (_e) { raised += 1; }
+    }
+    check(raised == 0 && parsed == 0, "no truncation parses or raises (" + str(raised) + " raised)");
+    var verified = 0;
+    let rng = Random.New(7);
+    iter (i from 0 to 3000) {
+        let m = Buffer.Slice(der, 0, n);
+        let k = 1 + (i % 3);
+        iter (j from 0 to k) {
+            let at = rng.NextInt(0, n - 1);
+            m[at] = (i % 2 == 0) ? rng.NextInt(0, 255) : (m[at] ^ (1 << (j % 8)));
+        }
+        if (Buffer.Equals(m, der)) { continue; }      // a change that wrote the same byte back
+        try {
+            let c = X509.Parse(m);
+            if (c != nil && (i % 10 == 0) && X509.Verify(c, { intermediates: inter, roots: roots, time: ex.time }).ok) { verified += 1; }
+            X509.MatchesHost(c, "www.example.test");
+        } catch (e) {
+            raised += 1;
+            if (raised < 4) { Console.WriteLine("raised on mutation " + str(i) + ": " + str(e)); }
+        }
+    }
+    check(raised == 0, "3000 mutations: nothing raises");
+    check(verified == 0, "no mutated certificate verifies");
+}
+
+fn testSystemRoots() {
+    let roots = X509.SystemRoots();
+    if (len(roots) == 0) { Console.WriteLine("--- system roots: none on this machine"); return; }
+    var keys = 0;
+    foreach (r in roots) { if (r.publicKey != nil) { keys += 1; } }
+    check(len(roots) > 50 && keys * 10 >= len(roots) * 9, "SystemRoots: " + str(len(roots)) + " roots, " + str(keys) + " with a key it reads");
+    check(X509.SystemRoots() == roots, "SystemRoots is read once");
+}
+
+fn Main(): int {
+    let ex = Json.Parse(read("expected.json"));
+    testFields(ex);
+    testChains(ex);
+    testHosts();
+    testKeys(ex);
+    testHostile(ex);
+    testSystemRoots();
+    Console.WriteLine("");
+    Console.WriteLine("Tests run: " + str(passed + failed) + ", failed: " + str(failed));
+    return (failed == 0) ? 0 : 1;
+}

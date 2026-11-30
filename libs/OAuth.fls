@@ -1,0 +1,431 @@
+// OAuth.fls - OAuth 2.0 and OpenID Connect client for Flaris.
+// Version: 1.0
+//
+// Gets tokens from an identity provider (Keycloak, Entra ID, Auth0, Okta,
+// Google, GitHub, ...):
+//   - OpenID Connect discovery from the issuer URL
+//   - the authorization code flow with PKCE (S256), to log a user in
+//   - client credentials, for service-to-service calls, with a token cache
+//   - refresh tokens
+//   - ID token validation (OpenID Connect Core 3.1.3.7): the signature against
+//     the provider's key set, iss, aud, azp, exp, iat, sub and nonce
+//   - UserInfo
+//
+// Usage:
+//   import { OAuth } from library("OAuth", "1.0");
+//
+//   let oidc = new OAuth({
+//       issuer:       "https://login.example.com/realms/demo",
+//       clientId:     "my-app",
+//       clientSecret: Os.GetEnv("CLIENT_SECRET"),   // omit for a public client
+//       redirectUri:  "https://app.example.com/callback",
+//       scope:        "openid profile email"
+//   });
+//
+//   // 1. Send the user to the provider. Keep state, nonce and verifier for
+//   //    the callback - in the session, e.g. Router's SessionMiddleware.
+//   app.Get("/login", fn(req) {
+//       let start = oidc.Authorize();
+//       if (!start.ok) return Response.Error(502, start.description);
+//       req.session.oauth = { state: start.state, nonce: start.nonce, verifier: start.verifier };
+//       return Response.Redirect(start.url);
+//   });
+//   // 2. The provider sends the user back with ?code=...&state=...
+//   app.Get("/callback", fn(req) {
+//       let t = oidc.Callback(req.query, req.session.oauth);
+//       req.session.oauth = nil;
+//       if (!t.ok) return Response.Error(401, t.error);
+//       req.session.user = t.claims.sub;             // the validated ID token
+//       return Response.Redirect("/");
+//   });
+//
+//   // Service to service: a client-credentials token, cached until shortly
+//   // before it expires.
+//   let t = oidc.Token({ scope: "orders.read" });
+//   if (t.ok) Http.Get(apiUrl, { "Authorization": "Bearer " + t.accessToken });
+//
+// Constructor options:
+//   clientId      required
+//   clientSecret  for a confidential client; omit it for a public one
+//   issuer        the provider's issuer URL. Unless tokenEndpoint is given,
+//                 {issuer}/.well-known/openid-configuration supplies the
+//                 endpoints, and that document's "issuer" must equal this
+//                 exactly. ID tokens must name it as their iss.
+//   authorizationEndpoint, tokenEndpoint, jwksUri, userinfoEndpoint
+//                 endpoints given directly; tokenEndpoint skips discovery.
+//                 For a provider without discovery (GitHub) give these
+//                 and no issuer.
+//   clientAuth    how the token endpoint learns the client: "basic" (HTTP
+//                 Basic, the default with a secret), "post" (client_id and
+//                 client_secret in the form) or "none" (client_id only, the
+//                 default without a secret)
+//   redirectUri   where the provider sends the user back (authorization code)
+//   scope         for Authorize, default "openid"; space-separated
+//   leeway        seconds of clock skew allowed on exp and iat, default 60
+//   timeoutMs     each HTTP request, default 10000
+//   allowHttp     true accepts http:// endpoints on hosts other than
+//                 localhost, 127.x and ::1 (a container network during
+//                 development). Without it they are refused: tokens and the
+//                 client secret would cross the wire in clear.
+//   clock         fn() -> Unix seconds, for tests; default Time.Now
+//
+// Methods. Every result has ok; a failure has error - an OAuth error code
+// from the provider such as "invalid_grant", or one of this library's below -
+// and description, plus status when a server answered:
+//   Authorize(opts?)        -> { ok, url, state, nonce, verifier }
+//       opts: { scope, params: { prompt, login_hint, ... } }. nonce is nil
+//       unless the scope holds "openid".
+//   Callback(query, start)  -> token result
+//       query: the redirect's query - an object (req.query), a query string
+//       or the whole URL. start: what Authorize returned (its state, nonce
+//       and verifier). Checks state, and iss (RFC 9207) when the provider
+//       sends one or says it will; redeems the code with the PKCE verifier;
+//       validates the ID token, which an "openid" scope requires.
+//   Refresh(refreshToken, opts?)  -> token result; opts: { scope }
+//       Keeps the old refresh token when the provider does not send a new one.
+//   ClientCredentials(opts?)      -> token result; opts: { scope, params }
+//   Token(opts?)            -> ClientCredentials, cached per scope and params
+//                              until 60 s before it expires; a token without
+//                              expires_in is not cached
+//   UserInfo(accessToken)   -> { ok, claims }. Check that claims.sub equals the
+//                              ID token's sub before merging the two.
+//   Metadata()              -> { ok, metadata } - the discovery document plus
+//                              the endpoints given directly; fetched once
+//
+// Token result: { ok: true, accessToken, tokenType, expiresAt (Unix seconds,
+// or nil), refreshToken (or nil), idToken (or nil), claims (the validated ID
+// token's payload, or nil), scope (or nil), raw (the token response) }
+//
+// This library's error codes: "invalid_state", "invalid_iss", "missing_code",
+// "invalid_id_token", "invalid_response", "http_error", "network_error",
+// "discovery_failed", "insecure_endpoint", "not_configured". A missing
+// clientId, an unknown clientAuth, or "basic"/"post" without a secret raise
+// Exception.InvalidArguments; nothing else raises.
+//
+// The provider's key set is fetched on the first ID token and again when a
+// token names a key it lacks (key rotation), at most once a minute.
+//
+// Not supported: the implicit and password grants (both deprecated), device
+// authorization (RFC 8628), private_key_jwt and mTLS client authentication,
+// signed or encrypted ID tokens beyond RS256/RS384/RS512/PS256/ES256, signed
+// UserInfo, token introspection and revocation, logout.
+
+import { Http } from library("Http", "1.0");
+import { HttpUtil } from library("HttpUtil", "1.0");
+import { Jwt } from library("Jwt", "1.0");
+import { Util } from library("Util", "1.0");
+
+// The ID token algorithms Jwt verifies.
+global _ID_ALGS = ["RS256", "RS384", "RS512", "PS256", "ES256"];
+
+fn _fail(error, description, status) {
+    return { ok: false, error: str(error), description: str(description), status: status };
+}
+
+fn _random(): string { return Util.Base64UrlEncode(Crypto.RandomBytes(32)); }
+
+// application/x-www-form-urlencoded for one value; RFC 6749 2.3.1 asks it of
+// the Basic credentials too.
+fn _formEncode(s): string { return String.Replace(HttpUtil.UrlEncode(str(s)), "%20", "+"); }
+
+// https, or http to this machine (or anywhere, with allowHttp).
+fn _secureUrl(url, allowHttp: bool): bool {
+    if (!Type.IsString(url)) return false;
+    let u = HttpUtil.ParseUrl(url);
+    if (u == nil) return false;
+    if (u.scheme == "https") return true;
+    if (u.scheme != "http") return false;
+    let h = u.host;
+    return allowHttp || h == "localhost" || String.StartsWith(h, "127.") || h == "::1" || h == "[::1]";
+}
+
+fn _hasOpenid(scope): bool {
+    return Type.IsString(scope) && Array.Contains(String.Split(scope, " "), "openid");
+}
+
+fn _callbackParams(query) {
+    if (Type.IsObject(query)) return query;
+    if (!Type.IsString(query)) return {};
+    var q = query;
+    let at = String.IndexOf(q, "?");
+    if (at >= 0) { q = String.Substr(q, at + 1); }
+    let hash = String.IndexOf(q, "#");
+    if (hash >= 0) { q = String.Left(q, hash); }
+    return HttpUtil.ParseQuery(q);
+}
+
+fn _copyParams(into, params) {
+    if (!Type.IsObject(params)) return;
+    foreach (v, k in params) { if (v != nil) { into[k] = v; } }
+}
+
+// True when the token names a kid the key set lacks.
+fn _unknownKid(token, keys): bool {
+    var d = nil;
+    try { d = Jwt.Decode(token); } catch (_e) { return false; }
+    if (d == nil || !Type.IsObject(d.header) || !Type.IsString(d.header.kid)) return false;
+    foreach (k in keys) { if (k.kid == d.header.kid) return false; }
+    return true;
+}
+
+class OAuth {
+    let _o = nil;
+    let _meta = nil;
+    let _keys = nil;
+    let _keysAt: int = 0;
+    let _cache = nil;
+
+    fn Constructor(opts) {
+        let o = opts ?? {};
+        let id = Object.TryGet(o, "clientId", nil);
+        if (!Type.IsString(id) || id == "") { throw(Exception.InvalidArguments, "OAuth: clientId is required"); }
+        let secret = Object.TryGet(o, "clientSecret", nil);
+        let auth = Object.TryGet(o, "clientAuth", nil) ?? ((secret == nil) ? "none" : "basic");
+        if (auth != "basic" && auth != "post" && auth != "none") {
+            throw(Exception.InvalidArguments, "OAuth: clientAuth must be basic, post or none");
+        }
+        if (auth != "none" && !Type.IsString(secret)) {
+            throw(Exception.InvalidArguments, "OAuth: clientAuth " + auth + " needs a clientSecret");
+        }
+        this._o = {
+            issuer: Object.TryGet(o, "issuer", nil),
+            clientId: id,
+            clientSecret: secret,
+            clientAuth: auth,
+            redirectUri: Object.TryGet(o, "redirectUri", nil),
+            scope: Object.TryGet(o, "scope", nil) ?? "openid",
+            leeway: Object.TryGet(o, "leeway", nil) ?? 60,
+            allowHttp: Object.TryGet(o, "allowHttp", nil) == true,
+            clock: Object.TryGet(o, "clock", nil),
+            transport: { timeoutMs: Object.TryGet(o, "timeoutMs", nil) ?? 10000 },
+            endpoints: {
+                authorization_endpoint: Object.TryGet(o, "authorizationEndpoint", nil),
+                token_endpoint: Object.TryGet(o, "tokenEndpoint", nil),
+                jwks_uri: Object.TryGet(o, "jwksUri", nil),
+                userinfo_endpoint: Object.TryGet(o, "userinfoEndpoint", nil)
+            }
+        };
+        this._cache = {};
+    }
+
+    fn _now(): int {
+        let c = this._o.clock;
+        if (c == nil) return Time.Now();
+        return c();
+    }
+
+    // One request whose answer must be a JSON object: { ok, status, json }.
+    fn _call(method, url, form, headers) {
+        let h = headers ?? {};
+        h["Accept"] = "application/json";
+        let body = (form == nil) ? nil : HttpUtil.EncodeQuery(form);
+        let ct = (form == nil) ? nil : "application/x-www-form-urlencoded";
+        let res = Fiber.Await(Http.RequestAsync(method, url, body, ct, h, this._o.transport));
+        if (res == nil) return _fail("network_error", "no response from " + url, 0);
+        let text = (res.body == nil) ? "" : (Type.IsString(res.body) ? res.body : Buffer.ToString(res.body));
+        let json = Json.Parse(text);
+        if (res.status < 200 || res.status > 299) {
+            if (Type.IsObject(json) && Type.IsString(Object.TryGet(json, "error", nil))) {
+                return _fail(json.error, Object.TryGet(json, "error_description", nil) ?? ("HTTP " + str(res.status)), res.status);
+            }
+            return _fail("http_error", "HTTP " + str(res.status) + " from " + url, res.status);
+        }
+        if (!Type.IsObject(json)) return _fail("invalid_response", "no JSON object from " + url, res.status);
+        return { ok: true, status: res.status, json: json };
+    }
+
+    fn Metadata() {
+        if (this._meta != nil) return { ok: true, metadata: this._meta };
+        let o = this._o;
+        var m = {};
+        if (o.endpoints.token_endpoint == nil) {
+            if (!Type.IsString(o.issuer)) return _fail("not_configured", "give issuer or tokenEndpoint", 0);
+            let base = String.EndsWith(o.issuer, "/") ? String.Left(o.issuer, len(o.issuer) - 1) : o.issuer;
+            let url = base + "/.well-known/openid-configuration";
+            if (!_secureUrl(url, o.allowHttp)) return _fail("insecure_endpoint", "not https: " + url, 0);
+            let r = this._call("GET", url, nil, nil);
+            if (!r.ok) return _fail("discovery_failed", url + ": " + r.description, r.status);
+            if (Object.TryGet(r.json, "issuer", nil) != o.issuer) {
+                return _fail("discovery_failed", "the discovery document names another issuer than " + o.issuer, r.status);
+            }
+            m = r.json;
+        }
+        _copyParams(m, o.endpoints);
+        foreach (k in ["authorization_endpoint", "token_endpoint", "jwks_uri", "userinfo_endpoint"]) {
+            let u = Object.TryGet(m, k, nil);
+            if (u != nil && !_secureUrl(u, o.allowHttp)) return _fail("insecure_endpoint", k + " is not https: " + str(u), 0);
+        }
+        this._meta = m;
+        return { ok: true, metadata: m };
+    }
+
+    // The key set: cached; force fetches it again unless that happened less
+    // than a minute ago.
+    fn _jwks(force: bool) {
+        let now = this._now();
+        if (this._keys != nil && (!force || now - this._keysAt < 60)) return this._keys;
+        let uri = Object.TryGet(this._meta, "jwks_uri", nil);
+        if (uri == nil) return this._keys;
+        let r = this._call("GET", uri, nil, nil);
+        if (!r.ok) return this._keys;
+        this._keys = Jwt.KeySet(r.json);
+        this._keysAt = now;
+        return this._keys;
+    }
+
+    // The token endpoint, with the client's authentication.
+    fn _token(form) {
+        let md = this.Metadata();
+        if (!md.ok) return md;
+        let url = Object.TryGet(md.metadata, "token_endpoint", nil);
+        if (url == nil) return _fail("not_configured", "no token endpoint", 0);
+        let o = this._o;
+        let h = {};
+        if (o.clientAuth == "basic") {
+            h["Authorization"] = "Basic " + Util.Base64Encode(_formEncode(o.clientId) + ":" + _formEncode(o.clientSecret));
+        } else {
+            form.client_id = o.clientId;
+            if (o.clientAuth == "post") { form.client_secret = o.clientSecret; }
+        }
+        let r = this._call("POST", url, form, h);
+        if (!r.ok) return r;
+        let j = r.json;
+        let at = Object.TryGet(j, "access_token", nil);
+        let tt = Object.TryGet(j, "token_type", nil);
+        if (!Type.IsString(at) || at == "" || !Type.IsString(tt)) {
+            return _fail("invalid_response", "the token response has no access_token or token_type", r.status);
+        }
+        // Some providers send expires_in as a string.
+        var ei = Object.TryGet(j, "expires_in", nil);
+        if (Type.IsString(ei)) { ei = Convert.ParseInt(ei); }
+        let exp = Type.IsInt(ei) ? this._now() + ei : nil;
+        return { ok: true, accessToken: at, tokenType: tt, expiresAt: exp,
+                 refreshToken: Object.TryGet(j, "refresh_token", nil), idToken: Object.TryGet(j, "id_token", nil),
+                 claims: nil, scope: Object.TryGet(j, "scope", nil), raw: j };
+    }
+
+    // OpenID Connect Core 3.1.3.7 on t.idToken; nonce nil skips the nonce check.
+    fn _checkIdToken(t, nonce) {
+        let o = this._o;
+        let bad = fn(why) { return _fail("invalid_id_token", why, 0); };
+        if (!Type.IsString(o.issuer)) return bad("no issuer configured to check the ID token against");
+        let offered = Object.TryGet(this._meta, "id_token_signing_alg_values_supported", nil);
+        let algs = [];
+        foreach (a in _ID_ALGS) {
+            if (!Type.IsArray(offered) || Array.Contains(offered, a)) { Array.Append(algs, a); }
+        }
+        let opts = { iss: o.issuer, aud: o.clientId, now: this._now(), leeway: o.leeway,
+                     requireExp: true, requireIat: true, algs: algs };
+        let keys = this._jwks(false);
+        if (keys == nil) return bad("could not fetch the provider's key set");
+        var ok = Jwt.VerifyWithJwks(t.idToken, keys, opts);
+        if (!ok && _unknownKid(t.idToken, keys)) {
+            ok = Jwt.VerifyWithJwks(t.idToken, this._jwks(true), opts);
+        }
+        if (!ok) return bad("the ID token's signature, algorithm, issuer, audience or times do not check out");
+        let c = Jwt.Decode(t.idToken).payload;
+        if (!Type.IsString(c.sub) || c.sub == "") return bad("the ID token has no sub");
+        if (Type.IsArray(c.aud) && len(c.aud) > 1 && c.azp == nil) return bad("the ID token has several audiences and no azp");
+        if (c.azp != nil && c.azp != o.clientId) return bad("the ID token was issued to another client (azp)");
+        if (nonce != nil && !(Type.IsString(c.nonce) && Crypto.ConstantTimeEquals(c.nonce, nonce))) {
+            return bad("the ID token's nonce is not the one Authorize sent");
+        }
+        t.claims = c;
+        return t;
+    }
+
+    fn Authorize(opts?) {
+        let a = opts ?? {};
+        let md = this.Metadata();
+        if (!md.ok) return md;
+        let o = this._o;
+        let ep = Object.TryGet(md.metadata, "authorization_endpoint", nil);
+        if (ep == nil || o.redirectUri == nil) return _fail("not_configured", "Authorize needs an authorization endpoint and a redirectUri", 0);
+        let scope = Object.TryGet(a, "scope", nil) ?? o.scope;
+        let state = _random();
+        let verifier = _random();
+        let p = { response_type: "code", client_id: o.clientId, redirect_uri: o.redirectUri, scope: scope, state: state,
+                  code_challenge: Util.Base64UrlEncode(Hash.Sha256(verifier, true)), code_challenge_method: "S256" };
+        var nonce = nil;
+        if (_hasOpenid(scope)) {
+            nonce = _random();
+            p.nonce = nonce;
+        }
+        _copyParams(p, Object.TryGet(a, "params", nil));
+        let sep = String.Contains(ep, "?") ? "&" : "?";
+        return { ok: true, url: ep + sep + HttpUtil.EncodeQuery(p), state: state, nonce: nonce, verifier: verifier };
+    }
+
+    fn Callback(query, start) {
+        let q = _callbackParams(query);
+        let s = Type.IsObject(start) ? start : {};
+        let want = Object.TryGet(s, "state", nil);
+        let got = Object.TryGet(q, "state", nil);
+        if (!Type.IsString(want) || !Type.IsString(got) || !Crypto.ConstantTimeEquals(want, got)) {
+            return _fail("invalid_state", "the callback's state is not the one Authorize made", 0);
+        }
+        let md = this.Metadata();
+        if (!md.ok) return md;
+        // RFC 9207: a callback from another provider (a mix-up attack) names its issuer.
+        let iss = Object.TryGet(q, "iss", nil);
+        let issRequired = Object.TryGet(md.metadata, "authorization_response_iss_parameter_supported", nil) == true;
+        if ((iss != nil && iss != this._o.issuer) || (iss == nil && issRequired)) {
+            return _fail("invalid_iss", "the callback does not come from " + str(this._o.issuer), 0);
+        }
+        let err = Object.TryGet(q, "error", nil);
+        if (err != nil) return _fail(err, Object.TryGet(q, "error_description", nil) ?? "the provider refused the request", 0);
+        let code = Object.TryGet(q, "code", nil);
+        if (!Type.IsString(code) || code == "") return _fail("missing_code", "the callback has no code", 0);
+        let verifier = Object.TryGet(s, "verifier", nil);
+        let t = this._token({ grant_type: "authorization_code", code: code, redirect_uri: this._o.redirectUri ?? "",
+                              code_verifier: Type.IsString(verifier) ? verifier : "" });
+        if (!t.ok) return t;
+        let nonce = Object.TryGet(s, "nonce", nil);
+        if (t.idToken == nil) {
+            return (nonce == nil) ? t : _fail("invalid_id_token", "openid was asked for but no ID token came back", 0);
+        }
+        return this._checkIdToken(t, nonce);
+    }
+
+    fn Refresh(refreshToken, opts?) {
+        if (!Type.IsString(refreshToken) || refreshToken == "") return _fail("invalid_request", "no refresh token", 0);
+        let f = { grant_type: "refresh_token", refresh_token: refreshToken };
+        let scope = Object.TryGet(opts ?? {}, "scope", nil);
+        if (scope != nil) { f.scope = scope; }
+        let t = this._token(f);
+        if (!t.ok) return t;
+        if (t.refreshToken == nil) { t.refreshToken = refreshToken; }
+        return (t.idToken == nil) ? t : this._checkIdToken(t, nil);
+    }
+
+    fn ClientCredentials(opts?) {
+        let a = opts ?? {};
+        let f = { grant_type: "client_credentials" };
+        let scope = Object.TryGet(a, "scope", nil);
+        if (scope != nil) { f.scope = scope; }
+        _copyParams(f, Object.TryGet(a, "params", nil));
+        return this._token(f);
+    }
+
+    fn Token(opts?) {
+        let a = opts ?? {};
+        let key = str(Object.TryGet(a, "scope", nil) ?? "") + "|" + Json.Stringify(Object.TryGet(a, "params", nil));
+        let c = Object.TryGet(this._cache, key, nil);
+        if (c != nil && c.expiresAt - this._now() > 60) return c;
+        let t = this.ClientCredentials(a);
+        if (t.ok && t.expiresAt != nil) { this._cache[key] = t; }
+        return t;
+    }
+
+    fn UserInfo(accessToken) {
+        let md = this.Metadata();
+        if (!md.ok) return md;
+        let url = Object.TryGet(md.metadata, "userinfo_endpoint", nil);
+        if (url == nil) return _fail("not_configured", "no userinfo endpoint", 0);
+        let r = this._call("GET", url, nil, { "Authorization": "Bearer " + str(accessToken) });
+        if (!r.ok) return r;
+        return { ok: true, claims: r.json };
+    }
+}
+
+export { OAuth };

@@ -1,0 +1,419 @@
+// =============================================================================
+// S3.fls - Amazon S3 client and AWS Signature Version 4 for Flaris.
+// Version: 1.0
+//
+// SigV4 signs a request for any AWS service the way the AWS SDKs do - an
+// Authorization header, or a presigned URL that grants access until it
+// expires - and is checked against the AWS signature test suite. S3 is an
+// object-storage client on top of it, for Amazon S3 and the servers that speak
+// its API: MinIO, Cloudflare R2, Backblaze B2, Wasabi, Garage, Ceph RGW.
+// Written on the Http client, so it runs in the default sandbox, and every
+// wait parks only the calling fiber.
+//
+// Usage:
+//   import { S3, SigV4 } from library("S3", "1.0");
+//
+//   let s3 = new S3({ accessKeyId: "AKIA...", secretAccessKey: "...", region: "eu-north-1" });
+//   s3.Put("my-bucket", "logs/2026-11-28.txt", text, { contentType: "text/plain" });
+//   let r = s3.Get("my-bucket", "logs/2026-11-28.txt");      // r.ok, r.body
+//   let page = s3.List("my-bucket", { prefix: "logs/" });     // page.objects[i].key
+//   let url = s3.Presign("GET", "my-bucket", "logs/2026-11-28.txt", 3600);
+//
+//   // MinIO, R2 and other S3-compatible servers: name the endpoint.
+//   let minio = new S3({ endpoint: "http://127.0.0.1:9000",
+//                        accessKeyId: "minioadmin", secretAccessKey: "minioadmin" });
+//   let r2 = new S3({ endpoint: "https://<account-id>.r2.cloudflarestorage.com",
+//                     region: "auto", accessKeyId: "...", secretAccessKey: "..." });
+//
+// S3 options:
+//   accessKeyId, secretAccessKey   the credentials (required)
+//   sessionToken     with temporary credentials (STS, an IAM role, SSO)
+//   region           default "us-east-1"
+//   endpoint         scheme://host[:port] of an S3-compatible server; default
+//                    https://s3.<region>.amazonaws.com
+//   pathStyle        the bucket in the path (endpoint/bucket/key) rather than in
+//                    the host name (bucket.endpoint/key). Default true with an
+//                    endpoint, false for AWS - except for a bucket name with a
+//                    dot, which the AWS certificate cannot cover as a host name.
+//   timeoutMs        the connect and every read, default 30000
+//   maxBodyBytes     the largest response body accepted, default 64 MiB;
+//                    0 for no limit. A larger object fails Get with status 0.
+//
+// Objects (key is the object name as stored; it is encoded here):
+//   Put(bucket, key, body, opts?)   body: string or block. opts: contentType
+//                                   (default application/octet-stream),
+//                                   metadata { name: value } (sent as
+//                                   x-amz-meta-*), headers (any other:
+//                                   Cache-Control, x-amz-storage-class, ...)
+//                                   -> { ok, status, etag }
+//   Get(bucket, key, opts?)         opts: range ("bytes=0-99"), headers
+//                                   -> { ok, status, body, contentType, etag }
+//   Head(bucket, key)               -> { ok, status, size, contentType, etag,
+//                                        lastModified, metadata }
+//   Delete(bucket, key)             -> { ok, status } - also ok for a key that
+//                                   does not exist: S3 answers 204 either way
+//   List(bucket, opts?)             ListObjectsV2: one page, up to 1000 keys.
+//                                   opts: prefix, delimiter, maxKeys,
+//                                   continuationToken
+//                                   -> { ok, status, objects: [{ key, size, etag,
+//                                        lastModified }], prefixes: [string],
+//                                        truncated, next } - pass next as
+//                                   continuationToken for the following page
+//   Presign(method, bucket, key, expiresSec?)
+//                                   -> URL that works without credentials until
+//                                   it expires: default 3600 s, 1..604800
+//   Request(method, bucket, key, query, body, headers?)
+//                                   any other S3 call, signed. bucket and key
+//                                   may be nil, query is an object of
+//                                   parameters -> { ok, status, headers, body }
+//
+// Every result has ok, status and headers (names lowercase). When ok is false,
+// status is the HTTP status (0 when no response came), code the S3 error code
+// ("NoSuchKey", "AccessDenied", "SignatureDoesNotMatch", ...) and error the
+// message. Nothing raises, except that a missing credential in the constructor
+// and a Presign expiry out of range raise Exception.InvalidArguments.
+// A body is held in memory whole; there is no multipart upload.
+//
+// SigV4, for any AWS service:
+//   SigV4.Sign(method, url, headers, body, auth, opts?)
+//       -> { headers, authorization, signature, canonicalRequest, stringToSign }
+//       headers are the request's own (an array value is a repeated header);
+//       result.headers holds them plus Host, X-Amz-Date, X-Amz-Content-Sha256
+//       (see signBody), X-Amz-Security-Token and Authorization: send exactly
+//       those. body is a string or block, nil for none.
+//   SigV4.Presign(method, url, auth, expiresSec, opts?) -> url string; opts
+//       may also carry headers and body, which the URL is then bound to.
+//   auth: { accessKeyId, secretAccessKey, sessionToken?, region, service }
+//   opts: time      Unix seconds to sign at, default now
+//         signBody  send and sign X-Amz-Content-Sha256 (always for "s3")
+//         normalize remove "." and ".." segments and repeated slashes from the
+//                   path before signing (default true, false for "s3")
+//   url is the URL as it goes on the wire, percent-encoded. For every service
+//   but s3 the path is encoded once more for signing, as AWS specifies.
+//   canonicalRequest and stringToSign are what AWS compares: its
+//   SignatureDoesNotMatch error carries its own two, ready to diff.
+//   Not covered: SigV4a (multi-region), aws-chunked streaming uploads, and the
+//   STS variant that adds the session token after signing.
+
+import { Http } from library("Http", "1.0");
+import { HttpUtil } from library("HttpUtil", "1.0");
+import { XML } from library("XML", "1.0");
+
+const _ALGORITHM = "AWS4-HMAC-SHA256";
+const _MAX_EXPIRES = 604800;
+
+// ---- SigV4 ------------------------------------------------------------------
+
+// A header value as signed: trimmed, every run of whitespace one space.
+fn _squash(v): string { return String.Trim(Regex.Replace(Convert.ToString(v), "\\s+", " ")); }
+
+// RFC 3986 section 5.2.4, plus repeated slashes, which AWS also folds.
+fn _normalizePath(p: string): string {
+    let out = [];
+    foreach (seg in String.Split(p, "/")) {
+        if (seg == "" || seg == ".") { continue; }
+        if (seg == "..") {
+            if (len(out) > 0) { Array.RemoveAt(out, len(out) - 1); }
+            continue;
+        }
+        Array.Append(out, seg);
+    }
+    let trailing = len(out) > 0 && (String.EndsWith(p, "/") || String.EndsWith(p, "/.") || String.EndsWith(p, "/.."));
+    return "/" + String.Join(out, "/") + (trailing ? "/" : "");
+}
+
+fn _encodeSegments(p: string): string {
+    let out = [];
+    foreach (seg in String.Split(p, "/")) { Array.Append(out, HttpUtil.UrlEncode(seg)); }
+    return String.Join(out, "/");
+}
+
+// The query as signed: every name and value decoded, encoded the one way AWS
+// accepts, sorted by name and then value.
+fn _canonicalQuery(query: string, extra): string {
+    let pairs = [];
+    foreach (part in String.Split(query, "&")) {
+        if (part == "") { continue; }
+        let eq = String.IndexOf(part, "=");
+        let k = (eq < 0) ? part : String.Left(part, eq);
+        let v = (eq < 0) ? "" : String.Substr(part, eq + 1);
+        Array.Append(pairs, [HttpUtil.UrlEncode(HttpUtil.UrlDecode(k)), HttpUtil.UrlEncode(HttpUtil.UrlDecode(v))]);
+    }
+    if (extra != nil) {
+        foreach (v, k in extra) { Array.Append(pairs, [HttpUtil.UrlEncode(k), HttpUtil.UrlEncode(v)]); }
+    }
+    Array.Sort(pairs, fn(a, b) { return a[0] < b[0] || (a[0] == b[0] && a[1] < b[1]); });
+    let out = [];
+    foreach (p in pairs) { Array.Append(out, p[0] + "=" + p[1]); }
+    return String.Join(out, "&");
+}
+
+fn _hostOf(u): string {
+    let h = String.Contains(u.host, ":") ? "[" + u.host + "]" : u.host;
+    let dflt = (u.scheme == "https") ? 443 : 80;
+    return (u.port == dflt) ? h : h + ":" + str(u.port);
+}
+
+// Set a header, replacing one of the same name in any letter case.
+fn _put(h, name: string, v) {
+    let lower = String.ToLower(name);
+    let drop = [];
+    foreach (_x, k in h) { if (String.ToLower(k) == lower) { Array.Append(drop, k); } }
+    foreach (k in drop) { Object.Delete(h, k); }
+    h[name] = v;
+}
+
+fn _has(h, name: string): bool {
+    foreach (_x, k in h) { if (String.ToLower(k) == name) { return true; } }
+    return false;
+}
+
+fn _signingKey(auth, date: string) {
+    let k = Crypto.HmacSha256("AWS4" + auth.secretAccessKey, date, true);
+    let kr = Crypto.HmacSha256(k, auth.region, true);
+    let ks = Crypto.HmacSha256(kr, auth.service, true);
+    return Crypto.HmacSha256(ks, "aws4_request", true);
+}
+
+// The one signer: header auth when `expires` is nil, a presigned URL's query
+// otherwise. Returns everything the two public forms hand out.
+fn _sign(method: string, url: string, headers, body, auth, opts, expires) {
+    let o = opts ?? {};
+    if (auth == nil || auth.accessKeyId == nil || auth.secretAccessKey == nil || auth.region == nil || auth.service == nil) {
+        throw(Exception.InvalidArguments, "SigV4: auth needs accessKeyId, secretAccessKey, region and service");
+    }
+    let u = HttpUtil.ParseUrl(url);
+    if (u == nil) { throw(Exception.InvalidArguments, "SigV4: not a URL: " + str(url)); }
+    let s3 = auth.service == "s3";
+    let amzDate = Time.Format(Object.TryGet(o, "time", nil) ?? Time.Now(), "%Y%m%dT%H%M%SZ");
+    let date = String.Left(amzDate, 8);
+    let scope = date + "/" + auth.region + "/" + auth.service + "/aws4_request";
+    let token = Object.TryGet(auth, "sessionToken", nil);
+
+    let h = {};
+    if (headers != nil) { foreach (v, k in headers) { h[k] = v; } }
+    if (!_has(h, "host")) { h["Host"] = _hostOf(u); }
+    // A presigned URL is used for a body nobody knows yet; S3 says so in place of its hash.
+    let payload = (s3 && expires != nil) ? "UNSIGNED-PAYLOAD" : Hash.Sha256(body ?? "");
+    var query = nil;
+    if (expires == nil) {
+        _put(h, "X-Amz-Date", amzDate);
+        if (s3 || Object.TryGet(o, "signBody", false) == true) { _put(h, "X-Amz-Content-Sha256", payload); }
+        if (token != nil) { _put(h, "X-Amz-Security-Token", token); }
+    }
+
+    // Canonical headers: names lowercased and sorted, repeated ones joined by commas.
+    let names = [];
+    let vals = {};
+    foreach (v, k in h) {
+        let n = String.ToLower(k);
+        if (!(n in vals)) { vals[n] = []; Array.Append(names, n); }
+        if (Type.IsArray(v)) { foreach (x in v) { Array.Append(vals[n], _squash(x)); } }
+        else { Array.Append(vals[n], _squash(v)); }
+    }
+    Array.Sort(names);
+    let lines = [];
+    foreach (n in names) { Array.Append(lines, n + ":" + String.Join(vals[n], ",") + "\n"); }
+    let signed = String.Join(names, ";");
+
+    if (expires != nil) {
+        query = { "X-Amz-Algorithm": _ALGORITHM, "X-Amz-Credential": auth.accessKeyId + "/" + scope,
+                  "X-Amz-Date": amzDate, "X-Amz-Expires": str(expires), "X-Amz-SignedHeaders": signed };
+        if (token != nil) { query["X-Amz-Security-Token"] = token; }
+    }
+    var path = (u.path == "") ? "/" : u.path;
+    if (Object.TryGet(o, "normalize", !s3) == true) { path = _normalizePath(path); }
+    if (!s3) { path = _encodeSegments(path); }
+    let cq = _canonicalQuery(u.query, query);
+    let creq = String.ToUpper(method) + "\n" + path + "\n" + cq + "\n" + String.Join(lines, "") + "\n" + signed + "\n" + payload;
+    let sts = _ALGORITHM + "\n" + amzDate + "\n" + scope + "\n" + Hash.Sha256(creq);
+    let sig = Crypto.HmacSha256(_signingKey(auth, date), sts);
+    let authz = _ALGORITHM + " Credential=" + auth.accessKeyId + "/" + scope + ", SignedHeaders=" + signed + ", Signature=" + sig;
+    if (expires == nil) { _put(h, "Authorization", authz); }
+    return { headers: h, authorization: authz, signature: sig, canonicalRequest: creq, stringToSign: sts,
+             url: u.scheme + "://" + _hostOf(u) + ((u.path == "") ? "/" : u.path) + "?" + cq + "&X-Amz-Signature=" + sig };
+}
+
+class SigV4 {
+    fn static Sign(method, url, headers, body, auth, opts?) {
+        let r = _sign(method, url, headers, body, auth, opts, nil);
+        Object.Delete(r, "url");
+        return r;
+    }
+
+    fn static Presign(method, url, auth, expiresSec, opts?) {
+        let o = opts ?? {};
+        if (!Type.IsInt(expiresSec) || expiresSec < 1 || expiresSec > _MAX_EXPIRES) {
+            throw(Exception.InvalidArguments, "SigV4: expiresSec must be 1.." + str(_MAX_EXPIRES));
+        }
+        return _sign(method, url, Object.TryGet(o, "headers", nil), Object.TryGet(o, "body", nil), auth, o, expiresSec).url;
+    }
+}
+
+// ---- S3 ---------------------------------------------------------------------
+
+fn _text(body): string {
+    if (body == nil) { return ""; }
+    return Type.IsString(body) ? body : Buffer.ToString(body);
+}
+
+// The S3 error document's Code and Message onto a failed result.
+fn _s3Error(r) {
+    r.code = "";
+    r.error = "HTTP " + str(r.status);
+    let text = _text(r.body);
+    if (!String.Contains(text, "<Error")) { return; }
+    let doc = XML.Parse(text);
+    if (doc == nil) { return; }
+    let c = XML.Find(doc, "Code") ?? ((doc.tag == "Code") ? doc : nil);
+    let m = XML.Find(doc, "Message");
+    if (c != nil) { r.code = XML.Text(c); }
+    if (m != nil) { r.error = XML.Text(m); }
+}
+
+fn _childText(n, tag: string) {
+    let c = XML.Child(n, tag);
+    return (c == nil) ? nil : XML.Text(c);
+}
+
+class S3 {
+    let _auth = nil;
+    let _endpoint: string = "";
+    let _pathStyle: bool = true;
+    let _transport = nil;
+
+    fn Constructor(opts) {
+        let o = opts ?? {};
+        let id = Object.TryGet(o, "accessKeyId", nil);
+        let secret = Object.TryGet(o, "secretAccessKey", nil);
+        if (id == nil || secret == nil) { throw(Exception.InvalidArguments, "S3: accessKeyId and secretAccessKey are required"); }
+        let region = Object.TryGet(o, "region", nil) ?? "us-east-1";
+        this._auth = { accessKeyId: id, secretAccessKey: secret, sessionToken: Object.TryGet(o, "sessionToken", nil),
+                       region: region, service: "s3" };
+        let ep = Object.TryGet(o, "endpoint", nil);
+        this._endpoint = (ep == nil) ? "https://s3." + region + ".amazonaws.com"
+                                     : (String.EndsWith(ep, "/") ? String.Left(ep, len(ep) - 1) : ep);
+        this._pathStyle = Object.TryGet(o, "pathStyle", nil) ?? (ep != nil);
+        this._transport = { timeoutMs: Object.TryGet(o, "timeoutMs", nil) ?? 30000 };
+        let cap = Object.TryGet(o, "maxBodyBytes", nil);
+        if (cap != nil) { this._transport.maxBodyBytes = cap; }
+    }
+
+    // Bucket and key encoded, the key's slashes kept as separators.
+    fn _url(bucket, key, query) {
+        var base = this._endpoint;
+        var path = "";
+        if (bucket != nil) {
+            if (this._pathStyle || String.Contains(bucket, ".")) {
+                path = "/" + HttpUtil.UrlEncode(bucket);
+            } else {
+                let at = String.IndexOf(base, "://") + 3;
+                base = String.Left(base, at) + bucket + "." + String.Substr(base, at);
+            }
+        }
+        if (key != nil) { path = path + "/" + _encodeSegments(key); }
+        if (path == "") { path = "/"; }
+        let q = [];
+        if (query != nil) {
+            foreach (v, k in query) { Array.Append(q, HttpUtil.UrlEncode(k) + "=" + HttpUtil.UrlEncode(Convert.ToString(v))); }
+        }
+        return base + path + ((len(q) > 0) ? "?" + String.Join(q, "&") : "");
+    }
+
+    fn Request(method, bucket, key, query, body, headers?) {
+        let url = this._url(bucket, key, query);
+        let signed = SigV4.Sign(method, url, headers, body, this._auth);
+        let res = Fiber.Await(Http.RequestAsync(method, url, body, nil, signed.headers, this._transport));
+        if (res == nil) {
+            return { ok: false, status: 0, headers: {}, body: nil, code: "", error: "no response from " + this._endpoint };
+        }
+        let r = { ok: res.status >= 200 && res.status < 300, status: res.status, headers: res.headers ?? {}, body: res.body };
+        if (!r.ok) { _s3Error(r); }
+        return r;
+    }
+
+    fn Put(bucket, key, body, opts?) {
+        let o = opts ?? {};
+        // Always a content type: with it the Http client sends Content-Length
+        // even for an empty body, which S3 requires of every PUT.
+        let h = { "Content-Type": Object.TryGet(o, "contentType", nil) ?? "application/octet-stream" };
+        let md = Object.TryGet(o, "metadata", nil);
+        if (md != nil) { foreach (v, k in md) { h["x-amz-meta-" + String.ToLower(k)] = v; } }
+        let extra = Object.TryGet(o, "headers", nil);
+        if (extra != nil) { foreach (v, k in extra) { _put(h, k, v); } }
+        let r = this.Request("PUT", bucket, key, nil, body ?? "", h);
+        r.etag = r.headers["etag"];
+        return r;
+    }
+
+    fn Get(bucket, key, opts?) {
+        let o = opts ?? {};
+        let h = {};
+        let range = Object.TryGet(o, "range", nil);
+        if (range != nil) { h["Range"] = range; }
+        let extra = Object.TryGet(o, "headers", nil);
+        if (extra != nil) { foreach (v, k in extra) { _put(h, k, v); } }
+        let r = this.Request("GET", bucket, key, nil, nil, h);
+        r.contentType = r.headers["content-type"];
+        r.etag = r.headers["etag"];
+        return r;
+    }
+
+    fn Head(bucket, key) {
+        let r = this.Request("HEAD", bucket, key, nil, nil, nil);
+        r.size = Convert.ParseInt(r.headers["content-length"] ?? "0") ?? 0;
+        r.contentType = r.headers["content-type"];
+        r.etag = r.headers["etag"];
+        r.lastModified = r.headers["last-modified"];
+        let md = {};
+        foreach (v, k in r.headers) { if (String.StartsWith(k, "x-amz-meta-")) { md[String.Substr(k, 11)] = v; } }
+        r.metadata = md;
+        return r;
+    }
+
+    fn Delete(bucket, key) {
+        return this.Request("DELETE", bucket, key, nil, nil, nil);
+    }
+
+    fn List(bucket, opts?) {
+        let o = opts ?? {};
+        let q = { "list-type": "2" };
+        let names = { prefix: "prefix", delimiter: "delimiter", maxKeys: "max-keys", continuationToken: "continuation-token" };
+        foreach (param, opt in names) {
+            let v = Object.TryGet(o, opt, nil);
+            if (v != nil) { q[param] = v; }
+        }
+        let r = this.Request("GET", bucket, nil, q, nil, nil);
+        r.objects = [];
+        r.prefixes = [];
+        r.truncated = false;
+        r.next = nil;
+        if (!r.ok) { return r; }
+        let doc = XML.Parse(_text(r.body));
+        if (doc == nil || doc.tag != "ListBucketResult") {
+            r.ok = false;
+            r.code = "";
+            r.error = "not a ListObjectsV2 reply";
+            return r;
+        }
+        foreach (n in doc.children) {
+            if (n.tag == "Contents") {
+                Array.Append(r.objects, { key: _childText(n, "Key"), size: Convert.ParseInt(_childText(n, "Size") ?? "0") ?? 0,
+                                          etag: _childText(n, "ETag"), lastModified: _childText(n, "LastModified") });
+            } else if (n.tag == "CommonPrefixes") {
+                Array.Append(r.prefixes, _childText(n, "Prefix"));
+            } else if (n.tag == "IsTruncated") {
+                r.truncated = XML.Text(n) == "true";
+            } else if (n.tag == "NextContinuationToken") {
+                r.next = XML.Text(n);
+            }
+        }
+        return r;
+    }
+
+    fn Presign(method, bucket, key, expiresSec?) {
+        return SigV4.Presign(method, this._url(bucket, key, nil), this._auth, expiresSec ?? 3600);
+    }
+}
+
+export { S3, SigV4 };

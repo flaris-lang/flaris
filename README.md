@@ -55,9 +55,7 @@ flarisvm --libs=. ./tests/test_csv.fls
 
 `.flx` files are build artifacts and are not committed. Official releases are
 Ed25519-signed; a locally compiled library is unsigned, which the VM accepts
-unless it is run with `--require-signed`. An unsigned library runs in the
-interpreter without its JIT code, so sign your build (`--sign`) and trust that
-key if you are measuring its speed.
+unless it is run with `--require-signed`.
 
 ## Running the tests
 
@@ -78,7 +76,7 @@ flarisvm ./tests/test_sqlite.fls --unsafe
 
 ## The libraries
 
-64 libraries, all pure Flaris unless noted:
+69 libraries, all pure Flaris unless noted:
 
 **Data & formats** — `CSV`, `XML`, `BinaryIO`, `BitConverter`, `Config`,
 `Template`, `Lexer`, `Protobuf` (proto3 wire codec and `.proto` reader)
@@ -92,14 +90,20 @@ flarisvm ./tests/test_sqlite.fls --unsafe
 
 **Web & network** — `Http`, `Https`, `HttpServer`, `HttpUtil`, `Router`,
 `OpenApi`, `WebSocket`, `Jwt`, `Ssh`, `Connect` (Connect RPC over HTTP/1.1),
-`Mqtt` (MQTT 3.1.1 and 5.0 client), `Smtp` (send mail, STARTTLS, DKIM)
+`Mqtt` (MQTT 3.1.1 and 5.0 client), `Smtp` (send mail, STARTTLS, DKIM),
+`Metrics` (Prometheus counters, gauges and histograms, served at `/metrics`)
 
 **Security** — `CryptoKit` (HKDF, PBKDF2, TOTP/HOTP, Argon2id password hashing,
-sealed blobs, streaming MD5/SHA-1/SHA-256/SHA-384/SHA-512/SHA-3/Keccak-256/SHAKE)
+sealed blobs, streaming MD5/SHA-1/SHA-256/SHA-384/SHA-512/SHA-3/Keccak-256/SHAKE),
+`OAuth` (OAuth 2.0 and OpenID Connect client: discovery, authorization code
+with PKCE, client credentials, refresh, ID token validation), `X509`
+(certificates and chains to trusted roots, host names, PEM, and RSA, RSA-PSS,
+ECDSA P-256/P-384 and Ed25519 signature verification)
 
 **Data stores** — `SQLite`, `Postgres`, `Redis` (through FFI), and `PgWire`
 and `Resp`, pure-Flaris PostgreSQL and Redis clients that speak the wire
-protocol directly and need no plugin
+protocol directly and need no plugin, and `S3` (Amazon S3 and S3-compatible
+object storage, with AWS Signature V4 signing for any AWS service)
 
 **System & tooling** — `Argparse`, `Process`, `Logger`, `Profiler`, `Datetime`,
 `Promise`, `Signals`, `Sync` (Mutex/Semaphore/RWLock/Channel for fibers),
@@ -118,7 +122,8 @@ libgpiod's tools), `RaspberryPi` (the board: model, temperature, throttling,
 fan, the 40-pin header and a setup check, Pi 3 to Pi 5), `Modbus` (client and
 server, TCP and RTU over serial)
 
-**Media** — `Graphics`, `Audio`, `QRCode`, `Png`, `Tiff`, `Pdf`
+**Media** — `Graphics`, `Audio`, `QRCode`, `Png`, `Tiff`, `Pdf`, `Jpeg` (baseline
+and progressive JPEG decoder, pixel-exact with libjpeg-turbo)
 
 **AI** — `AI` (Ollama client)
 
@@ -159,9 +164,8 @@ SQLite project (GitHub mirror or sqlite.org amalgamation release) in
 there; every language other than Flaris itself is optional and simply omitted if
 it is not installed.
 
-The JIT is on by default on ARM64 and x86-64; `--jit-disable` runs the plain
-bytecode interpreter. On integer kernels (fib, sieve, collatz) the two land in
-different tiers. Averaged against C on an Apple M5, VM 1.1.0.0
+Flaris runs every function in its bytecode interpreter. On integer kernels
+(fib, sieve, collatz), averaged against C on an Apple M5, VM 1.1.0.0
 ([2026-11-15 snapshot](bench/results/2026-11-15-apple-m5-arm64.md)):
 
 | Runtime | avg ×C |
@@ -172,31 +176,23 @@ different tiers. Averaged against C on an Apple M5, VM 1.1.0.0
 | Java (HotSpot) | 1.2x |
 | C# (.NET, RyuJIT) | 1.3x |
 | Go | 1.4x |
-| **Flaris** (default, JIT on) | **1.7x** |
 | Swift (swiftc -O) | 1.9x |
 | Nim | 1.9x |
 | Bun (JavaScriptCore) | 2.2x |
 | LuaJIT | 3.7x |
 | Node/V8 | 5.4x |
-| **Flaris `--jit-disable`** (bytecode VM) | **8.2x** |
+| **Flaris** (bytecode VM) | **8.2x** |
 | Lua | 13.1x |
 | Luau | 16.1x |
 | QuickJS | 22.9x |
 | Python 3 | 34.5x |
 | Rhai | 279.3x |
 
-Three rows in that table need a caveat. C# and Java are the closest architectural
-comparison here: statically typed managed runtimes whose method JITs are meant
-to reach native speed, which is what Flaris's JIT is attempting. At 1.2× and
-1.3× they are ahead of Go and of Flaris. And Node/V8's average is dragged down
-almost entirely by collatz, where JavaScript's doubles cost it 12×; on fib and
-sieve V8 is close to Flaris's JIT (179 / 21 ms against 124 / 22 ms). Rust, C and
-C# take part in the integer kernels and the file I/O tests only.
-
-The JIT covers tight numeric code like this. Ordinary object-heavy code
-(allocation churn, arrays of objects, method calls) still runs mostly in the
-interpreter, and that is where Flaris is weakest. The scenarios and standard
-benchmarks in [bench/README.md](bench/README.md) show that half.
+Node/V8's average is dragged down almost entirely by collatz, where
+JavaScript's doubles cost it 12×. Rust, C and C# take part in the integer
+kernels and the file I/O tests only. The scenarios and standard benchmarks in
+[bench/README.md](bench/README.md) cover ordinary object-heavy code (allocation
+churn, arrays of objects, method calls).
 
 On workloads that spend their time in the C builtins the picture shifts up a
 tier: parsing an 18 MB JSON document, Flaris is behind Bun, Node/V8 and Zig and

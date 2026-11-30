@@ -1,0 +1,1168 @@
+// X509.fls - X.509 certificates, public keys and signature verification.
+// Version: 1.0
+//
+//   Pem        PEM armor: every block of a text by label, and back.
+//   PublicKey  RSA (2048 to 8192 bits), EC P-256 / P-384 and Ed25519 public
+//              keys from PEM, DER (SubjectPublicKeyInfo, PKCS #1) or a JWK,
+//              and Verify a signature with one.
+//   X509       certificates: Parse one (PEM or DER) or a whole bundle, check a
+//              host name, and Verify a chain up to trusted roots.
+//
+// Public-key operations only: nothing here signs or reads private keys. A
+// private-key operation done in script takes a time that depends on the key.
+//
+// Usage:
+//   import { X509, PublicKey, Pem } from library("X509", "1.0");
+//
+//   let cert = X509.Parse(File.ReadText("server.pem"));
+//   Console.WriteLine(cert.subject + ", expires " + str(cert.notAfter));
+//
+//   let chain = X509.ParseAll(File.ReadText("fullchain.pem"));
+//   let r = X509.Verify(chain[0], { intermediates: chain, roots: X509.SystemRoots(),
+//                                   hostname: "www.example.com" });
+//   if (!r.ok) Console.WriteLine("not trusted: " + r.error);
+//
+//   let key = PublicKey.FromPem(File.ReadText("signer.pub"));
+//   let ok = PublicKey.Verify(key, "ecdsa-sha256", data, signature);
+//
+// Pem:
+//   Pem.Decode(text)          -> [{ label, der: block }] for every BEGIN/END block
+//                                whose body is base64 (encrypted PEM is skipped)
+//   Pem.Encode(label, der)    -> text, 64-character lines
+//
+// PublicKey (a key is an object; kty "RSA" with n, e, bits; "EC" with crv
+// "P-256"/"P-384", x, y; "OKP" with crv "Ed25519", pub as hex):
+//   PublicKey.FromPem(text)   -> key | nil   "PUBLIC KEY" or "RSA PUBLIC KEY"
+//   PublicKey.FromDer(der)    -> key | nil   SubjectPublicKeyInfo bytes
+//   PublicKey.FromJwk(jwk)    -> key | nil   object or JSON text; refuses a JWK
+//                                whose use is not "sig", whose key_ops lack
+//                                "verify", or whose alg does not fit the key
+//   PublicKey.Verify(key, alg, data, sig, opts?) -> bool
+//       alg: "rsa-pkcs1-sha256" | "-sha384" | "-sha512", "rsa-pss-sha256" |
+//       "-sha384" | "-sha512" (MGF1 with the same hash; salt as long as the
+//       hash unless opts.saltLen), "ecdsa-sha256" | "-sha384" | "-sha512" (sig
+//       DER-encoded as X.509 and OpenSSL make it, or r || s with opts.raw),
+//       "ed25519". sig is a block; data a string or block.
+//
+// X509:
+//   X509.Parse(input)         -> certificate | nil  - the first CERTIFICATE of
+//                                a PEM text, or DER as a block (or a string)
+//   X509.ParseAll(text)       -> [certificate] - every CERTIFICATE block that
+//                                parses (a bundle, a fullchain.pem)
+//   X509.SystemRoots()        -> [certificate] - the OS bundle (/etc/ssl/cert.pem,
+//                                /etc/ssl/certs/ca-certificates.crt, ...), read
+//                                once; [] when there is none (Windows)
+//   X509.MatchesHost(cert, host) -> bool - RFC 6125 against the subject
+//                                alternative names only: a "*." wildcard
+//                                covers one whole leftmost label, an IP host
+//                                matches an iPAddress entry, the common name
+//                                is never used
+//   X509.Verify(leaf, opts)   -> { ok: true, chain } | { ok: false, error }
+//       opts: { roots: [certificate] (required - the trust anchors),
+//               intermediates: [certificate] (the leaf may be among them),
+//               time: Unix seconds (default now), hostname,
+//               purpose: "serverAuth" | "clientAuth" | ... (default
+//               serverAuth when a hostname is given) }
+//       Builds a path from the leaf through intermediates to a root and
+//       checks each link (RFC 5280 6.1, without policies): the issuer's name
+//       and key identifier, the signature, the validity period of every
+//       certificate including the root, basicConstraints cA and its path
+//       length, keyUsage keyCertSign, extendedKeyUsage against the purpose,
+//       and no critical extension it does not understand. chain runs from the
+//       leaf to the root.
+//
+// Certificate: { der, version, serial (hex), subject, issuer (RFC 4514 text),
+//   subjectAttrs, issuerAttrs ([[type, value]], value nil when it is not a
+//   string), notBefore, notAfter (Unix seconds), publicKey (key | nil),
+//   sigAlg (name), san: { dns, ip, email, uri }, isCA, pathLen (int | nil),
+//   keyUsage, extKeyUsage (arrays of names - dotted OIDs for unknown ones -
+//   or nil when absent), subjectKeyId, authorityKeyId (hex | nil),
+//   fingerprint (SHA-256 hex of der, as Stream.TlsPeerCert reports it),
+//   extensions: [{ oid, critical, value: block }] }
+//
+// Parsing is strict DER; a malformed input gives nil. Not supported:
+// signatures with SHA-1 or P-521 (verification fails), name constraints and
+// critical certificate policies (Verify refuses the chain), revocation
+// (CRL, OCSP), and issuer names compared other than byte for byte.
+
+import { Util } from library("Util", "1.0");
+import { BigInt } from library("BigInt", "1.0");
+import { Digest } from library("CryptoKit", "1.0");
+
+// --- curves --------------------------------------------------------------------
+
+// P-256 and P-384 as BigInts (both have a = -3), made on first use. The
+// constants are OpenSSL's explicit parameters, checked n·G = infinity.
+global _curves = nil;
+
+fn _mkCurve(size: int, p, n, b, gx, gy) {
+    return { size: size, p: BigInt.FromHex(p), n: BigInt.FromHex(n), b: BigInt.FromHex(b),
+             gx: BigInt.FromHex(gx), gy: BigInt.FromHex(gy), one: BigInt.One() };
+}
+
+fn _curve(name) {
+    if (_curves == nil) {
+        _curves = {
+            "P-256": _mkCurve(32, "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff", "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b", "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296", "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"),
+            "P-384": _mkCurve(48, "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff", "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973", "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef", "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7", "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")
+        };
+    }
+    return Object.TryGet(_curves, str(name), nil);
+}
+
+// Field arithmetic mod p on values already in [0, p).
+fn _fMul(a, b, p) { return BigInt.Mod(BigInt.Mul(a, b), p); }
+fn _fAdd(a, b, p) {
+    let r = BigInt.Add(a, b);
+    return BigInt.Gte(r, p) ? BigInt.Sub(r, p) : r;
+}
+fn _fSub(a, b, p) {
+    let r = BigInt.Sub(a, b);
+    return BigInt.IsNeg(r) ? BigInt.Add(r, p) : r;
+}
+
+// Points are Jacobian [X, Y, Z] (x = X/Z², y = Y/Z³; Z = 0 is the point at
+// infinity) or affine [x, y].
+
+// 2P, for a = -3 (dbl-2001-b).
+fn _ecDouble(P, p) {
+    let x = P[0];
+    let y = P[1];
+    let z = P[2];
+    let delta = _fMul(z, z, p);
+    let gamma = _fMul(y, y, p);
+    let beta  = _fMul(x, gamma, p);
+    let t     = _fMul(_fSub(x, delta, p), _fAdd(x, delta, p), p);
+    let alpha = _fAdd(_fAdd(t, t, p), t, p);
+    let beta2 = _fAdd(beta, beta, p);
+    let beta4 = _fAdd(beta2, beta2, p);
+    let x3    = _fSub(_fMul(alpha, alpha, p), _fAdd(beta4, beta4, p), p);
+    let yz    = _fAdd(y, z, p);
+    let z3    = _fSub(_fSub(_fMul(yz, yz, p), gamma, p), delta, p);
+    let g2    = _fMul(gamma, gamma, p);
+    let g4    = _fAdd(g2, g2, p);
+    let g8    = _fAdd(g4, g4, p);
+    let y3    = _fSub(_fMul(alpha, _fSub(beta4, x3, p), p), _fAdd(g8, g8, p), p);
+    return [x3, y3, z3];
+}
+
+// P + A for Jacobian P and affine A (madd-2007-bl).
+fn _ecAddAffine(P, A, c) {
+    let p = c.p;
+    if (BigInt.IsZero(P[2])) { return [A[0], A[1], c.one]; }
+    let x1 = P[0];
+    let y1 = P[1];
+    let z1 = P[2];
+    let z1z1 = _fMul(z1, z1, p);
+    let u2 = _fMul(A[0], z1z1, p);
+    let s2 = _fMul(A[1], _fMul(z1, z1z1, p), p);
+    let h  = _fSub(u2, x1, p);
+    let sd = _fSub(s2, y1, p);
+    if (BigInt.IsZero(h)) {
+        if (BigInt.IsZero(sd)) { return _ecDouble(P, p); }
+        return [c.one, c.one, BigInt.Zero()];
+    }
+    let r  = _fAdd(sd, sd, p);
+    let hh = _fMul(h, h, p);
+    let i2 = _fAdd(hh, hh, p);
+    let i  = _fAdd(i2, i2, p);
+    let j  = _fMul(h, i, p);
+    let v  = _fMul(x1, i, p);
+    let x3 = _fSub(_fSub(_fMul(r, r, p), j, p), _fAdd(v, v, p), p);
+    let yj = _fMul(y1, j, p);
+    let y3 = _fSub(_fMul(r, _fSub(v, x3, p), p), _fAdd(yj, yj, p), p);
+    let zh = _fAdd(z1, h, p);
+    let z3 = _fSub(_fSub(_fMul(zh, zh, p), z1z1, p), hh, p);
+    return [x3, y3, z3];
+}
+
+// Affine form of Jacobian P, or nil for the point at infinity.
+fn _ecAffine(P, p) {
+    if (BigInt.IsZero(P[2])) { return nil; }
+    let zi  = BigInt.ModInverse(P[2], p);
+    let zi2 = _fMul(zi, zi, p);
+    return [_fMul(P[0], zi2, p), _fMul(P[1], _fMul(zi2, zi, p), p)];
+}
+
+// The size big-endian bytes of a scalar below 2^(8·size).
+fn _scalarBytes(k, size: int): array {
+    let b = BigInt.ToBytes(k);
+    var out = [];
+    iter (i from len(b) to size) { Array.Append(out, 0); }
+    foreach (v in b) { Array.Append(out, v); }
+    return out;
+}
+
+// u1·G + u2·Q (Jacobian) by one pass of doublings over both scalars
+// (Shamir's trick); gq is G + Q in affine form, or nil when it is infinity.
+fn _ecMulAdd(c, u1, u2, q, gq) {
+    let p  = c.p;
+    let b1 = _scalarBytes(u1, c.size);
+    let b2 = _scalarBytes(u2, c.size);
+    let g  = [c.gx, c.gy];
+    var R  = [c.one, c.one, BigInt.Zero()];
+    iter (i from 0 to c.size * 8) {
+        R = _ecDouble(R, p);
+        let shift = 7 - (i & 7);
+        let k = ((b1[i >> 3] >> shift) & 1) | (((b2[i >> 3] >> shift) & 1) << 1);
+        if (k == 1) { R = _ecAddAffine(R, g, c); }
+        else if (k == 2) { R = _ecAddAffine(R, q, c); }
+        else if (k == 3 && gq != nil) { R = _ecAddAffine(R, gq, c); }
+    }
+    return R;
+}
+
+// True when (x, y) lies on the curve: y² = x³ - 3x + b, both below p.
+fn _onCurve(x, y, c): bool {
+    let p = c.p;
+    if (BigInt.Gte(x, p) || BigInt.Gte(y, p)) { return false; }
+    let x3 = _fMul(_fMul(x, x, p), x, p);
+    let rhs = _fAdd(_fSub(x3, _fAdd(_fAdd(x, x, p), x, p), p), c.b, p);
+    return BigInt.Eq(_fMul(y, y, p), rhs);
+}
+
+// --- hashes and signature schemes ----------------------------------------------------
+
+// The big-endian bytes of non-negative x in exactly n bytes, or nil when x
+// needs more.
+fn _bigToBlock(x, n: int): block {
+    let b = BigInt.ToBytes(x);
+    let m = len(b);
+    if (m > n) {
+        // ToBytes gives zero as one 0 byte.
+        if (!BigInt.IsZero(x)) { return nil; }
+        return Buffer.Create(n, 1);
+    }
+    let out = Buffer.Create(n, 1);
+    iter (i from 0 to m) { out[n - m + i] = b[i]; }
+    return out;
+}
+
+// The digest of data with "sha256", "sha384" or "sha512", as bytes; nil for
+// any other name.
+fn _hashBytes(name, data) {
+    if (name == "sha256") { return Util.HexToBin(Hash.Sha256(data)); }
+    if (name == "sha512") { return Util.HexToBin(Hash.Sha512(data)); }
+    if (name != "sha384") { return nil; }
+    let d = new Digest("sha384");
+    d.Update(data);
+    return d.Final(true);
+}
+
+fn _hashLen(name): int { return (name == "sha256") ? 32 : ((name == "sha384") ? 48 : 64); }
+
+// The DER DigestInfo prefix before each hash (RFC 8017 9.2 note 1).
+global _DIGEST_INFO = {
+    sha256: "3031300d060960864801650304020105000420",
+    sha384: "3041300d060960864801650304020205000430",
+    sha512: "3051300d060960864801650304020305000440"
+};
+
+// RSASSA-PKCS1-v1_5 (RFC 8017 8.2.2): sig^e mod n must be exactly
+// 00 01 FF..FF 00 || DigestInfo prefix || H(data).
+fn _rsaPkcs1Verify(key, data, sig: block, hashName): bool {
+    let prefix = Object.TryGet(_DIGEST_INFO, str(hashName), nil);
+    let k = key.size;
+    if (prefix == nil || len(sig) != k) { return false; }
+    let s = BigInt.FromBytes(sig);
+    if (BigInt.Gte(s, key.n)) { return false; }
+    let em = _bigToBlock(BigInt.ModPow(s, key.e, key.n), k);
+    if (em == nil) { return false; }
+    let t = Buffer.Concat(Util.HexToBin(prefix), _hashBytes(hashName, data));
+    let tLen = len(t);
+    if (k < tLen + 11) { return false; }
+    let want = Buffer.Create(k, 1);
+    Buffer.WriteU8At(want, 1, 1);
+    Buffer.FillRange(want, 2, k - 3 - tLen, 255);
+    Buffer.Copy(t, 0, want, k - tLen, tLen);
+    return Crypto.ConstantTimeEquals(em, want);
+}
+
+// MGF1 (RFC 8017 B.2.1): n bytes from seed with the named hash.
+fn _mgf1(seed: block, n: int, hashName): block {
+    let out = Buffer.Create(n, 1);
+    let ctr = Buffer.Create(4, 1);
+    var at = 0;
+    var i = 0;
+    while (at < n) {
+        Buffer.WriteU32At(ctr, 0, i, true);
+        let h = _hashBytes(hashName, Buffer.Concat(seed, ctr));
+        let take = (n - at < len(h) ? n - at : len(h));
+        Buffer.Copy(h, 0, out, at, take);
+        at += take;
+        i += 1;
+    }
+    return out;
+}
+
+// RSASSA-PSS with MGF1 of the same hash and an sLen-byte salt (RFC 8017
+// 8.1.2, 9.1.2).
+fn _rsaPssVerify(key, data, sig: block, hashName, sLen): bool {
+    if (Object.TryGet(_DIGEST_INFO, str(hashName), nil) == nil || !Type.IsInt(sLen) || sLen < 0) { return false; }
+    let k = key.size;
+    if (len(sig) != k) { return false; }
+    let s = BigInt.FromBytes(sig);
+    if (BigInt.Gte(s, key.n)) { return false; }
+    let emBits = BigInt.BitLength(key.n) - 1;
+    let emLen = (emBits + 7) / 8;
+    let hLen = _hashLen(hashName);
+    if (emLen < hLen + sLen + 2) { return false; }
+    let em = _bigToBlock(BigInt.ModPow(s, key.e, key.n), emLen);
+    if (em == nil || em[emLen - 1] != 0xbc) { return false; }
+    let dbLen = emLen - hLen - 1;
+    let topMask = 255 >> (8 * emLen - emBits);
+    if ((em[0] & (255 ^ topMask)) != 0) { return false; }
+    let h = Buffer.Slice(em, dbLen, hLen);
+    let db = _mgf1(h, dbLen, hashName);
+    iter (i from 0 to dbLen) {
+        db[i] = db[i] ^ em[i];
+    }
+    db[0] = db[0] & topMask;
+    let ps = dbLen - sLen - 1;
+    iter (i from 0 to ps) {
+        if (db[i] != 0) { return false; }
+    }
+    if (db[ps] != 1) { return false; }
+    let m2 = Buffer.Create(8 + hLen + sLen, 1);
+    Buffer.Copy(_hashBytes(hashName, data), 0, m2, 8, hLen);
+    if (sLen > 0) { Buffer.Copy(db, dbLen - sLen, m2, 8 + hLen, sLen); }
+    return Crypto.ConstantTimeEquals(_hashBytes(hashName, m2), h);
+}
+
+// ECDSA (FIPS 186-4 6.4.2) of (r, s) over data with the named hash; a hash
+// longer than the order keeps its leftmost bytes.
+fn _ecdsaVerify(key, data, r, s, hashName): bool {
+    let c = _curve(key.crv);
+    let hb = _hashBytes(hashName, data);
+    if (c == nil || hb == nil) { return false; }
+    let n = c.n;
+    if (BigInt.IsZero(r) || BigInt.IsZero(s) || BigInt.Gte(r, n) || BigInt.Gte(s, n)) { return false; }
+    let e = BigInt.FromBytes((len(hb) > c.size) ? Buffer.Slice(hb, 0, c.size) : hb);
+    let w = BigInt.ModInverse(s, n);
+    let u1 = BigInt.Mod(BigInt.Mul(e, w), n);
+    let u2 = BigInt.Mod(BigInt.Mul(r, w), n);
+    if (key.gq == nil) {
+        // G + Q depends on the key alone; kept with it for the next signature.
+        let gq = _ecAffine(_ecAddAffine([c.gx, c.gy, c.one], [key.x, key.y], c), c.p);
+        key.gq = (gq == nil ? false : gq);
+    }
+    let R = _ecMulAdd(c, u1, u2, [key.x, key.y], (key.gq == false ? nil : key.gq));
+    if (BigInt.IsZero(R[2])) { return false; }
+    // x(R) mod n == r without an inversion: X == r·Z² (mod p), or (r + n)·Z²
+    // when r + n is still below p.
+    let p = c.p;
+    let z2 = _fMul(R[2], R[2], p);
+    if (BigInt.Eq(R[0], _fMul(r, z2, p))) { return true; }
+    let rn = BigInt.Add(r, n);
+    return BigInt.Lt(rn, p) && BigInt.Eq(R[0], _fMul(rn, z2, p));
+}
+
+// --- DER -----------------------------------------------------------------------
+
+// The DER item at b[at], before end: { tag, hdr, start, len, stop } where hdr
+// is where the item begins and [start, stop) its content; nil when malformed,
+// not minimally encoded, or running past end.
+fn _tlv(b, at: int, end: int) {
+    if (at + 2 > end) { return nil; }
+    let tag = Buffer.ReadU8At(b, at);
+    if ((tag & 0x1f) == 0x1f) { return nil; }                 // high tag numbers: never in these structures
+    var l = Buffer.ReadU8At(b, at + 1);
+    var p = at + 2;
+    if (l >= 0x80) {
+        let k = l & 0x7f;
+        if (k == 0 || k > 4 || p + k > end || Buffer.ReadU8At(b, p) == 0) { return nil; }
+        l = 0;
+        iter (i from 0 to k) { l = (l << 8) | Buffer.ReadU8At(b, p + i); }
+        if (l < 0x80) { return nil; }
+        p += k;
+    }
+    if (l > end - p) { return nil; }
+    return { tag: tag, hdr: at, start: p, len: l, stop: p + l };
+}
+
+// The items inside constructed t, in order; nil when one is malformed.
+fn _items(b, t) {
+    if (t == nil) { return nil; }
+    let out = [];
+    var at = t.start;
+    while (at < t.stop) {
+        let x = _tlv(b, at, t.stop);
+        if (x == nil) { return nil; }
+        Array.Append(out, x);
+        at = x.stop;
+    }
+    return out;
+}
+
+fn _content(b, t): block { return Buffer.Slice(b, t.start, t.len); }
+fn _whole(b, t): block { return Buffer.Slice(b, t.hdr, t.stop - t.hdr); }
+
+// A non-negative, minimally encoded INTEGER as a BigInt, or nil.
+fn _uint(b, t) {
+    if (t == nil || t.tag != 0x02 || t.len == 0) { return nil; }
+    let first = Buffer.ReadU8At(b, t.start);
+    if ((first & 0x80) != 0) { return nil; }
+    if (first == 0 && t.len > 1 && (Buffer.ReadU8At(b, t.start + 1) & 0x80) == 0) { return nil; }
+    return BigInt.FromBytes(_content(b, t));
+}
+
+// A non-negative INTEGER of at most 4 bytes as an int, or -1.
+fn _smallInt(b, t): int {
+    let v = _uint(b, t);
+    if (v == nil || t.len > 4) { return -1; }
+    return BigInt.ToInt(v);
+}
+
+// An OBJECT IDENTIFIER in dotted form, or nil.
+fn _oid(b, t) {
+    if (t == nil || t.tag != 0x06 || t.len == 0) { return nil; }
+    let parts = [];
+    var v = 0;
+    var first = true;
+    var more = false;
+    iter (i from t.start to t.stop) {
+        let c = Buffer.ReadU8At(b, i);
+        if (!more && c == 0x80) { return nil; }               // a leading 0x80 is not minimal
+        if (v > 0xffffffffffff) { return nil; }
+        v = (v << 7) | (c & 0x7f);
+        more = (c & 0x80) != 0;
+        if (!more) {
+            if (first) {
+                let top = (v < 40) ? 0 : ((v < 80) ? 1 : 2);
+                Array.Append(parts, str(top));
+                Array.Append(parts, str(v - 40 * top));
+                first = false;
+            } else {
+                Array.Append(parts, str(v));
+            }
+            v = 0;
+        }
+    }
+    if (more) { return nil; }
+    return String.Join(parts, ".");
+}
+
+// --- keys ------------------------------------------------------------------------
+
+// A modulus of 2048 to 8192 bits (RFC 7518 3.3 sets the floor) and an odd
+// exponent from 3 to 2^32 - 1.
+fn _rsaKey(n, e) {
+    let bits = BigInt.BitLength(n);
+    if (bits < 2048 || bits > 8192) { return nil; }
+    if (BigInt.IsEven(e) || BigInt.Lt(e, 3) || BigInt.BitLength(e) > 32) { return nil; }
+    return { _pub: true, kty: "RSA", n: n, e: e, bits: bits, size: (bits + 7) / 8, alg: nil, kid: nil };
+}
+
+// A point on the named curve. gq caches G + Q for ECDSA.
+fn _ecKey(crv, x, y) {
+    let c = _curve(crv);
+    if (c == nil || !_onCurve(x, y, c)) { return nil; }
+    return { _pub: true, kty: "EC", crv: crv, x: x, y: y, alg: nil, kid: nil, gq: nil };
+}
+
+// An uncompressed point 04 || x || y on the named curve.
+fn _ecPoint(crv, pt: block) {
+    let c = _curve(crv);
+    if (c == nil || len(pt) != 1 + 2 * c.size || pt[0] != 4) { return nil; }
+    return _ecKey(crv, BigInt.FromBytes(Buffer.Slice(pt, 1, c.size)), BigInt.FromBytes(Buffer.Slice(pt, 1 + c.size, c.size)));
+}
+
+// RSAPublicKey (PKCS #1): SEQUENCE { modulus INTEGER, publicExponent INTEGER },
+// filling [at, end) exactly.
+fn _rsaFromDer(b, at: int, end: int) {
+    let t = _tlv(b, at, end);
+    if (t == nil || t.tag != 0x30 || t.stop != end) { return nil; }
+    let xs = _items(b, t);
+    if (xs == nil || len(xs) != 2) { return nil; }
+    let n = _uint(b, xs[0]);
+    let e = _uint(b, xs[1]);
+    if (n == nil || e == nil) { return nil; }
+    return _rsaKey(n, e);
+}
+
+global _CURVE_OIDS = { "1.2.840.10045.3.1.7": "P-256", "1.3.132.0.34": "P-384" };
+
+// SubjectPublicKeyInfo item t: SEQUENCE { AlgorithmIdentifier, BIT STRING }.
+fn _spki(b, t) {
+    if (t == nil || t.tag != 0x30) { return nil; }
+    let parts = _items(b, t);
+    if (parts == nil || len(parts) != 2 || parts[0].tag != 0x30 || parts[1].tag != 0x03) { return nil; }
+    let alg = _items(b, parts[0]);
+    if (alg == nil || len(alg) < 1) { return nil; }
+    let oid = _oid(b, alg[0]);
+    let bits = parts[1];
+    if (bits.len < 1 || Buffer.ReadU8At(b, bits.start) != 0) { return nil; }
+    let kAt = bits.start + 1;
+    if (oid == "1.2.840.113549.1.1.1") { return _rsaFromDer(b, kAt, bits.stop); }
+    if (oid == "1.2.840.10045.2.1") {
+        if (len(alg) != 2) { return nil; }
+        let crv = Object.TryGet(_CURVE_OIDS, _oid(b, alg[1]) ?? "", nil);
+        return (crv == nil) ? nil : _ecPoint(crv, Buffer.Slice(b, kAt, bits.len - 1));
+    }
+    if (oid == "1.3.101.112" && len(alg) == 1 && bits.len == 33) {        // RFC 8410: no parameters
+        return { _pub: true, kty: "OKP", crv: "Ed25519", pub: Util.BinToHex(Buffer.Slice(b, kAt, 32)), alg: nil, kid: nil };
+    }
+    return nil;
+}
+
+// The JWS algorithms a key may carry as its JWK "alg".
+fn _jwkAlgs(key): array {
+    if (key.kty == "RSA") { return ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512"]; }
+    if (key.kty == "OKP") { return ["EdDSA", "Ed25519"]; }
+    return (key.crv == "P-256") ? ["ES256"] : ["ES384"];
+}
+
+// --- names, times, extensions ----------------------------------------------------------
+
+global _DN_NAMES = {
+    "2.5.4.3": "CN", "2.5.4.6": "C", "2.5.4.7": "L", "2.5.4.8": "ST", "2.5.4.10": "O",
+    "2.5.4.11": "OU", "2.5.4.5": "serialNumber", "2.5.4.9": "street", "2.5.4.17": "postalCode",
+    "2.5.4.42": "GN", "2.5.4.4": "SN", "2.5.4.12": "title", "2.5.4.15": "businessCategory",
+    "2.5.4.97": "organizationIdentifier", "0.9.2342.19200300.100.1.25": "DC",
+    "0.9.2342.19200300.100.1.1": "UID", "1.2.840.113549.1.9.1": "emailAddress",
+    "1.3.6.1.4.1.311.60.2.1.1": "jurisdictionL", "1.3.6.1.4.1.311.60.2.1.2": "jurisdictionST",
+    "1.3.6.1.4.1.311.60.2.1.3": "jurisdictionC"
+};
+
+// A directory string as text, or nil (another type, or a NUL inside).
+fn _dirString(b, t) {
+    let raw = _content(b, t);
+    let n = len(raw);
+    if (Buffer.IndexOf(raw, 0) >= 0) { return nil; }
+    if (t.tag == 0x0c || t.tag == 0x13 || t.tag == 0x16) { return Buffer.ToString(raw); }   // UTF8, Printable, IA5
+    if (t.tag == 0x14) {                                                                     // Teletex, read as Latin-1
+        var s = "";
+        iter (i from 0 to n) { s += Char.FromInt(raw[i]); }
+        return s;
+    }
+    if (t.tag == 0x1e && n % 2 == 0) {                                                       // BMPString, UTF-16BE
+        var s = "";
+        var i = 0;
+        while (i < n) {
+            var cp = (raw[i] << 8) | raw[i + 1];
+            i += 2;
+            if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < n) {
+                let lo = (raw[i] << 8) | raw[i + 1];
+                if (lo >= 0xdc00 && lo <= 0xdfff) { cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00); i += 2; }
+            }
+            s += Char.FromInt(cp);
+        }
+        return s;
+    }
+    return nil;
+}
+
+// RFC 4514 2.4 escaping of one attribute value, byte by byte so UTF-8 passes
+// through untouched.
+fn _escapeValue(v: string): string {
+    var out = "";
+    let n = len(v);
+    iter (i from 0 to n) {
+        let code = (u8)v[i];
+        let c = String.Substr(v, i, 1);
+        if (code == 0x2c || code == 0x2b || code == 0x22 || code == 0x5c || code == 0x3c || code == 0x3e || code == 0x3b
+            || (i == 0 && (code == 0x23 || code == 0x20)) || (i == n - 1 && code == 0x20)) {
+            out += "\\" + c;
+        } else if (code < 0x20 || code == 0x7f) {
+            out += "\\" + String.CharAt("0123456789ABCDEF", code >> 4) + String.CharAt("0123456789ABCDEF", code & 15);
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+// Name: SEQUENCE OF SET OF { type OID, value } -> { text, attrs, der }.
+fn _name(b, t) {
+    if (t == nil || t.tag != 0x30) { return nil; }
+    let rdns = _items(b, t);
+    if (rdns == nil) { return nil; }
+    let attrs = [];
+    let texts = [];
+    foreach (rdn in rdns) {
+        let avas = _items(b, rdn);
+        if (rdn.tag != 0x31 || avas == nil || len(avas) == 0) { return nil; }
+        let parts = [];
+        foreach (ava in avas) {
+            let kv = _items(b, ava);
+            if (ava.tag != 0x30 || kv == nil || len(kv) != 2) { return nil; }
+            let oid = _oid(b, kv[0]);
+            if (oid == nil) { return nil; }
+            let type = Object.TryGet(_DN_NAMES, oid, nil) ?? oid;
+            let v = _dirString(b, kv[1]);
+            Array.Append(attrs, [type, v]);
+            Array.Append(parts, type + "=" + ((v == nil) ? "#" + Util.BinToHex(_whole(b, kv[1])) : _escapeValue(v)));
+        }
+        Array.Append(texts, String.Join(Array.Reverse(parts), "+"));
+    }
+    // RFC 4514 writes the last RDN first; inside one, OpenSSL's order (last first) too.
+    return { text: String.Join(Array.Reverse(texts), ","), attrs: attrs, der: _whole(b, t) };
+}
+
+// Days since 1970-01-01 of a civil date (H. Hinnant's days_from_civil).
+fn _days(y: int, m: int, d: int): int {
+    let yy = (m <= 2) ? y - 1 : y;
+    let era = ((yy >= 0) ? yy : yy - 399) / 400;
+    let yoe = yy - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+// UTCTime YYMMDDHHMMSSZ or GeneralizedTime YYYYMMDDHHMMSSZ as Unix seconds, or nil.
+fn _time(b, t) {
+    if (t == nil) { return nil; }
+    let s = Buffer.ToString(_content(b, t));
+    var digits = "";
+    var y = 0;
+    if (t.tag == 0x17 && len(s) == 13) {
+        digits = String.Substr(s, 0, 12);
+    } else if (t.tag == 0x18 && len(s) == 15) {
+        digits = String.Substr(s, 0, 14);
+    } else {
+        return nil;
+    }
+    if (String.CharAt(s, len(s) - 1) != 'Z' || !Regex.IsMatch(digits, """^[0-9]+$""")) { return nil; }
+    let num = fn(at: int, n: int) { return Convert.ParseInt(String.Substr(digits, at, n)); };
+    var at = 0;
+    if (t.tag == 0x17) {
+        y = num(0, 2);
+        y = (y >= 50) ? 1900 + y : 2000 + y;                   // RFC 5280 4.1.2.5.1
+        at = 2;
+    } else {
+        y = num(0, 4);
+        at = 4;
+    }
+    let mo = num(at, 2);
+    let d = num(at + 2, 2);
+    let h = num(at + 4, 2);
+    let mi = num(at + 6, 2);
+    let se = num(at + 8, 2);
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 59) { return nil; }
+    return _days(y, mo, d) * 86400 + h * 3600 + mi * 60 + se;
+}
+
+global _SIG_ALGS = {
+    "1.2.840.113549.1.1.11": ["sha256WithRSAEncryption", "rsa-pkcs1-sha256"],
+    "1.2.840.113549.1.1.12": ["sha384WithRSAEncryption", "rsa-pkcs1-sha384"],
+    "1.2.840.113549.1.1.13": ["sha512WithRSAEncryption", "rsa-pkcs1-sha512"],
+    "1.2.840.113549.1.1.5":  ["sha1WithRSAEncryption", nil],
+    "1.2.840.10045.4.3.2":   ["ecdsa-with-SHA256", "ecdsa-sha256"],
+    "1.2.840.10045.4.3.3":   ["ecdsa-with-SHA384", "ecdsa-sha384"],
+    "1.2.840.10045.4.3.4":   ["ecdsa-with-SHA512", "ecdsa-sha512"],
+    "1.2.840.10045.4.1":     ["ecdsa-with-SHA1", nil],
+    "1.3.101.112":           ["ED25519", "ed25519"]
+};
+
+global _HASH_OIDS = { "2.16.840.1.101.3.4.2.1": "sha256", "2.16.840.1.101.3.4.2.2": "sha384", "2.16.840.1.101.3.4.2.3": "sha512" };
+
+// The hash an AlgorithmIdentifier names, or nil.
+fn _hashAlg(b, t) {
+    let xs = _items(b, t);
+    if (t.tag != 0x30 || xs == nil || len(xs) < 1) { return nil; }
+    return Object.TryGet(_HASH_OIDS, _oid(b, xs[0]) ?? "", nil);
+}
+
+// RSASSA-PSS-params (RFC 4055 3.1), SHA-2 with MGF1 of the same hash only.
+fn _pssParams(b, t) {
+    if (t == nil || t.tag != 0x30) { return nil; }
+    let xs = _items(b, t);
+    if (xs == nil) { return nil; }
+    var hash = "sha1";
+    var mgf = "sha1";
+    var salt = 20;
+    foreach (x in xs) {
+        let inner = _items(b, x);
+        if (inner == nil || len(inner) != 1) { return nil; }
+        let v = inner[0];
+        if (x.tag == 0xa0) {
+            hash = _hashAlg(b, v);
+        } else if (x.tag == 0xa1) {
+            let m = _items(b, v);
+            if (v.tag != 0x30 || m == nil || len(m) != 2 || _oid(b, m[0]) != "1.2.840.113549.1.1.8") { return nil; }
+            mgf = _hashAlg(b, m[1]);
+        } else if (x.tag == 0xa2) {
+            salt = _smallInt(b, v);
+        } else if (x.tag != 0xa3 || _smallInt(b, v) != 1) {
+            return nil;
+        }
+    }
+    if (hash == nil || hash == "sha1" || hash != mgf || salt < 0) { return nil; }
+    return { hash: hash, salt: salt };
+}
+
+// AlgorithmIdentifier of a signature -> { name, alg (for PublicKey.Verify, or
+// nil when unsupported), saltLen }.
+fn _sigAlg(b, t) {
+    let xs = _items(b, t);
+    if (t.tag != 0x30 || xs == nil || len(xs) < 1 || len(xs) > 2) { return nil; }
+    let oid = _oid(b, xs[0]);
+    if (oid == nil) { return nil; }
+    if (oid == "1.2.840.113549.1.1.10") {
+        let pss = (len(xs) == 2) ? _pssParams(b, xs[1]) : nil;
+        if (pss == nil) { return { name: "rsassaPss", alg: nil, saltLen: nil }; }
+        return { name: "rsassaPss", alg: "rsa-pss-" + pss.hash, saltLen: pss.salt };
+    }
+    let known = Object.TryGet(_SIG_ALGS, oid, nil);
+    if (known == nil) { return { name: oid, alg: nil, saltLen: nil }; }
+    return { name: known[0], alg: known[1], saltLen: nil };
+}
+
+global _EKU = {
+    "1.3.6.1.5.5.7.3.1": "serverAuth", "1.3.6.1.5.5.7.3.2": "clientAuth", "1.3.6.1.5.5.7.3.3": "codeSigning",
+    "1.3.6.1.5.5.7.3.4": "emailProtection", "1.3.6.1.5.5.7.3.8": "timeStamping", "1.3.6.1.5.5.7.3.9": "OCSPSigning",
+    "2.5.29.37.0": "anyExtendedKeyUsage"
+};
+global _KEY_USAGE = ["digitalSignature", "nonRepudiation", "keyEncipherment", "dataEncipherment", "keyAgreement",
+                     "keyCertSign", "cRLSign", "encipherOnly", "decipherOnly"];
+
+// The extensions Verify understands; a critical one outside this list fails it.
+global _KNOWN_CRITICAL = ["2.5.29.19", "2.5.29.15", "2.5.29.37", "2.5.29.17", "2.5.29.14", "2.5.29.35"];
+
+// The single DER value inside extension value v (an OCTET STRING item).
+fn _extValue(b, v) {
+    let x = _tlv(b, v.start, v.stop);
+    return (x == nil || x.stop != v.stop) ? nil : x;
+}
+
+// Reads one extension into cert; false when it is malformed.
+fn _readExt(b, oid, v, cert): bool {
+    let x = _extValue(b, v);
+    if (x == nil) { return false; }
+    if (oid == "2.5.29.17") {                                              // subjectAltName
+        let names = _items(b, x);
+        if (x.tag != 0x30 || names == nil) { return false; }
+        foreach (g in names) {
+            let raw = _content(b, g);
+            if (g.tag == 0x82 || g.tag == 0x81 || g.tag == 0x86) {
+                // IA5 text; one with a space, a control byte or a NUL (where the
+                // regex would stop reading) can match nothing.
+                if (Buffer.IndexOf(raw, 0) >= 0 || !Regex.IsMatch(Buffer.ToString(raw), """^[!-~]+$""")) { continue; }
+                let s = Buffer.ToString(raw);
+                if (g.tag == 0x82) { Array.Append(cert.san.dns, s); }
+                else if (g.tag == 0x81) { Array.Append(cert.san.email, s); }
+                else { Array.Append(cert.san.uri, s); }
+            } else if (g.tag == 0x87 && (len(raw) == 4 || len(raw) == 16)) {
+                Array.Append(cert.san.ip, Net.BytesToIP(Buffer.ToArray(raw)));
+            }
+        }
+        return true;
+    }
+    if (oid == "2.5.29.19") {                                              // basicConstraints
+        let xs = _items(b, x);
+        if (x.tag != 0x30 || xs == nil || len(xs) > 2) { return false; }
+        var i = 0;
+        if (len(xs) > 0 && xs[0].tag == 0x01) {
+            if (xs[0].len != 1) { return false; }
+            cert.isCA = Buffer.ReadU8At(b, xs[0].start) != 0;
+            i = 1;
+        }
+        if (i < len(xs)) {
+            let pl = _smallInt(b, xs[i]);
+            if (pl < 0) { return false; }
+            cert.pathLen = pl;
+        }
+        return true;
+    }
+    if (oid == "2.5.29.15") {                                              // keyUsage
+        if (x.tag != 0x03 || x.len < 1) { return false; }
+        let unused = Buffer.ReadU8At(b, x.start);
+        let used = [];
+        iter (i from 0 to (x.len - 1) * 8 - unused) {
+            let byte = Buffer.ReadU8At(b, x.start + 1 + (i >> 3));
+            if (((byte >> (7 - (i & 7))) & 1) == 1) { Array.Append(used, (i < len(_KEY_USAGE)) ? _KEY_USAGE[i] : str(i)); }
+        }
+        cert.keyUsage = used;
+        return true;
+    }
+    if (oid == "2.5.29.37") {                                              // extKeyUsage
+        let xs = _items(b, x);
+        if (x.tag != 0x30 || xs == nil) { return false; }
+        let out = [];
+        foreach (o in xs) {
+            let d = _oid(b, o);
+            if (d == nil) { return false; }
+            Array.Append(out, Object.TryGet(_EKU, d, nil) ?? d);
+        }
+        cert.extKeyUsage = out;
+        return true;
+    }
+    if (oid == "2.5.29.14") {                                              // subjectKeyIdentifier
+        if (x.tag != 0x04) { return false; }
+        cert.subjectKeyId = Util.BinToHex(_content(b, x));
+        return true;
+    }
+    if (oid == "2.5.29.35") {                                              // authorityKeyIdentifier
+        let xs = _items(b, x);
+        if (x.tag != 0x30 || xs == nil) { return false; }
+        foreach (k in xs) { if (k.tag == 0x80) { cert.authorityKeyId = Util.BinToHex(_content(b, k)); } }
+        return true;
+    }
+    return true;
+}
+
+// Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }.
+fn _cert(der) {
+    let b = der;
+    let top = _tlv(b, 0, len(b));
+    if (top == nil || top.tag != 0x30 || top.stop != len(b)) { return nil; }
+    let parts = _items(b, top);
+    if (parts == nil || len(parts) != 3 || parts[0].tag != 0x30 || parts[1].tag != 0x30 || parts[2].tag != 0x03) { return nil; }
+    let f = _items(b, parts[0]);
+    if (f == nil) { return nil; }
+    var i = 0;
+    var version = 1;
+    if (len(f) > 0 && f[0].tag == 0xa0) {
+        let v = _items(b, f[0]);
+        if (v == nil || len(v) != 1) { return nil; }
+        version = _smallInt(b, v[0]) + 1;
+        if (version < 2 || version > 3) { return nil; }
+        i = 1;
+    }
+    if (len(f) < i + 6) { return nil; }
+    let serial = f[i];
+    // The signature algorithm inside the signed part must be the outer one (RFC 5280 4.1.1.2).
+    if (serial.tag != 0x02 || serial.len == 0 || !Buffer.Equals(_whole(b, f[i + 1]), _whole(b, parts[1]))) { return nil; }
+    let sa = _sigAlg(b, parts[1]);
+    let issuer = _name(b, f[i + 2]);
+    let validity = _items(b, f[i + 3]);
+    let subject = _name(b, f[i + 4]);
+    if (sa == nil || issuer == nil || subject == nil || f[i + 3].tag != 0x30 || validity == nil || len(validity) != 2) { return nil; }
+    let nb = _time(b, validity[0]);
+    let na = _time(b, validity[1]);
+    let sig = parts[2];
+    if (nb == nil || na == nil || sig.len < 1 || Buffer.ReadU8At(b, sig.start) != 0) { return nil; }
+    // The serial's value: without the 00 that DER puts before a high first byte.
+    var sn = _content(b, serial);
+    if (len(sn) > 1 && sn[0] == 0) { sn = Buffer.Slice(sn, 1, len(sn) - 1); }
+    let cert = {
+        der: der, version: version, serial: Util.BinToHex(sn),
+        subject: subject.text, issuer: issuer.text, subjectAttrs: subject.attrs, issuerAttrs: issuer.attrs,
+        notBefore: nb, notAfter: na, publicKey: _spki(b, f[i + 5]), sigAlg: sa.name,
+        san: { dns: [], ip: [], email: [], uri: [] }, isCA: false, pathLen: nil,
+        keyUsage: nil, extKeyUsage: nil, subjectKeyId: nil, authorityKeyId: nil,
+        fingerprint: Hash.Sha256(der), extensions: [],
+        _subjectDer: subject.der, _issuerDer: issuer.der, _alg: sa.alg, _saltLen: sa.saltLen,
+        _tbs: _whole(b, parts[0]), _sig: Buffer.Slice(b, sig.start + 1, sig.len - 1)
+    };
+    // [1] issuerUniqueID and [2] subjectUniqueID are skipped; [3] holds the extensions.
+    var j = i + 6;
+    while (j < len(f)) {
+        let x = f[j];
+        j += 1;
+        if (x.tag == 0x81 || x.tag == 0x82) { continue; }
+        let wrap = _items(b, x);
+        if (x.tag != 0xa3 || version != 3 || wrap == nil || len(wrap) != 1 || wrap[0].tag != 0x30) { return nil; }
+        let exts = _items(b, wrap[0]);
+        if (exts == nil) { return nil; }
+        foreach (e in exts) {
+            let xs = _items(b, e);
+            if (e.tag != 0x30 || xs == nil || len(xs) < 2 || len(xs) > 3) { return nil; }
+            let oid = _oid(b, xs[0]);
+            var crit = false;
+            if (len(xs) == 3) {
+                if (xs[1].tag != 0x01 || xs[1].len != 1) { return nil; }
+                crit = Buffer.ReadU8At(b, xs[1].start) != 0;
+            }
+            let v = xs[len(xs) - 1];
+            if (oid == nil || v.tag != 0x04) { return nil; }
+            foreach (seen in cert.extensions) { if (seen.oid == oid) { return nil; } }    // RFC 5280 4.2: once each
+            Array.Append(cert.extensions, { oid: oid, critical: crit, value: _content(b, v) });
+            if (!_readExt(b, oid, v, cert)) { return nil; }
+        }
+    }
+    return cert;
+}
+
+// --- chains ------------------------------------------------------------------------
+
+// What is wrong with cert at time now, or "".
+fn _timeErr(cert, now: int): string {
+    if (now < cert.notBefore) { return "not valid yet: " + cert.subject; }
+    if (now > cert.notAfter) { return "expired: " + cert.subject; }
+    return "";
+}
+
+fn _criticalErr(cert): string {
+    foreach (e in cert.extensions) {
+        if (e.oid == "2.5.29.30") { return "name constraints are not supported: " + cert.subject; }
+        if (e.critical && !Array.Contains(_KNOWN_CRITICAL, e.oid)) { return "unsupported critical extension " + e.oid + ": " + cert.subject; }
+    }
+    return "";
+}
+
+fn _ekuErr(cert, purpose): string {
+    let eku = cert.extKeyUsage;
+    if (purpose == nil || eku == nil || Array.Contains(eku, purpose) || Array.Contains(eku, "anyExtendedKeyUsage")) { return ""; }
+    return "not for " + purpose + ": " + cert.subject;
+}
+
+// Is cert signed by issuer's key, with the algorithm cert names?
+fn _signedBy(cert, issuer): bool {
+    let key = issuer.publicKey;
+    if (key == nil || cert._alg == nil) { return false; }
+    return PublicKey.Verify(key, cert._alg, cert._tbs, cert._sig, { saltLen: cert._saltLen });
+}
+
+// Does issuer's subject name the issuer of cert (and its key id fit)?
+fn _names(issuer, cert): bool {
+    if (!Buffer.Equals(issuer._subjectDer, cert._issuerDer)) { return false; }
+    return cert.authorityKeyId == nil || issuer.subjectKeyId == nil || cert.authorityKeyId == issuer.subjectKeyId;
+}
+
+fn _isSelfIssued(c): bool { return Buffer.Equals(c._subjectDer, c._issuerDer); }
+
+// A path from path's last certificate up to a root: the full chain, or nil
+// (st.err says why). below counts the non-self-issued intermediates under it.
+fn _build(path, below: int, ctx, st) {
+    let cert = path[len(path) - 1];
+    foreach (r in ctx.roots) {
+        if (r.fingerprint == cert.fingerprint) { return path; }
+    }
+    foreach (r in ctx.roots) {
+        if (!_names(r, cert)) { continue; }
+        if (!_signedBy(cert, r)) { st.err = "bad signature from " + r.subject + " on " + cert.subject; continue; }
+        let te = _timeErr(r, ctx.now);
+        if (te != "") { st.err = te; continue; }
+        return Array.Concat(path, [r]);
+    }
+    if (len(path) >= 8) { st.err = "chain too long"; return nil; }
+    foreach (ca in ctx.pool) {
+        var used = false;
+        foreach (p in path) { if (p.fingerprint == ca.fingerprint) { used = true; } }
+        if (used || !_names(ca, cert)) { continue; }
+        var err = _timeErr(ca, ctx.now);
+        if (err == "") { err = _criticalErr(ca); }
+        if (err == "") { err = _ekuErr(ca, ctx.purpose); }
+        if (err == "" && !ca.isCA) { err = "not a CA: " + ca.subject; }
+        if (err == "" && ca.keyUsage != nil && !Array.Contains(ca.keyUsage, "keyCertSign")) { err = "not for signing certificates: " + ca.subject; }
+        if (err == "" && ca.pathLen != nil && below > ca.pathLen) { err = "path length exceeded at " + ca.subject; }
+        if (err == "" && !_signedBy(cert, ca)) { err = "bad signature from " + ca.subject + " on " + cert.subject; }
+        if (err != "") { st.err = err; continue; }
+        let r = _build(Array.Concat(path, [ca]), below + (_isSelfIssued(ca) ? 0 : 1), ctx, st);
+        if (r != nil) { return r; }
+    }
+    if (st.err == "") { st.err = "no trusted issuer for " + cert.subject; }
+    return nil;
+}
+
+fn _asCert(c) {
+    if (Type.IsObject(c) && c._tbs != nil) { return c; }
+    return X509.Parse(c);
+}
+
+fn _certList(list): array {
+    let out = [];
+    if (!Type.IsArray(list)) { return out; }
+    foreach (c in list) {
+        let x = _asCert(c);
+        if (x != nil) { Array.Append(out, x); }
+    }
+    return out;
+}
+
+global _systemRoots = nil;
+
+// --- public API --------------------------------------------------------------------
+
+class Pem {
+    fn static Decode(text): array {
+        let out = [];
+        if (!Type.IsString(text)) { return out; }
+        var at = 0;
+        while (true) {
+            let b = String.IndexOfFrom(text, "-----BEGIN ", at);
+            if (b < 0) { break; }
+            let le = String.IndexOfFrom(text, "-----", b + 11);
+            if (le < 0) { break; }
+            let label = String.Substr(text, b + 11, le - b - 11);
+            let endMark = "-----END " + label + "-----";
+            let e = String.IndexOfFrom(text, endMark, le + 5);
+            if (e < 0) { break; }
+            let body = Regex.Replace(String.Substr(text, le + 5, e - le - 5), """\s+""", "");
+            let der = Util.Base64DecodeBlock(body);
+            if (der != nil && len(der) > 0) { Array.Append(out, { label: label, der: der }); }
+            at = e + len(endMark);
+        }
+        return out;
+    }
+
+    fn static Encode(label, der): string {
+        let b64 = Util.Base64Encode(der) ?? "";
+        let lines = ["-----BEGIN " + str(label) + "-----"];
+        var i = 0;
+        while (i < len(b64)) {
+            Array.Append(lines, String.Substr(b64, i, (len(b64) - i < 64) ? len(b64) - i : 64));
+            i += 64;
+        }
+        Array.Append(lines, "-----END " + str(label) + "-----");
+        return String.Join(lines, "\n") + "\n";
+    }
+}
+
+class PublicKey {
+    fn static FromDer(der) {
+        if (!Type.IsBlock(der)) { return nil; }
+        let t = _tlv(der, 0, len(der));
+        return (t == nil || t.stop != len(der)) ? nil : _spki(der, t);
+    }
+
+    fn static FromPem(pem) {
+        foreach (blk in Pem.Decode(pem)) {
+            if (blk.label == "PUBLIC KEY") { return PublicKey.FromDer(blk.der); }
+            if (blk.label == "RSA PUBLIC KEY") { return _rsaFromDer(blk.der, 0, len(blk.der)); }
+        }
+        return nil;
+    }
+
+    fn static FromJwk(jwk) {
+        var j = jwk;
+        if (Type.IsString(j)) { j = Json.Parse(j); }
+        if (!Type.IsObject(j)) { return nil; }
+        if (j.use != nil && j.use != "sig") { return nil; }
+        let ops = j["key_ops"];
+        if (ops != nil && (!Type.IsArray(ops) || !Array.Contains(ops, "verify"))) { return nil; }
+        let bytes = fn(v) { return Type.IsString(v) ? Util.Base64DecodeBlock(v) : nil; };
+        var key = nil;
+        if (j.kty == "RSA") {
+            let nb = bytes(j.n);
+            let eb = bytes(j.e);
+            if (nb == nil || eb == nil || len(nb) == 0 || len(eb) == 0) { return nil; }
+            key = _rsaKey(BigInt.FromBytes(nb), BigInt.FromBytes(eb));
+        } else if (j.kty == "EC" && (j.crv == "P-256" || j.crv == "P-384")) {
+            let size = _curve(j.crv).size;
+            let xb = bytes(j.x);
+            let yb = bytes(j.y);
+            // RFC 7518 6.2.1.2: each coordinate is the full size.
+            if (xb == nil || yb == nil || len(xb) != size || len(yb) != size) { return nil; }
+            key = _ecKey(j.crv, BigInt.FromBytes(xb), BigInt.FromBytes(yb));
+        } else if (j.kty == "OKP" && j.crv == "Ed25519") {
+            let xb = bytes(j.x);
+            if (xb == nil || len(xb) != 32) { return nil; }
+            key = { _pub: true, kty: "OKP", crv: "Ed25519", pub: Util.BinToHex(xb), alg: nil, kid: nil };
+        }
+        if (key == nil) { return nil; }
+        if (j.alg != nil) {
+            if (!Array.Contains(_jwkAlgs(key), j.alg)) { return nil; }
+            key.alg = j.alg;
+        }
+        key.kid = j.kid;
+        return key;
+    }
+
+    fn static Verify(key, alg, data, sig, opts?): bool {
+        if (!Type.IsObject(key) || key._pub != true || !Type.IsString(alg) || !Type.IsBlock(sig)) { return false; }
+        if (!Type.IsString(data) && !Type.IsBlock(data)) { return false; }
+        let o = opts ?? {};
+        if (alg == "ed25519") {
+            return key.kty == "OKP" && len(sig) == 64 && Crypto.Ed25519Verify(Util.BinToHex(sig), key.pub, data);
+        }
+        let dash = String.LastIndexOf(alg, "-");
+        if (dash < 0) { return false; }
+        let fam = String.Left(alg, dash);
+        let h = String.Substr(alg, dash + 1);
+        if (fam == "rsa-pkcs1") { return key.kty == "RSA" && _rsaPkcs1Verify(key, data, sig, h); }
+        if (fam == "rsa-pss") {
+            return key.kty == "RSA" && _rsaPssVerify(key, data, sig, h, Object.TryGet(o, "saltLen", nil) ?? _hashLen(h));
+        }
+        if (fam != "ecdsa" || key.kty != "EC") { return false; }
+        var r = nil;
+        var s = nil;
+        if (Object.TryGet(o, "raw", nil) == true) {
+            let size = _curve(key.crv).size;
+            if (len(sig) != 2 * size) { return false; }
+            r = BigInt.FromBytes(Buffer.Slice(sig, 0, size));
+            s = BigInt.FromBytes(Buffer.Slice(sig, size, size));
+        } else {
+            let t = _tlv(sig, 0, len(sig));
+            let xs = _items(sig, t);
+            if (t == nil || t.tag != 0x30 || t.stop != len(sig) || xs == nil || len(xs) != 2) { return false; }
+            r = _uint(sig, xs[0]);
+            s = _uint(sig, xs[1]);
+            if (r == nil || s == nil) { return false; }
+        }
+        return _ecdsaVerify(key, data, r, s, h);
+    }
+}
+
+class X509 {
+    fn static Parse(input) {
+        if (Type.IsBlock(input)) { return _cert(input); }
+        if (!Type.IsString(input)) { return nil; }
+        if (String.Contains(input, "-----BEGIN")) {
+            foreach (blk in Pem.Decode(input)) {
+                if (blk.label == "CERTIFICATE") { return _cert(blk.der); }
+            }
+            return nil;
+        }
+        return _cert(Buffer.FromString(input));
+    }
+
+    fn static ParseAll(text): array {
+        let out = [];
+        foreach (blk in Pem.Decode(text)) {
+            if (blk.label != "CERTIFICATE") { continue; }
+            let c = _cert(blk.der);
+            if (c != nil) { Array.Append(out, c); }
+        }
+        return out;
+    }
+
+    fn static SystemRoots(): array {
+        if (_systemRoots != nil) { return _systemRoots; }
+        foreach (p in ["/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem"]) {
+            if (File.Exists(p)) {
+                _systemRoots = X509.ParseAll(File.ReadText(p));
+                return _systemRoots;
+            }
+        }
+        _systemRoots = [];
+        return _systemRoots;
+    }
+
+    fn static MatchesHost(cert, host): bool {
+        let c = _asCert(cert);
+        if (c == nil || !Type.IsString(host) || host == "" || String.Contains(host, "*")) { return false; }
+        var h = String.ToLower(host);
+        if (String.StartsWith(h, "[") && String.EndsWith(h, "]")) { h = String.Substr(h, 1, len(h) - 2); }
+        if (String.EndsWith(h, ".")) { h = String.Left(h, len(h) - 1); }
+        if (Net.IsValidIP(h)) {
+            let want = Net.IpToBytes(h);
+            foreach (ip in c.san.ip) { if (Net.IpToBytes(ip) == want) { return true; } }
+            return false;
+        }
+        foreach (raw in c.san.dns) {
+            var d = String.ToLower(raw);
+            if (String.EndsWith(d, ".")) { d = String.Left(d, len(d) - 1); }
+            if (d == h) { return true; }
+            if (String.StartsWith(d, "*.")) {
+                let suffix = String.Substr(d, 1);                       // ".example.com"
+                let dot = String.IndexOf(h, ".");
+                // One whole label, and never a wildcard over a single-label suffix ("*.com").
+                if (dot > 0 && String.Substr(h, dot) == suffix && String.Contains(String.Substr(suffix, 1), ".")) { return true; }
+            }
+        }
+        return false;
+    }
+
+    fn static Verify(leaf, opts) {
+        let o = opts ?? {};
+        let c = _asCert(leaf);
+        if (c == nil) { return { ok: false, error: "not a certificate" }; }
+        let ctx = { roots: _certList(Object.TryGet(o, "roots", nil)), pool: _certList(Object.TryGet(o, "intermediates", nil)),
+                    now: Object.TryGet(o, "time", nil) ?? Time.Now(), purpose: nil };
+        let host = Object.TryGet(o, "hostname", nil);
+        ctx.purpose = Object.TryGet(o, "purpose", nil) ?? ((host != nil) ? "serverAuth" : nil);
+        if (len(ctx.roots) == 0) { return { ok: false, error: "no roots given" }; }
+        if (host != nil && !X509.MatchesHost(c, host)) { return { ok: false, error: "not for host " + str(host) + ": " + c.subject }; }
+        var err = _timeErr(c, ctx.now);
+        if (err == "") { err = _criticalErr(c); }
+        if (err == "") { err = _ekuErr(c, ctx.purpose); }
+        if (err != "") { return { ok: false, error: err }; }
+        let st = { err: "" };
+        let chain = _build([c], 0, ctx, st);
+        return (chain == nil) ? { ok: false, error: st.err } : { ok: true, chain: chain };
+    }
+}
+
+export { X509, PublicKey, Pem };

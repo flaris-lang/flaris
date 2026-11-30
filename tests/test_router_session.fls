@@ -1,0 +1,203 @@
+// test_router_session.fls - SessionMiddleware and CsrfMiddleware (libs/Router.fls).
+//
+//   flarisvm tests/test_router_session.fls --libs=./libs
+//
+// The middleware are called directly with request objects shaped like the
+// Router's, then once more end to end: a Router in this VM, a browser played
+// by the async client and a CookieJar.
+
+import { Router, Response, SessionMiddleware, CsrfMiddleware } from library("Router", "1.0");
+import { Http, CookieJar } from library("Http", "1.0");
+import { Util } from library("Util", "1.0");
+
+global passed = 0;
+global failed = 0;
+global _seen = nil;            // req.session as the handler saw it
+global _calls = 0;             // how many requests reached the handler
+global _t = 1800000000;        // the sessions' clock
+global _token = nil;           // the CSRF token a handler was given (closures copy scalars)
+
+const SECRET = "0123456789abcdef0123456789abcdef";
+const OTHER = "fedcba9876543210fedcba9876543210";
+
+fn check(cond, label: string) {
+    if (cond) { passed += 1; }
+    else { failed += 1; Console.WriteLine("FAIL: " + label); }
+}
+
+fn raises(f, code: int, label: string) {
+    var got = 0;
+    try { f(); } catch (e) { got = e.Code; }
+    check(got == code, label);
+}
+
+fn request(method: string, cookies, headers) {
+    return { method: method, path: "/", headers: headers ?? {}, cookies: cookies ?? {}, form: {}, secure: false };
+}
+
+// The cookie a response sets, as { value, opts } or { clear: true }; nil for none.
+fn cookieOf(resp, name: string) {
+    var found = nil;
+    foreach (c in Object.TryGet(resp, "cookies", nil) ?? []) { if (c.name == name) { found = c; } }
+    return found;
+}
+
+fn testSessions() {
+    Console.WriteLine("--- SessionMiddleware");
+    raises(fn() { new SessionMiddleware("too short"); }, Exception.InvalidArguments, "a short secret is refused");
+    raises(fn() { new SessionMiddleware([SECRET, "short"]); }, Exception.InvalidArguments, "every secret of a rotation is checked");
+    raises(fn() { new SessionMiddleware(SECRET, { maxAge: 0 }); }, Exception.InvalidArguments, "maxAge must be positive");
+
+    let mw = new SessionMiddleware(SECRET, { maxAge: 3600, clock: fn() { return _t; } });
+    let login = fn(req) { req.session.user = "ada"; req.session.roles = ["admin"]; return Response.Text("ok"); };
+    let look = fn(req) { _seen = req.session; return Response.Text("ok"); };
+
+    let r1 = mw.Handle(request("POST", nil, nil), login);
+    let c1 = cookieOf(r1, "session");
+    check(c1 != nil && !Object.TryGet(c1, "clear", false) && len(c1.value) > 40, "a new session is sealed into a cookie");
+    check(c1.opts.httpOnly == true && c1.opts.sameSite == "Lax" && c1.opts.maxAge == 3600 && c1.opts.path == "/",
+          "the cookie is HttpOnly, SameSite=Lax, with the session's lifetime");
+    check(!String.Contains(c1.value, "ada") && !String.Contains(Util.Base64DecodeString(c1.value) ?? "", "ada"),
+          "the cookie does not show what the session holds");
+
+    let r2 = mw.Handle(request("GET", { session: c1.value }, nil), look);
+    check(_seen.user == "ada" && _seen.roles[0] == "admin", "the next request gets the session back");
+    check(cookieOf(r2, "session") == nil, "an unchanged session sends no cookie");
+
+    var tampered = String.Left(c1.value, 30) + ((String.Substr(c1.value, 30, 1) == "A") ? "B" : "A") + String.Substr(c1.value, 31);
+    let r3 = mw.Handle(request("GET", { session: tampered }, nil), look);
+    check(len(_seen) == 0, "an altered cookie gives an empty session");
+    check(Object.TryGet(cookieOf(r3, "session") ?? {}, "clear", false) == true, "and the altered cookie is cleared");
+    mw.Handle(request("GET", { session: "not base64 at all!" }, nil), look);
+    check(len(_seen) == 0, "garbage gives an empty session");
+
+    let stranger = new SessionMiddleware(OTHER, { clock: fn() { return _t; } });
+    stranger.Handle(request("GET", { session: c1.value }, nil), look);
+    check(len(_seen) == 0, "a cookie sealed under another secret is not read");
+
+    let rotated = new SessionMiddleware([OTHER, SECRET], { maxAge: 3600, clock: fn() { return _t; } });
+    let r4 = rotated.Handle(request("GET", { session: c1.value }, nil), fn(req) { _seen = req.session; req.session.n = 1; return Response.Text("ok"); });
+    check(_seen.user == "ada", "after a rotation the old secret still opens its cookies");
+    let c4 = cookieOf(r4, "session");
+    stranger.Handle(request("GET", { session: c4.value }, nil), look);
+    check(_seen.user == "ada" && _seen.n == 1, "a rewritten cookie is sealed under the new secret");
+    mw.Handle(request("GET", { session: c4.value }, nil), look);
+    check(len(_seen) == 0, "which the old secret alone cannot open");
+
+    _t += 1000;
+    let r5 = mw.Handle(request("GET", { session: c1.value }, nil), look);
+    check(_seen.user == "ada" && cookieOf(r5, "session") != nil, "past a quarter of maxAge an unchanged session is resealed");
+    _t += 3600;
+    mw.Handle(request("GET", { session: c1.value }, nil), look);
+    check(len(_seen) == 0, "an expired cookie gives an empty session");
+    _t -= 4600;
+
+    let r6 = mw.Handle(request("POST", { session: c1.value }, nil), fn(req) { req.session = nil; return Response.Text("bye"); });
+    check(Object.TryGet(cookieOf(r6, "session") ?? {}, "clear", false) == true, "req.session = nil clears the cookie");
+    let r7 = mw.Handle(request("POST", { session: c1.value }, nil), fn(req) { req.session = {}; return Response.Text("bye"); });
+    check(Object.TryGet(cookieOf(r7, "session") ?? {}, "clear", false) == true, "an emptied session clears the cookie too");
+    let r8 = mw.Handle(request("GET", nil, nil), look);
+    check(cookieOf(r8, "session") == nil, "no session, no cookie");
+
+    raises(fn() { mw.Handle(request("POST", nil, nil), fn(req) { req.session.blob = String.Repeat("x", 3200); return Response.Text("ok"); }); },
+           Exception.InvalidState, "a session too big for a cookie fails loudly");
+    raises(fn() { mw.Handle(request("POST", nil, nil), fn(req) { req.session = "user"; return Response.Text("ok"); }); },
+           Exception.InvalidState, "req.session must stay an object");
+    let named = new SessionMiddleware(SECRET, { cookie: "sid", domain: "example.com", path: "/app", sameSite: "Strict" });
+    let r9 = named.Handle(request("POST", nil, nil), login);
+    let c9 = cookieOf(r9, "sid");
+    check(c9 != nil && c9.opts.domain == "example.com" && c9.opts.path == "/app" && c9.opts.sameSite == "Strict", "cookie options are passed on");
+}
+
+fn testCsrf() {
+    Console.WriteLine("--- CsrfMiddleware");
+    let csrf = new CsrfMiddleware({ trustedOrigins: ["https://admin.example.com"], skip: fn(req) { return req.path == "/hook"; } });
+    let handler = fn(_req) { _calls += 1; return Response.Text("done"); };
+    let through = fn(method: string, headers): bool {
+        let before = _calls;
+        let r = csrf.Handle(request(method, nil, headers), handler);
+        return r.status == 200 && _calls == before + 1;
+    };
+    check(through("GET", { "sec-fetch-site": "cross-site" }), "a cross-site GET passes: safe methods are never refused");
+    check(through("OPTIONS", { "sec-fetch-site": "cross-site" }), "so does OPTIONS");
+    check(!through("POST", { "sec-fetch-site": "cross-site", "origin": "https://evil.example" }), "a cross-site POST is refused");
+    let refused = csrf.Handle(request("DELETE", nil, { "sec-fetch-site": "same-site" }), handler);
+    check(refused.status == 403 && String.Contains(refused.body, "same-site"), "a same-site DELETE is refused with 403 saying why");
+    check(through("POST", { "sec-fetch-site": "same-origin" }), "a same-origin POST passes");
+    check(through("POST", { "sec-fetch-site": "none" }), "a POST the user started (Sec-Fetch-Site none) passes");
+    check(through("PUT", { "origin": "http://app.example.com:8080", "host": "app.example.com:8080" }), "without Sec-Fetch-Site, a matching Origin passes");
+    check(!through("PUT", { "origin": "http://evil.example", "host": "app.example.com:8080" }), "a mismatched Origin is refused");
+    check(!through("PATCH", { "origin": "null", "host": "app.example.com" }), "Origin null (a sandboxed page) is refused");
+    check(through("POST", { "host": "app.example.com" }), "no Sec-Fetch-Site and no Origin: not a browser page, passes");
+    check(through("POST", { "sec-fetch-site": "cross-site", "origin": "https://admin.example.com" }), "a trusted origin passes");
+    let hook = { method: "POST", path: "/hook", headers: { "sec-fetch-site": "cross-site" }, cookies: {}, form: {} };
+    check(csrf.Handle(hook, handler).status == 200, "skip lets a request through unchecked");
+
+    let sessions = new SessionMiddleware(SECRET, { clock: fn() { return _t; } });
+    let tokens = new CsrfMiddleware({ tokens: true });
+    let chain = fn(req, h) { return sessions.Handle(req, fn(r) { return tokens.Handle(r, h); }); };
+    let page = chain(request("GET", nil, nil), fn(req) { _token = req.csrfToken; return Response.Text("form"); });
+    let cookie = cookieOf(page, "session").value;
+    let token = _token;
+    check(token != nil && len(token) >= 40, "a GET gives the page a token to embed");
+    let post = fn(form, headers) {
+        let req = request("POST", { session: cookie }, headers ?? { "sec-fetch-site": "same-origin" });
+        req.form = form ?? {};
+        return chain(req, handler).status;
+    };
+    check(post(nil, nil) == 403, "a same-origin POST without the token is refused");
+    check(post({ _csrf: token }, nil) == 200, "the token in the _csrf form field passes");
+    check(post(nil, { "sec-fetch-site": "same-origin", "x-csrf-token": token }) == 200, "the token in X-CSRF-Token passes");
+    check(post({ _csrf: token + "x" }, nil) == 403, "a wrong token is refused");
+    check(post({ _csrf: token }, { "sec-fetch-site": "cross-site" }) == 403, "a cross-site POST is refused even with the token");
+    raises(fn() { tokens.Handle(request("GET", nil, nil), handler); }, Exception.InvalidState, "tokens without a SessionMiddleware fail loudly");
+}
+
+fn testEndToEnd() {
+    Console.WriteLine("--- over HTTP");
+    let app = new Router();
+    let sessions = new SessionMiddleware(SECRET);
+    let csrf = new CsrfMiddleware({ tokens: true });
+    app.Use(fn(req, next) { return sessions.Handle(req, next); });
+    app.Use(fn(req, next) { return csrf.Handle(req, next); });
+    app.Get("/form", fn(req) { return Response.Text(req.csrfToken); });
+    app.Post("/login", fn(req) { req.session.user = req.form.user; return Response.Text("hello " + req.form.user); });
+    app.Get("/me", fn(req) { return Response.Text(req.session.user ?? "nobody"); });
+    app.Post("/logout", fn(req) { req.session = nil; return Response.Text("bye"); });
+    Fiber.Run(fn() { app.Listen(0, { host: "127.0.0.1" }); });
+    var waited = 0;
+    while (app.Port() == 0 && waited < 2000) { Fiber.Sleep(5); waited += 5; }
+    let base = "http://127.0.0.1:" + str(app.Port());
+    let jar = new CookieJar();
+    let call = fn(method: string, path: string, body, extra) {
+        let h = jar.ApplyTo(extra ?? {});
+        let r = Fiber.Await(Http.RequestAsync(method, base + path, body, (body == nil) ? nil : "application/x-www-form-urlencoded", h, { timeoutMs: 2000 }));
+        if (r != nil) { jar.StoreFromResponse(r); }
+        return r;
+    };
+    let form = call("GET", "/form", nil, nil);
+    let token = (form == nil) ? "" : form.body;
+    check(form != nil && form.status == 200 && len(token) >= 40, "GET /form hands out a token");
+    let same = { "Sec-Fetch-Site": "same-origin" };
+    let bad = call("POST", "/login", "user=ada", same);
+    check(bad != nil && bad.status == 403, "a login without the token is refused over HTTP");
+    let ok = call("POST", "/login", "user=ada&_csrf=" + token, same);
+    check(ok != nil && ok.status == 200 && ok.body == "hello ada", "a login with it goes through");
+    let me = call("GET", "/me", nil, nil);
+    check(me != nil && me.body == "ada", "the session cookie carries the login to the next request");
+    let forged = call("POST", "/logout", "_csrf=" + token, { "Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example" });
+    check(forged != nil && forged.status == 403 && call("GET", "/me", nil, nil).body == "ada", "a cross-site logout is refused and changes nothing");
+    let out = call("POST", "/logout", "_csrf=" + token, same);
+    check(out != nil && out.status == 200 && call("GET", "/me", nil, nil).body == "nobody", "logging out ends the session");
+    app.Stop(1000);
+}
+
+fn Main(): int {
+    testSessions();
+    testCsrf();
+    testEndToEnd();
+    Console.WriteLine("");
+    Console.WriteLine("Tests run: " + str(passed + failed) + ", failed: " + str(failed));
+    if (failed == 0) { Console.WriteLine("✅ All session and CSRF tests passed!"); }
+    return failed == 0 ? 0 : 1;
+}

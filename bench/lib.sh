@@ -92,6 +92,7 @@ resolve_all_tools() {
     resolve_tool JAVAC    /opt/homebrew/opt/openjdk/bin/javac /usr/local/opt/openjdk/bin/javac javac || true
     resolve_tool JAVA     /opt/homebrew/opt/openjdk/bin/java /usr/local/opt/openjdk/bin/java java || true
     resolve_tool PYTHON   $(newest_python) python3 python || true
+    resolve_tool PYPY     pypy3 pypy            || true
     resolve_tool LUA      lua lua5.4 lua5.3     || true
     resolve_tool LUAJIT   luajit                || true
     resolve_tool LUAU     luau                  || true
@@ -130,6 +131,7 @@ report_missing_tools() {
     [[ -z "$SWIFTC" ]] && missing+=("Swift")
     [[ -z "$JAVAC" || -z "$JAVA" ]] && missing+=("Java (JDK)")
     [[ -z "$PYTHON" ]] && missing+=("Python 3")
+    [[ -z "$PYPY"   ]] && missing+=("PyPy")
     [[ -z "$LUA"    ]] && missing+=("Lua")
     [[ -z "$LUAJIT" ]] && missing+=("LuaJIT")
     [[ -z "$LUAU"   ]] && missing+=("Luau")
@@ -306,7 +308,7 @@ lang_name() { case "$1" in
                 nut)  echo "Squirrel" ;;   duk)    echo "Duktape" ;;
                 mpy)  echo "MicroPython" ;; rb)    echo "Ruby" ;;
                 rbj)  echo "Ruby YJIT" ;;  php)    echo "PHP" ;;
-                phpj) echo "PHP JIT" ;;
+                phpj) echo "PHP JIT" ;;    pypy)   echo "PyPy" ;;
                 js)   echo "QuickJS" ;;    node)   echo "Node/V8" ;;
                 zig)  echo "Zig" ;;        swift)  echo "Swift" ;;
                 java) echo "Java" ;;       rhai)   echo "Rhai" ;;
@@ -325,7 +327,7 @@ lang_detail() { case "$1" in
                   nut)  echo "embeddable VM" ;;     duk)    echo "embeddable VM, ES5.1" ;;
                   mpy)  echo "embedded-target VM" ;; rb)    echo "CRuby, YJIT off" ;;
                   rbj)  echo "CRuby + YJIT" ;;      php)    echo "Zend VM" ;;
-                  phpj) echo "Zend + tracing JIT" ;;
+                  phpj) echo "Zend + tracing JIT" ;; pypy) echo "tracing JIT" ;;
                   js)   echo "interpreted" ;;       node)   echo "V8" ;;
                   zig)  echo "ReleaseFast" ;;       swift)  echo "swiftc -O" ;;
                   java) echo "HotSpot JIT" ;;       rhai)   echo "AST interpreter" ;;

@@ -33,13 +33,14 @@ cd "$BENCH_ROOT/interp"
 SCENARIOS=(binarytrees matmul dict method strops sortcb)
 STANDARD=(nbody spectralnorm fannkuch richards knucleotide)
 ALL=("${SCENARIOS[@]}" "${STANDARD[@]}")
-SC_LANGS=(py lua luajit luau luauc rhai js node bun fls flsj)
+SC_LANGS=(py pypy lua luajit luau luauc rhai js node bun fls flsj)
 
 # ── run ──────────────────────────────────────────────────────────────────────
 run_lang() {  # run_lang <bench> <lang>
     local b="$1" l="$2"
     case "$l" in
       py)     run_one "$b" py     "$PYTHON" "bench_${b}.py" ;;
+      pypy)   run_one "$b" pypy   "$PYPY" "bench_${b}.py" ;;
       lua)    run_one "$b" lua    "$LUA"    "bench_${b}.lua" ;;
       luajit) run_one "$b" luajit "$LUAJIT" "bench_${b}.lua" ;;
       luau)   run_one "$b" luau   "$LUAU" -O2 "bench_${b}.luau" ;;

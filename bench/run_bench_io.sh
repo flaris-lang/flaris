@@ -33,9 +33,9 @@ cd "$BENCH_ROOT/io"
 # nowhere. Wren reads a file whole or by byte count and writes strings, but has
 # no line reader. Squirrel reads blobs and writes only fixed-width numbers, so
 # it can read a file whole and nothing else. Everyone else does all three.
-READ_LANGS=(c rs go nim cs py mpy node js lua luajit php phpj rb rbj janet fls flsj)
-SLURP_LANGS=(c rs go nim cs py mpy node js lua luajit php phpj rb rbj janet wren nut fls flsj)
-WRITE_LANGS=(c rs go nim cs py mpy node js lua luajit php phpj rb rbj janet wren fls flsj)
+READ_LANGS=(c rs go nim cs py pypy mpy node js lua luajit php phpj rb rbj janet fls flsj)
+SLURP_LANGS=(c rs go nim cs py pypy mpy node js lua luajit php phpj rb rbj janet wren nut fls flsj)
+WRITE_LANGS=(c rs go nim cs py pypy mpy node js lua luajit php phpj rb rbj janet wren fls flsj)
 
 # ── input data ───────────────────────────────────────────────────────────────
 if [[ ! -f io_input.txt ]]; then
@@ -89,6 +89,7 @@ run_lang() {  # run_lang <bench> <lang>
       go)     f=$(bin_path "bench_${b}_go");  [[ -n "$f" ]] && run_one "$b" go  "$f" ;;
       nim)    f=$(bin_path "bench_${b}_nim"); [[ -n "$f" ]] && run_one "$b" nim "$f" ;;
       py)     run_one "$b" py     "$PYTHON" "bench_${b}.py" ;;
+      pypy)   run_one "$b" pypy   "$PYPY" "bench_${b}.py" ;;
       mpy)    run_one "$b" mpy    "$MICROPYTHON" -X heapsize=64M "bench_${b}_mpy.py" ;;
       janet)  run_one "$b" janet  "$JANET"    "bench_${b}.janet" ;;
       wren)   run_one "$b" wren   "$WREN"     "bench_${b}.wren" ;;
