@@ -1,6 +1,9 @@
 // =============================================================================
-// Router.fls - HTTP server router with middleware pipeline for Flaris.
+// Router.fls - HTTP server router with middleware pipeline - path params, method matching, path-safe static
+//   file serving, JWT/CORS/rate-limit helpers.
 // Version: 1.0
+// Category: web
+// Keywords: rest api web server middleware endpoint
 //
 // Exports:
 //   Router              - HTTP router (register routes, run server)
@@ -27,7 +30,7 @@
 //
 //   let api = app.Group("/api");
 //   api.Use(fn(req, next) {
-//       return (new JwtMiddleware("my-secret", ["/api/login"])).Handle(req, next);
+//       return (new JwtMiddleware(Os.GetEnv("JWT_SECRET"), ["/api/login"])).Handle(req, next);
 //   });
 //   api.Get("/users", fn(req) { return Response.Json([{ id: 1 }]); });
 //
@@ -35,6 +38,8 @@
 //
 // Router:
 //   new Router()
+//   Registration (Get ... Head, Use, Static, NotFound, OnAccess, and a
+//   RouteGroup's) returns the router or group, so calls chain.
 //   .Get(pattern, handler)      - register route; pattern can include :param segments
 //   .Post(pattern, handler)
 //   .Put(pattern, handler)
@@ -99,7 +104,8 @@
 //                not a copy
 //   peer:        client address as "ip:port"; identify a caller with this
 //                rather than a header, which the client controls
-//   secure:      true when the connection terminated TLS
+//   secure:      true when the client uses TLS: the server's own, or its
+//                tlsProxy option
 //
 // RouteGroup (returned by Group or Host):
 //   .Get / .Post / .Put / .Delete / .Patch(pattern, handler)
@@ -140,9 +146,13 @@
 //       - validates "Authorization: Bearer <token>"; adds req.jwt
 //       - verifies the signature *and* the claims: an expired (exp) or
 //         not-yet-valid (nbf) token is refused, not just a badly signed one
+//       - secret: HS256, at least 32 bytes; a shorter one throws here
 //       - skipPaths: array of exact paths that bypass auth
 //       - opts: { leeway: seconds of clock skew to tolerate,
-//                 requireExp: refuse a token that carries no expiry }
+//                 requireExp: refuse a token that carries no expiry,
+//                 aud, iss, typ: the audience, issuer and token type a token
+//                 must carry, as Jwt.ValidateClaims takes them - aud keeps a
+//                 token minted for another service with the same secret out }
 //   new RateLimitMiddleware(limit, windowSeconds, opts?)
 //       - sliding window, so a caller cannot spend its whole allowance at the
 //         end of one window and again at the start of the next
@@ -163,10 +173,12 @@
 //         another site sent it; no tokens or template changes needed
 //       - opts: { trustedOrigins, skip, tokens } - tokens adds req.csrfToken,
 //         checked from the "_csrf" form field or the X-CSRF-Token header
-//   JwtSign(payload, secret, expirySecs)  →  token string
+//   JwtSign(payload, secret, expirySecs)  →  token string, nil for a secret
+//       under 32 bytes
 // =============================================================================
 
-import { HttpServer } from library("HttpServer", "1.0");
+import { HttpServer, HttpStatus } from library("HttpServer", "1.0");
+import { HttpUtil } from library("HttpUtil", "1.0");
 
 // A stage declared `fn async` returns its fiber; wait for it so every caller -
 // the next middleware out, or the server - gets a finished response.
@@ -185,55 +197,15 @@ global _jwt = new Jwt();
 // header on every request. Cleared wholesale rather than evicted: it exists to
 // catch the small set of names real clients send, and a peer inventing new ones
 // must not grow it without bound.
-global _MIME = {
-            html: "text/html; charset=utf-8",
-            htm:  "text/html; charset=utf-8",
-            css:  "text/css; charset=utf-8",
-            js:   "text/javascript; charset=utf-8",
-            mjs:  "text/javascript; charset=utf-8",
-            json: "application/json; charset=utf-8",
-            xml:  "application/xml; charset=utf-8",
-            txt:  "text/plain; charset=utf-8",
-            md:   "text/markdown; charset=utf-8",
-            csv:  "text/csv; charset=utf-8",
-            svg:  "image/svg+xml",
-            png:  "image/png",
-            jpg:  "image/jpeg",
-            jpeg: "image/jpeg",
-            gif:  "image/gif",
-            webp: "image/webp",
-            ico:  "image/x-icon",
-            bmp:  "image/bmp",
-            woff: "font/woff",
-            woff2:"font/woff2",
-            ttf:  "font/ttf",
-            otf:  "font/otf",
-            eot:  "application/vnd.ms-fontobject",
-            pdf:  "application/pdf",
-            wasm: "application/wasm",
-            mp4:  "video/mp4",
-            webm: "video/webm",
-            mp3:  "audio/mpeg",
-            wav:  "audio/wav",
-            ogg:  "audio/ogg",
-            zip:  "application/zip",
-            gz:   "application/gzip"
-};
-
 global _canonMemo = {};
 global _canonMemoN:int = 0;
-
-// Held in variables: a string literal passed to a call is copied each time.
-global _ROUTE:string    = "route";
-global _K_CTYPE:string  = "content-type";
-global _DSLASH:string   = "//";
 
 // True when path is already what Router._normPath returns: rooted, no empty
 // segment, no trailing "/" unless it is "/", no NUL byte.
 fn _isNormal(p:string): bool {
     let n:int = len(p);
     return n > 0 && p[0] == '/' && (n == 1 || p[n - 1] != '/')
-        && !String.Contains(p, _DSLASH) && String.IndexOf(p, '\0') < 0;
+        && !String.Contains(p, "//") && String.IndexOf(p, '\0') < 0;
 }
 
 fn _canonName(k:string): string {
@@ -250,12 +222,12 @@ fn _canonName(k:string): string {
                 String.Substr(p, 1, String.Length(p) - 1);
         }
         canon = (j == 0) ? p : canon + "-" + p;
-        j += 1;
+        j++;
     }
 
     if (_canonMemoN >= 512) { _canonMemo = {}; _canonMemoN = 0; }
     _canonMemo[k] = canon;
-    _canonMemoN = _canonMemoN + 1;
+    _canonMemoN++;
     return canon;
 }
 
@@ -323,27 +295,33 @@ class RouteGroup
 
     fn Get(pattern:string, handler:fn) {
         _router._addGroupRoute("GET", _prefix + pattern, handler, _middleware, _host);
+        return this;
     }
 
     fn Post(pattern:string, handler:fn) {
         _router._addGroupRoute("POST", _prefix + pattern, handler, _middleware, _host);
+        return this;
     }
 
     fn Put(pattern:string, handler:fn) {
         _router._addGroupRoute("PUT", _prefix + pattern, handler, _middleware, _host);
+        return this;
     }
 
     fn Delete(pattern:string, handler:fn) {
         _router._addGroupRoute("DELETE", _prefix + pattern, handler, _middleware, _host);
+        return this;
     }
 
     fn Patch(pattern:string, handler:fn) {
         _router._addGroupRoute("PATCH", _prefix + pattern, handler, _middleware, _host);
+        return this;
     }
 
     // Register middleware scoped to this group only: fn(req, next) -> response
     fn Use(middleware:fn) {
         Array.Append(_middleware, { handler: middleware });
+        return this;
     }
 }
 
@@ -397,26 +375,32 @@ class Router
 
     fn Get(pattern:string, handler:fn) {
         _addRoute("GET", pattern, handler, []);
+        return this;
     }
 
     fn Post(pattern:string, handler:fn) {
         _addRoute("POST", pattern, handler, []);
+        return this;
     }
 
     fn Put(pattern:string, handler:fn) {
         _addRoute("PUT", pattern, handler, []);
+        return this;
     }
 
     fn Delete(pattern:string, handler:fn) {
         _addRoute("DELETE", pattern, handler, []);
+        return this;
     }
 
     fn Patch(pattern:string, handler:fn) {
         _addRoute("PATCH", pattern, handler, []);
+        return this;
     }
 
     fn Head(pattern:string, handler:fn) {
         _addRoute("HEAD", pattern, handler, []);
+        return this;
     }
 
     // Patterns are split once, at registration, so matching a request never
@@ -430,7 +414,7 @@ class Router
         let i:int = 0;
         while (i < len(raw)) {
             let sg:string = raw[i];
-            i += 1;
+            i++;
             if (String.Length(sg) == 0) { continue; }
             if (sg == "*") { catchAll = true; dynamic = true; continue; }
             if (String.CharAt(sg, 0) == ':') { dynamic = true; }
@@ -539,13 +523,15 @@ class Router
         Array.Append(_middleware, { handler: middleware });
         // Routes cache their combined chain; a middleware registered after the
         // routes were declared still has to apply to them.
-        _gen = _gen + 1;
+        _gen++;
+        return this;
     }
 
     // ---- custom 404 handler ----
 
     fn NotFound(handler:fn) {
         _notFound = handler;
+        return this;
     }
 
     // fn(entry) once per completed request. Pair it with
@@ -562,19 +548,19 @@ class Router
         let i:int = 0;
         while (i < len(_middleware)) {
             Array.Append(combined, _middleware[i]);
-            i += 1;
+            i++;
         }
         i = 0;
         while (i < len(routeMiddleware)) {
             Array.Append(combined, routeMiddleware[i]);
-            i += 1;
+            i++;
         }
         return combined;
     }
 
     // The parsed header map holds lowercased names.
     fn _formOf(req): object {
-        let ct = req.headers[_K_CTYPE];
+        let ct = req.headers["content-type"];
         if (ct == nil || !String.Contains(String.ToLower(ct), "application/x-www-form-urlencoded")) {
             return {};
         }
@@ -598,7 +584,7 @@ class Router
             let k:string = keys[i];
             let c:string = _canonMemo[k] ?? _canonName(k);
             if (c != k) { h[c] = h[k]; }
-            i += 1;
+            i++;
         }
         return h;
     }
@@ -611,7 +597,7 @@ class Router
         let i:int = 0;
         while (i < len(raw)) {
             if (String.Length(raw[i]) > 0) { Array.Append(out, raw[i]); }
-            i += 1;
+            i++;
         }
         return out;
     }
@@ -624,15 +610,15 @@ class Router
         var k   = 0;
         var p   = 0;
         while (p < n) {
-            while (p < n && path[p] == '/') { p += 1; }
+            while (p < n && path[p] == '/') { p++; }
             if (p >= n) { break; }
             out[k] = '/';
-            k += 1;
+            k++;
             while (p < n && path[p] != '/') {
                 if (Char.Code(path[p]) == 0) { return ""; }
                 out[k] = path[p];
-                k += 1;
-                p += 1;
+                k++;
+                p++;
             }
         }
         if (k == 0) {
@@ -712,7 +698,7 @@ class Router
             } else if (ps != segs[i]) {
                 return false;
             }
-            i += 1;
+            i++;
         }
         if (req == nil) { return true; }
 
@@ -723,7 +709,7 @@ class Router
             while (j < len(segs)) {
                 if (String.Length(rest) > 0) { rest = rest + "/"; }
                 rest = rest + segs[j];
-                j += 1;
+                j++;
             }
             params["*"] = rest;
         }
@@ -745,7 +731,7 @@ class Router
     // Run `chain` and then `terminal` for req. `res`, when the server passed
     // one, gets the route phase closed here for its Server-Timing header.
     fn _run(chain:array, terminal, req, res) {
-        if (res != nil) { res.Mark(_ROUTE); }
+        if (res != nil) { res.Mark("route"); }
         // With no middleware there is nothing for a pipeline to sequence.
         if (len(chain) == 0) {
             let r = terminal(req);
@@ -795,7 +781,7 @@ class Router
                     && _hostMatches(hr.host, host) && this._matchRoute(hr, segs, target)) {
                     return hr;
                 }
-                hi += 1;
+                hi++;
             }
         }
 
@@ -817,7 +803,7 @@ class Router
                     && this._matchRoute(route, segs, target)) {
                     return route;
                 }
-                i += 1;
+                i++;
             }
         }
         return nil;
@@ -925,7 +911,7 @@ class Router
                 // Parsed only when the request carries them, so an API call
                 // with neither pays nothing.
                 cookies: (req.headers.cookie == nil) ? {} : req.Cookies(),
-                form:    (req.headers[_K_CTYPE] == nil) ? {} : this._formOf(req),
+                form:    (req.headers["content-type"] == nil) ? {} : this._formOf(req),
                 // The client address, which middleware needs to identify a peer
                 // - a rate limiter keying on a header alone is keying on
                 // something the client controls.
@@ -1036,7 +1022,7 @@ class Response
         return {
             status:  s,
             body:    text,
-            headers: { "Content-Type": "text/plain" }
+            headers: { "Content-Type": "text/plain; charset=utf-8" }
         };
     }
 
@@ -1045,7 +1031,7 @@ class Response
         return {
             status:  s,
             body:    html,
-            headers: { "Content-Type": "text/html" }
+            headers: { "Content-Type": "text/html; charset=utf-8" }
         };
     }
 
@@ -1164,18 +1150,21 @@ class _StaticHandler
             }
         }
 
-        // One stat answers exists / is-a-directory / is-a-symlink for the last
-        // segment; _crossesLink stats only the segments before it.
-        var st = File.Stat(path);
-        if (!_followSymlinks && len(safe) > 0
-            && ((st != nil && st.IsSymlink) || _crossesLink(rootAbs, safe))) {
-            return Response.Error(404, "Not Found");
-        }
-
         // A directory request (including the mount root) serves the index file.
+        var st = File.Stat(path);
+        var served:string = safe;
         if (st != nil && st.IsDir) {
             path = path + "/" + _index;
+            served = (len(safe) > 0) ? safe + "/" + _index : _index;
             st = File.Stat(path);
+        }
+
+        // Checked on the file served, the index included. One stat answers
+        // exists / is-a-file / is-a-symlink for the last segment; _crossesLink
+        // stats only the segments before it.
+        if (!_followSymlinks
+            && ((st != nil && st.IsSymlink) || _crossesLink(rootAbs, served))) {
+            return Response.Error(404, "Not Found");
         }
         if (st != nil && st.IsFile) {
             return this._fileResponse(path);
@@ -1194,7 +1183,7 @@ class _StaticHandler
     // zero-copy send - none of which is possible once the body has already been
     // read into a block here.
     fn _fileResponse(path:string) {
-        let headers = { "Content-Type": _StaticHandler._mimeFor(path) };
+        let headers = { "Content-Type": HttpStatus.MimeFor(path) };
         if (_cache != nil) headers["Cache-Control"] = _cache;
         return { status: 200, file: path, headers: headers };
     }
@@ -1206,7 +1195,7 @@ class _StaticHandler
         if (!File.Exists(path) || Directory.Exists(path)) {
             return Response.Error(404, "Not Found");
         }
-        let ct = (contentType == nil) ? _StaticHandler._mimeFor(path) : contentType;
+        let ct = (contentType == nil) ? HttpStatus.MimeFor(path) : contentType;
         return { status: 200, file: path, headers: { "Content-Type": ct } };
     }
 
@@ -1221,24 +1210,11 @@ class _StaticHandler
         var i:int = 0;
         while (i < len(parts)) {
             if (parts[i] == "..") return nil;          // path-traversal attempt
-            i = i + 1;
+            i++;
         }
         return rel;
     }
 
-    // Map a file extension to a MIME type (defaults to octet-stream).
-    // The table lives at module scope: built as a literal inside this function
-    // it was a fresh 30-key object allocated on every single file served.
-    fn static _mimeFor(path:string): string {
-        let parts = String.Split(path, ".");
-        let n:int = len(parts);
-        if (n < 2) return "application/octet-stream";
-        let ext = String.ToLower(parts[n - 1]);
-        if (String.Contains(ext, "/")) return "application/octet-stream";
-
-        if (Object.HasKey(_MIME, ext)) return _MIME[ext];
-        return "application/octet-stream";
-    }
 }
 
 // =============================================================================
@@ -1375,62 +1351,49 @@ class CorsMiddleware
 //   app.Use(fn(req, next) { return sec.Handle(req, next); });
 //
 // Options (defaults in brackets):
-//   contentTypeOptions  [true]           X-Content-Type-Options: nosniff
 //   frameOptions        ["DENY"]         X-Frame-Options; nil to omit
 //   referrerPolicy      ["no-referrer"]  Referrer-Policy; nil to omit
 //   crossOriginOpener   ["same-origin"]  Cross-Origin-Opener-Policy; nil to omit
+//   crossOriginResource ["same-origin"]  Cross-Origin-Resource-Policy; nil to omit,
+//                                        "cross-origin" for files other sites embed
+//   crossOriginEmbedder [nil]            Cross-Origin-Embedder-Policy
 //   csp                 [nil]            Content-Security-Policy
 //   permissionsPolicy   [nil]            Permissions-Policy
-//   hsts                [nil]            Strict-Transport-Security; true for a
-//                                        year, or { maxAge, includeSubDomains,
-//                                        preload }
 //
-// Two defaults are deliberately off. A Content-Security-Policy cannot be
-// guessed for someone else's application - a wrong one silently breaks the page
-// - and HSTS is remembered by the browser, so switching it on before TLS is
-// actually working everywhere locks your own users out for maxAge seconds. Both
-// are one option away.
+// A Content-Security-Policy and a Cross-Origin-Embedder-Policy are off by
+// default: neither can be guessed for someone else's application, and a wrong
+// one silently breaks the page.
 //
-// A header the handler already set is never overwritten.
+// A header the handler already set is never overwritten. HttpServer sends
+// X-Content-Type-Options: nosniff on every response, and Strict-Transport-
+// Security with its hsts option - app.Listen(443, { tls: ..., hsts: true }) -
+// so both reach its own error responses too, which no middleware sees.
 // =============================================================================
 
 class SecurityHeadersMiddleware
 {
-    let _nosniff:bool = true;
     let _frame        = "DENY";
     let _referrer     = "no-referrer";
     let _coop         = "same-origin";
+    let _corp         = "same-origin";
+    let _coep         = nil;
     let _csp          = nil;
     let _permissions  = nil;
-    let _hsts         = nil;
 
     fn Constructor(options?) {
         let o = options ?? nil;
         if (o != nil) {
-            if (Object.HasKey(o, "contentTypeOptions")) _nosniff     = o.contentTypeOptions;
             if (Object.HasKey(o, "frameOptions"))       _frame       = o.frameOptions;
             if (Object.HasKey(o, "referrerPolicy"))     _referrer    = o.referrerPolicy;
             if (Object.HasKey(o, "crossOriginOpener"))  _coop        = o.crossOriginOpener;
+            if (Object.HasKey(o, "crossOriginResource")) _corp       = o.crossOriginResource;
+            if (Object.HasKey(o, "crossOriginEmbedder")) _coep       = o.crossOriginEmbedder;
             if (Object.HasKey(o, "csp"))                _csp         = o.csp;
             if (Object.HasKey(o, "permissionsPolicy"))  _permissions = o.permissionsPolicy;
-            if (Object.HasKey(o, "hsts"))               _hsts        = SecurityHeadersMiddleware._hstsValue(o.hsts);
+            if (Object.HasKey(o, "hsts")) {
+                throw(Exception.InvalidArguments, "SecurityHeadersMiddleware: hsts is an option of HttpServer: app.Listen(port, { hsts: ... })");
+            }
         }
-    }
-
-    fn static _hstsValue(h) {
-        if (h == nil || h == false) { return nil; }
-        let maxAge = 31536000;
-        let sub    = false;
-        let pre    = false;
-        if (h != true) {
-            if (Object.HasKey(h, "maxAge"))            maxAge = h.maxAge;
-            if (Object.HasKey(h, "includeSubDomains")) sub    = h.includeSubDomains;
-            if (Object.HasKey(h, "preload"))           pre    = h.preload;
-        }
-        let v = "max-age=" + str(maxAge);
-        if (sub) { v = v + "; includeSubDomains"; }
-        if (pre) { v = v + "; preload"; }
-        return v;
     }
 
     fn _set(h, name:string, value) {
@@ -1443,19 +1406,13 @@ class SecurityHeadersMiddleware
         if (resp.headers == nil) resp["headers"] = {};
         let h = resp.headers;
 
-        if (_nosniff) { this._set(h, "X-Content-Type-Options", "nosniff"); }
         this._set(h, "X-Frame-Options",             _frame);
         this._set(h, "Referrer-Policy",             _referrer);
         this._set(h, "Cross-Origin-Opener-Policy",  _coop);
+        this._set(h, "Cross-Origin-Resource-Policy", _corp);
+        this._set(h, "Cross-Origin-Embedder-Policy", _coep);
         this._set(h, "Content-Security-Policy",     _csp);
         this._set(h, "Permissions-Policy",          _permissions);
-
-        // HSTS means something only over TLS, and the browser remembers it -
-        // sending it from a plaintext listener would pin clients to a scheme
-        // this deployment may not actually serve.
-        if (_hsts != nil && req.secure == true) {
-            this._set(h, "Strict-Transport-Security", _hsts);
-        }
         return resp;
     }
 }
@@ -1480,7 +1437,7 @@ class JwtMiddleware
     let _cacheSize:int    = 0;
     let _cacheCount:int   = 0;
 
-    // options: { leeway:int, requireExp:bool, cacheSize:int }
+    // options: { leeway:int, requireExp:bool, aud, iss, typ, cacheSize:int }
     //
     // cacheSize keeps that many verified tokens so a repeat request skips the
     // base64 and JSON work of a verify (about 6 ms on a 650 MHz router). A hit
@@ -1488,6 +1445,10 @@ class JwtMiddleware
     // which is sound because the same bytes and secret verify the same way
     // every time. Default 0: verify every request.
     fn Constructor(secret:string, skipPaths, options?) {
+        // A secret Jwt refuses would answer 401 to every request: say so at start-up.
+        if (_jwt.EncodeHS256({}, secret) == nil) {
+            throw(1, "JwtMiddleware: the secret must be at least 32 bytes (RFC 7518 3.2)");
+        }
         _secret    = secret;
         _skipPaths = (skipPaths == nil) ? [] : skipPaths;
 
@@ -1499,7 +1460,10 @@ class JwtMiddleware
         // further and refuses a token with no expiry at all.
         _claimOpts = {
             leeway:     (o != nil && Object.HasKey(o, "leeway"))     ? o.leeway     : 0,
-            requireExp: (o != nil && Object.HasKey(o, "requireExp")) ? o.requireExp : false
+            requireExp: (o != nil && Object.HasKey(o, "requireExp")) ? o.requireExp : false,
+            aud:        (o != nil) ? Object.TryGet(o, "aud", nil) : nil,
+            iss:        (o != nil) ? Object.TryGet(o, "iss", nil) : nil,
+            typ:        (o != nil) ? Object.TryGet(o, "typ", nil) : nil
         };
     }
 
@@ -1528,7 +1492,7 @@ class JwtMiddleware
                     return next(req);
                 }
                 Object.Delete(_cache, token);
-                _cacheCount = _cacheCount - 1;
+                _cacheCount--;
             }
         }
 
@@ -1549,7 +1513,7 @@ class JwtMiddleware
             // refill costs one verify each.
             if (_cacheCount >= _cacheSize) { _cache = {}; _cacheCount = 0; }
             _cache[token] = { payload: decoded.payload, exp: Object.TryGet(decoded.payload, "exp", nil) };
-            _cacheCount = _cacheCount + 1;
+            _cacheCount++;
         }
 
         req.jwt = decoded.payload;
@@ -1623,7 +1587,7 @@ fn _crossesLink(root:string, rel:string): bool {
     let i:int = 0;
     while (i < len(segs) - 1) {
         let sg = segs[i];
-        i += 1;
+        i++;
         if (String.Length(sg) > 0) {
             cur = cur + "/" + sg;
             let st = File.Stat(cur);
@@ -1741,8 +1705,8 @@ class RateLimitMiddleware
         while (i < len(keys)) {
             let k = keys[i];
             let b = _buckets[k];
-            if ((now - b.start) < (2 * _windowMs)) { kept[k] = b; n = n + 1; }
-            i += 1;
+            if ((now - b.start) < (2 * _windowMs)) { kept[k] = b; n++; }
+            i++;
         }
         // Still over the cap after sweeping: the live set itself is the problem,
         // so start clean rather than grow without bound.
@@ -1777,7 +1741,7 @@ class RateLimitMiddleware
             if (_nKeys >= _maxKeys) { this._sweep(now); }
             b = { start: now, cur: 0, prev: 0 };
             _buckets[key] = b;
-            _nKeys = _nKeys + 1;
+            _nKeys++;
         } else {
             this._advance(b, now);
         }
@@ -1809,7 +1773,7 @@ class RateLimitMiddleware
             };
         }
 
-        b.cur = b.cur + 1;
+        b.cur++;
 
         let resp = next(req);
         if (_emit && resp != nil) {
@@ -1843,39 +1807,75 @@ class RateLimitMiddleware
 // req.session is a plain object of JSON values. It travels in a cookie
 // encrypted and authenticated with XChaCha20-Poly1305 under a key derived
 // from the secret, so the client can neither read nor alter it and the server
-// keeps no state: sessions survive a restart and work across every instance
-// that shares the secret. A handler changes req.session in place. The cookie
+// keeps no session data: sessions survive a restart and work across every
+// instance that shares the secret. A handler changes req.session in place. The cookie
 // is written again only when the session changed, or once a quarter of maxAge
-// has passed since it was sealed, which keeps an active session alive.
+// has passed since it was sealed, which keeps an active session alive - up to
+// lifetime seconds after it began, when it ends however active it is.
 // Setting req.session to nil, or emptying it, ends the session and clears
-// the cookie.
+// the cookie. Ending it also records its id until no copy of its cookie could
+// still be valid, and a cookie with an ended id is refused, so a copy taken
+// before a logout no longer logs in. The ids are kept in this process, the
+// newest 100000; instances behind one secret, or a server that restarts, share
+// them through opts.revocations.
 //
 // secret: 32 characters or more - Util.BinToHex(Crypto.RandomBytes(32)) makes
 // one. An array of them rotates keys: the first seals, every one opens, so a
 // new secret can go first while cookies sealed under the old one are read
 // until they are rewritten.
-// opts: cookie (its name, default "session"), maxAge (seconds, default
-//       86400), path ("/"), domain, sameSite ("Lax"), clock (fn() -> Unix
-//       seconds; for tests). The cookie is always HttpOnly, and Secure
-//       whenever the request came over TLS.
+// opts: cookie (its name), maxAge (seconds idle, default 86400), lifetime
+//       (seconds from the session's start, default 604800: a week), path ("/"),
+//       domain, sameSite ("Lax"), clock (fn() -> Unix seconds; for tests),
+//       revocations (an object with Add(id, until) and Has(id) -> bool, such
+//       as one over Redis, to keep the ended ids in instead of this process;
+//       until is the Unix second after which an id need not be kept).
+//       The cookie is always HttpOnly, and Secure whenever the client uses
+//       TLS (HttpServer's tlsProxy option counts). Its name, unless given, is
+//       then "__Host-session" - the browser keeps it to this host and path
+//       "/" - or "__Secure-session" with a domain or another path; over plain
+//       HTTP it is "session".
 //
 // A sealed session must fit in a cookie: past about 2.9 KB of JSON the
 // request fails with a 500 rather than send a cookie browsers would drop -
-// keep ids in the session and what they name on the server. A copy of the
-// cookie taken before a logout stays valid until it expires: the price of
-// keeping no state, bounded by maxAge.
+// keep ids in the session and what they name on the server.
 // =============================================================================
 
 const _SESSION_COOKIE_MAX = 4000;
+const _SESSION_ENDED_MAX = 100000;  // ended-session ids kept in memory; past that the oldest are forgotten
+
+// The ended sessions a SessionMiddleware keeps when no revocations store is
+// given: in this process, the newest _SESSION_ENDED_MAX of them.
+class _EndedSessions
+{
+    let _until = {};         // id -> the Unix second after which no cookie with it is valid
+    let _order:array = [];   // the ids in the order they ended
+    let _head:int = 0;       // _order[_head] is the oldest kept
+
+    fn Add(id: string, until: int) {
+        if (!Object.HasKey(_until, id)) { Array.Append(_order, id); }
+        _until[id] = until;
+        let now = Time.Now();
+        while (_head < len(_order)
+               && (len(_order) - _head > _SESSION_ENDED_MAX || Object.TryGet(_until, _order[_head], 0) <= now)) {
+            Object.Delete(_until, _order[_head]);
+            _head++;
+        }
+        if (_head > 1024 && _head * 2 > len(_order)) { _order = Array.Slice(_order, _head); _head = 0; }
+    }
+
+    fn Has(id: string): bool { return Object.HasKey(_until, id); }
+}
 
 class SessionMiddleware
 {
     let _keys            = nil;
-    let _cookie:string   = "session";
+    let _cookie          = nil;     // the name opts gave, or nil for the default _nameFor picks
     let _maxAge:int      = 86400;
+    let _lifetime:int    = 604800;  // seconds a session lives from its start, however active
     let _opts            = nil;
     let _clear           = nil;
     let _clock           = nil;
+    let _ended           = nil;     // Add(id, until) / Has(id): the sessions ended so far
 
     fn Constructor(secret, options?) {
         let list = Type.IsArray(secret) ? secret : [secret];
@@ -1888,21 +1888,33 @@ class SessionMiddleware
         }
         if (len(_keys) == 0) { throw(Exception.InvalidArguments, "SessionMiddleware: a secret is required"); }
         let o = options ?? {};
-        _cookie = Object.TryGet(o, "cookie", "session");
+        _cookie = Object.TryGet(o, "cookie", nil);
         _maxAge = Object.TryGet(o, "maxAge", 86400);
         if (!Type.IsInt(_maxAge) || _maxAge < 1) { throw(Exception.InvalidArguments, "SessionMiddleware: maxAge must be a positive number of seconds"); }
+        _lifetime = Object.TryGet(o, "lifetime", 604800);
+        if (!Type.IsInt(_lifetime) || _lifetime < 1) { throw(Exception.InvalidArguments, "SessionMiddleware: lifetime must be a positive number of seconds"); }
         _clear = { path: Object.TryGet(o, "path", "/") };
         let domain = Object.TryGet(o, "domain", nil);
         if (domain != nil) { _clear.domain = domain; }
         _opts = { maxAge: _maxAge, path: _clear.path, httpOnly: true, sameSite: Object.TryGet(o, "sameSite", "Lax") };
         if (domain != nil) { _opts.domain = domain; }
         _clock = Object.TryGet(o, "clock", nil);
+        _ended = Object.TryGet(o, "revocations", nil) ?? new _EndedSessions();
     }
 
     fn _now(): int { return (_clock != nil) ? _clock() : Time.Now(); }
 
-    // What a cookie carries - { d: data, t: sealed at } - or nil when it is
-    // absent, forged, sealed under an unknown key or expired.
+    // A name prefixed __Host- or __Secure- is one only a Secure cookie can take, so a page served over plain
+    // HTTP cannot plant or overwrite it (RFC 6265bis 4.1.3).
+    fn _nameFor(req): string {
+        if (_cookie != nil) { return _cookie; }
+        if (req.secure != true) { return "session"; }
+        return (_clear.path == "/" && !Object.HasKey(_clear, "domain")) ? "__Host-session" : "__Secure-session";
+    }
+
+    // What a cookie carries - { d: data, t: sealed at, s: started at, i: id } -
+    // or nil when it is absent, forged, sealed under an unknown key, idle past
+    // maxAge, older than lifetime or ended.
     fn _open(value) {
         if (value == nil || !Type.IsString(value) || value == "" || len(value) > _SESSION_COOKIE_MAX) { return nil; }
         let sealed = Util.Base64DecodeBlock(value);
@@ -1914,16 +1926,19 @@ class SessionMiddleware
             if (s == nil || !Type.IsObject(s)) { return nil; }
             let d = Object.TryGet(s, "d", nil);
             let t = Object.TryGet(s, "t", nil);
-            if (!Type.IsObject(d) || !Type.IsInt(t)) { return nil; }
+            let start = Object.TryGet(s, "s", nil);
+            let id = Object.TryGet(s, "i", nil);
+            if (!Type.IsObject(d) || !Type.IsInt(t) || !Type.IsInt(start) || !Type.IsString(id)) { return nil; }
             let now = this._now();
-            if (now >= t + _maxAge || t > now + 60) { return nil; }
-            return s;
+            if (now >= t + _maxAge || t > now + 60 || now >= start + _lifetime) { return nil; }
+            return _ended.Has(id) ? nil : s;
         }
         return nil;
     }
 
     fn Handle(req, next) {
-        let raw = Object.TryGet(req.cookies ?? {}, _cookie, nil);
+        let name = this._nameFor(req);
+        let raw = Object.TryGet(req.cookies ?? {}, name, nil);
         let s = this._open(raw);
         let before = (s == nil) ? "{}" : Json.Stringify(s.d);
         req.session = (s == nil) ? {} : s.d;
@@ -1934,18 +1949,23 @@ class SessionMiddleware
         if (after != nil && !Type.IsObject(after)) {
             throw(Exception.InvalidState, "SessionMiddleware: req.session must be an object or nil");
         }
+        let now = this._now();
         if (json == "{}") {                                     // nothing to keep
-            if (raw != nil) { Response.ClearCookie(resp, _cookie, _clear); }
+            // A copy sealed before now is idle past maxAge by now + maxAge.
+            if (s != nil) { _ended.Add(s.i, (now + _maxAge < s.s + _lifetime) ? now + _maxAge : s.s + _lifetime); }
+            if (raw != nil) { Response.ClearCookie(resp, name, _clear); }
             return resp;
         }
-        let now = this._now();
         if (s != nil && json == before && now - s.t < _maxAge / 4) { return resp; }
-        let value = Util.Base64UrlEncode(Envelope.Seal("{\"d\":" + json + ",\"t\":" + str(now) + "}", _keys[0]));
+        let start = (s == nil) ? now : s.s;
+        let id = (s == nil) ? Util.BinToHex(Crypto.RandomBytes(16)) : s.i;
+        let value = Util.Base64UrlEncode(Envelope.Seal("{\"d\":" + json + ",\"t\":" + str(now) + ",\"s\":" + str(start)
+                                                       + ",\"i\":\"" + id + "\"}", _keys[0]));
         if (len(value) > _SESSION_COOKIE_MAX) {
             throw(Exception.InvalidState, "SessionMiddleware: the sealed session is " + str(len(value))
                   + " bytes, more than a cookie holds");
         }
-        return Response.WithCookie(resp, _cookie, value, _opts);
+        return Response.WithCookie(resp, name, value, _opts);
     }
 }
 
@@ -1956,15 +1976,11 @@ class SessionMiddleware
 //   let csrf = new CsrfMiddleware();
 //   app.Use(fn(req, next) { return csrf.Handle(req, next); });
 //
-// Every method but GET, HEAD and OPTIONS is checked as Go's net/http
-// CrossOriginProtection checks it, from headers a browser sets and a page
-// cannot forge:
-//   - Sec-Fetch-Site, sent by every current browser, must be "same-origin",
-//     or "none" (typed into the address bar, opened from a bookmark)
-//   - without it, an Origin header must name this host, port included
-//   - with neither, the request came from no web page - curl, a server, an
-//     app - and passes: nothing a third-party page did is behind it
-// A refused request gets 403 and never reaches the handler. Safe methods are
+// Every method but GET, HEAD and OPTIONS is checked by HttpUtil.CrossSite, as
+// Go's net/http CrossOriginProtection checks it: Sec-Fetch-Site must be
+// "same-origin" or "none", else an Origin must name this host, and a request
+// with neither came from no web page and passes. A refused request gets 403
+// and never reaches the handler. Safe methods are
 // never refused, so they must not change anything. Behind a proxy the Host
 // it forwards must be the one the browser used.
 //
@@ -1987,28 +2003,9 @@ class CsrfMiddleware
 
     fn Constructor(options?) {
         let o = options ?? {};
-        _trusted = {};
-        foreach (t in Object.TryGet(o, "trustedOrigins", nil) ?? []) { _trusted[String.ToLower(t)] = true; }
+        _trusted = Object.TryGet(o, "trustedOrigins", nil) ?? [];
         _skip = Object.TryGet(o, "skip", nil);
         _tokens = Object.TryGet(o, "tokens", false) == true;
-    }
-
-    // "" when the request may have come from this site, else why not.
-    fn _crossSite(req): string {
-        let h = req.headers ?? {};
-        let origin = Object.TryGet(h, "origin", nil);
-        let trusted = origin != nil && Object.TryGet(_trusted, String.ToLower(str(origin)), false) == true;
-        let site = Object.TryGet(h, "sec-fetch-site", nil);
-        if (site != nil && site != "") {
-            if (site == "same-origin" || site == "none" || trusted) { return ""; }
-            return "a " + str(site) + " request";
-        }
-        if (origin == nil || origin == "" || trusted) { return ""; }
-        let o = String.ToLower(str(origin));
-        let at = String.IndexOf(o, "://");
-        let host = Object.TryGet(h, "host", nil);
-        if (at > 0 && host != nil && String.Substr(o, at + 3) == String.ToLower(str(host))) { return ""; }
-        return "origin " + str(origin) + " is not this host";
     }
 
     fn Handle(req, next) {
@@ -2025,7 +2022,7 @@ class CsrfMiddleware
             req.csrfToken = token;
         }
         if (m == "GET" || m == "HEAD" || m == "OPTIONS" || (_skip != nil && _skip(req))) { return next(req); }
-        let why = this._crossSite(req);
+        let why = HttpUtil.CrossSite(req.headers, _trusted);
         if (why != "") { return Response.Error(403, "Cross-site request refused: " + why); }
         if (_tokens) {
             let sent = Object.TryGet(req.form ?? {}, "_csrf", nil) ?? Object.TryGet(req.headers ?? {}, "x-csrf-token", nil);

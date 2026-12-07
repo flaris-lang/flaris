@@ -101,7 +101,7 @@ static FfiObject make_block_copy(const void *data, int len) {
 // Frees cells that were built but never handed to the VM.
 static void free_cells(FfiObject *cells, size_t n) {
     for (size_t i = 0; i < n; i++) {
-        if (cells[i].type == FFIVAL_STRING) free(cells[i].string.data);
+        if (cells[i].type == FFIVAL_STRING) free((void *)cells[i].string.data);
         else if (cells[i].type == FFIVAL_BLOCK) free(cells[i].block.memory);
     }
     free(cells);

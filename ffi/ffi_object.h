@@ -110,7 +110,7 @@ struct FfiObject
 
         struct
         {
-            char *data;
+            const char *data;
             uint32_t length;
         } string;
 
@@ -165,7 +165,7 @@ struct FfiObject
 
 struct FfiKV
 {
-    char *key;
+    const char *key;
     FfiObject value; // embedded by value, not a pointer
 };
 

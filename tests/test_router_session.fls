@@ -9,6 +9,7 @@
 import { Router, Response, SessionMiddleware, CsrfMiddleware } from library("Router", "1.0");
 import { Http, CookieJar } from library("Http", "1.0");
 import { Util } from library("Util", "1.0");
+import { Envelope } from library("CryptoKit", "1.0");
 
 global passed = 0;
 global failed = 0;
@@ -21,8 +22,8 @@ const SECRET = "0123456789abcdef0123456789abcdef";
 const OTHER = "fedcba9876543210fedcba9876543210";
 
 fn check(cond, label: string) {
-    if (cond) { passed += 1; }
-    else { failed += 1; Console.WriteLine("FAIL: " + label); }
+    if (cond) { passed++; }
+    else { failed++; Console.WriteLine("FAIL: " + label); }
 }
 
 fn raises(f, code: int, label: string) {
@@ -47,6 +48,7 @@ fn testSessions() {
     raises(fn() { new SessionMiddleware("too short"); }, Exception.InvalidArguments, "a short secret is refused");
     raises(fn() { new SessionMiddleware([SECRET, "short"]); }, Exception.InvalidArguments, "every secret of a rotation is checked");
     raises(fn() { new SessionMiddleware(SECRET, { maxAge: 0 }); }, Exception.InvalidArguments, "maxAge must be positive");
+    raises(fn() { new SessionMiddleware(SECRET, { lifetime: 0 }); }, Exception.InvalidArguments, "lifetime must be positive");
 
     let mw = new SessionMiddleware(SECRET, { maxAge: 3600, clock: fn() { return _t; } });
     let login = fn(req) { req.session.user = "ada"; req.session.roles = ["admin"]; return Response.Text("ok"); };
@@ -92,10 +94,52 @@ fn testSessions() {
     check(len(_seen) == 0, "an expired cookie gives an empty session");
     _t -= 4600;
 
+    // However active, a session ends lifetime seconds after it began.
+    let short = new SessionMiddleware(SECRET, { maxAge: 3600, lifetime: 7200, clock: fn() { return _t; } });
+    var cur = cookieOf(short.Handle(request("POST", nil, nil), login), "session").value;
+    let t0 = _t;
+    while (_t < t0 + 6000) {
+        _t += 2000;
+        cur = cookieOf(short.Handle(request("GET", { session: cur }, nil), look), "session").value;
+    }
+    check(_seen.user == "ada", "a session used every 2000 s stays open, resealed each time");
+    _t = t0 + 7300;
+    short.Handle(request("GET", { session: cur }, nil), look);
+    check(len(_seen) == 0, "and ends lifetime seconds after it began");
+    _t = t0;
+    let key = Crypto.HmacSha256(SECRET, "flaris router session v1", true);
+    let noStart = Util.Base64UrlEncode(Envelope.Seal("{\"d\":{\"user\":\"ada\"},\"t\":" + str(_t) + "}", key));
+    mw.Handle(request("GET", { session: noStart }, nil), look);
+    check(len(_seen) == 0, "a cookie without its start time is not read");
+    let noId = Util.Base64UrlEncode(Envelope.Seal("{\"d\":{\"user\":\"ada\"},\"t\":" + str(_t) + ",\"s\":" + str(_t) + "}", key));
+    mw.Handle(request("GET", { session: noId }, nil), look);
+    check(len(_seen) == 0, "a cookie without its id is not read");
+
+    let live = cookieOf(mw.Handle(request("POST", nil, nil), login), "session").value;
     let r6 = mw.Handle(request("POST", { session: c1.value }, nil), fn(req) { req.session = nil; return Response.Text("bye"); });
     check(Object.TryGet(cookieOf(r6, "session") ?? {}, "clear", false) == true, "req.session = nil clears the cookie");
-    let r7 = mw.Handle(request("POST", { session: c1.value }, nil), fn(req) { req.session = {}; return Response.Text("bye"); });
+    mw.Handle(request("GET", { session: c1.value }, nil), look);
+    check(len(_seen) == 0, "after a logout a copy of the cookie taken before it is refused");
+    mw.Handle(request("GET", { session: live }, nil), look);
+    check(_seen.user == "ada", "and another session lives on");
+    let c7 = cookieOf(mw.Handle(request("POST", nil, nil), login), "session").value;
+    let r7 = mw.Handle(request("POST", { session: c7 }, nil), fn(req) { req.session = {}; return Response.Text("bye"); });
     check(Object.TryGet(cookieOf(r7, "session") ?? {}, "clear", false) == true, "an emptied session clears the cookie too");
+    mw.Handle(request("GET", { session: c7 }, nil), look);
+    check(len(_seen) == 0, "and ends it as a logout does");
+
+    // A store the app gives keeps the ended ids, so every instance sharing it refuses them.
+    let ended = [];
+    let untils = [];
+    let store = { Add: fn(id, until) { Array.Append(ended, id); Array.Append(untils, until); },
+                  Has: fn(id) { return Array.Contains(ended, id); } };
+    let one = new SessionMiddleware(SECRET, { maxAge: 3600, clock: fn() { return _t; }, revocations: store });
+    let two = new SessionMiddleware(SECRET, { maxAge: 3600, clock: fn() { return _t; }, revocations: store });
+    let cs = cookieOf(one.Handle(request("POST", nil, nil), login), "session").value;
+    one.Handle(request("POST", { session: cs }, nil), fn(req) { req.session = nil; return Response.Text("bye"); });
+    check(len(ended) == 1 && untils[0] == _t + 3600, "a logout hands the store the id, kept for maxAge");
+    two.Handle(request("GET", { session: cs }, nil), look);
+    check(len(_seen) == 0, "and another instance with that store refuses the cookie");
     let r8 = mw.Handle(request("GET", nil, nil), look);
     check(cookieOf(r8, "session") == nil, "no session, no cookie");
 
@@ -107,12 +151,23 @@ fn testSessions() {
     let r9 = named.Handle(request("POST", nil, nil), login);
     let c9 = cookieOf(r9, "sid");
     check(c9 != nil && c9.opts.domain == "example.com" && c9.opts.path == "/app" && c9.opts.sameSite == "Strict", "cookie options are passed on");
+
+    // Over TLS the default name has a prefix only a Secure cookie can take.
+    let overTls = fn() { let r = request("POST", nil, nil); r.secure = true; return r; };
+    let c10 = cookieOf(mw.Handle(overTls(), login), "__Host-session");
+    check(c10 != nil, "over TLS the cookie is __Host-session");
+    let back = overTls(); back.cookies = { "__Host-session": c10.value };
+    mw.Handle(back, look);
+    check(_seen.user == "ada", "and is read back under that name");
+    check(cookieOf(new SessionMiddleware(SECRET, { path: "/app" }).Handle(overTls(), login), "__Secure-session") != nil,
+          "with a path other than / it is __Secure-session");
+    check(cookieOf(named.Handle(overTls(), login), "sid") != nil, "a name given is kept over TLS");
 }
 
 fn testCsrf() {
     Console.WriteLine("--- CsrfMiddleware");
     let csrf = new CsrfMiddleware({ trustedOrigins: ["https://admin.example.com"], skip: fn(req) { return req.path == "/hook"; } });
-    let handler = fn(_req) { _calls += 1; return Response.Text("done"); };
+    let handler = fn(_req) { _calls++; return Response.Text("done"); };
     let through = fn(method: string, headers): bool {
         let before = _calls;
         let r = csrf.Handle(request(method, nil, headers), handler);
@@ -187,9 +242,26 @@ fn testEndToEnd() {
     check(me != nil && me.body == "ada", "the session cookie carries the login to the next request");
     let forged = call("POST", "/logout", "_csrf=" + token, { "Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example" });
     check(forged != nil && forged.status == 403 && call("GET", "/me", nil, nil).body == "ada", "a cross-site logout is refused and changes nothing");
+    let copy = jar.ApplyTo({});
     let out = call("POST", "/logout", "_csrf=" + token, same);
     check(out != nil && out.status == 200 && call("GET", "/me", nil, nil).body == "nobody", "logging out ends the session");
+    let replay = Fiber.Await(Http.RequestAsync("GET", base + "/me", nil, nil, copy, { timeoutMs: 2000 }));
+    check(replay != nil && replay.body == "nobody", "a cookie copied before the logout no longer logs in");
     app.Stop(1000);
+
+    // Behind a proxy that terminates TLS the server is told so, and the cookie and HSTS follow.
+    let app2 = new Router();
+    app2.Use(fn(req, next) { return sessions.Handle(req, next); });
+    app2.Post("/login", fn(req) { req.session.user = "ada"; return Response.Text("ok"); });
+    Fiber.Run(fn() { app2.Listen(0, { host: "127.0.0.1", tlsProxy: true, hsts: true }); });
+    waited = 0;
+    while (app2.Port() == 0 && waited < 2000) { Fiber.Sleep(5); waited += 5; }
+    let r = Fiber.Await(Http.RequestAsync("POST", "http://127.0.0.1:" + str(app2.Port()) + "/login", "", nil, nil, { timeoutMs: 2000 }));
+    let sc = (r == nil) ? "" : String.Join(r.setCookies, "\n");
+    check(String.StartsWith(sc, "__Host-session=") && String.Contains(sc, "; Secure") && String.Contains(sc, "Path=/"),
+          "behind a TLS proxy the cookie is a Secure __Host-session");
+    check(r != nil && Object.TryGet(r.headers, "strict-transport-security", "") == "max-age=31536000", "and HSTS goes out");
+    app2.Stop(1000);
 }
 
 fn Main(): int {

@@ -149,6 +149,8 @@ def make_pngs():
         px = grid(10 + bits, 1, (1 << bits) - 1)
         exp = [argb(255, *(gray8(p[0], bits),) * 3) for row in px for p in row]
         images.append(("gray%d" % bits, png(0, bits, px), exp, False))
+        if bits == 1:                                  # Adam7 pass rows end mid-byte
+            images.append(("gray1_adam7", png(0, 1, px, interlace=True), exp, True))
 
     # Gray 4-bit with a tRNS key: every pixel of that level is transparent.
     px = grid(31, 1, 15)
@@ -164,6 +166,8 @@ def make_pngs():
         px = grid(40 + bits, 3, (1 << bits) - 1)
         exp = [argb(255, *(gray8(c, bits) for c in p)) for row in px for p in row]
         images.append(("rgb%d" % bits, png(2, bits, px), exp, False))
+        if bits == 16:
+            images.append(("rgb16_adam7", png(2, 16, px, interlace=True), exp, True))
 
     px = grid(57, 3, 255)
     keyc = px[1][1]
@@ -182,6 +186,8 @@ def make_pngs():
                 a = alphas[i] if i < len(alphas) else 255
                 exp.append(argb(a, *plte[i]))
         images.append(("pal%d" % bits, png(3, bits, px, plte=plte, trns=bytes(alphas)), exp, False))
+        if bits == 4:
+            images.append(("pal4_adam7", png(3, 4, px, plte=plte, trns=bytes(alphas), interlace=True), exp, True))
 
     for bits in (8, 16):
         px = grid(90 + bits, 2, (1 << bits) - 1)

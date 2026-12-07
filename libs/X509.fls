@@ -1,5 +1,10 @@
-// X509.fls - X.509 certificates, public keys and signature verification.
+// X509.fls - X.509 certificates, public keys and signature verification - parse a certificate or a whole
+//   bundle (PEM or DER), check a host name, and verify a chain up to trusted roots. `PublicKey` reads RSA, EC
+//   P-256/P-384 and Ed25519 keys from PEM, DER or a JWK and verifies signatures with them. Public-key
+//   operations only: nothing signs or reads private keys.
 // Version: 1.0
+// Category: web
+// Keywords: tls ssl pki ecdsa
 //
 //   Pem        PEM armor: every block of a text by label, and back.
 //   PublicKey  RSA (2048 to 8192 bits), EC P-256 / P-384 and Ed25519 public
@@ -65,11 +70,16 @@
 //               serverAuth when a hostname is given) }
 //       Builds a path from the leaf through intermediates to a root and
 //       checks each link (RFC 5280 6.1, without policies): the issuer's name
-//       and key identifier, the signature, the validity period of every
-//       certificate including the root, basicConstraints cA and its path
+//       and key identifier, the signature, and of every issuer, the root's
+//       included: the validity period, basicConstraints cA (a version 1
+//       certificate counts as a CA when it is self-issued) and its path
 //       length, keyUsage keyCertSign, extendedKeyUsage against the purpose,
-//       and no critical extension it does not understand. chain runs from the
-//       leaf to the root.
+//       no critical extension it does not understand, and its name
+//       constraints over every certificate under it: DNS names (a wildcard
+//       counts as every name it covers against an excluded subtree), IP
+//       addresses, email addresses (the subject's emailAddress too), URI hosts
+//       and the subject name. A subtree of another form refuses a certificate
+//       that holds a name of that form. chain runs from the leaf to the root.
 //
 // Certificate: { der, version, serial (hex), subject, issuer (RFC 4514 text),
 //   subjectAttrs, issuerAttrs ([[type, value]], value nil when it is not a
@@ -80,10 +90,11 @@
 //   fingerprint (SHA-256 hex of der, as Stream.TlsPeerCert reports it),
 //   extensions: [{ oid, critical, value: block }] }
 //
-// Parsing is strict DER; a malformed input gives nil. Not supported:
-// signatures with SHA-1 or P-521 (verification fails), name constraints and
-// critical certificate policies (Verify refuses the chain), revocation
-// (CRL, OCSP), and issuer names compared other than byte for byte.
+// Parsing is strict DER; a malformed input gives nil, but an extension X509
+// does not read may hold anything (RFC 5280 4.2). Not supported:
+// signatures with SHA-1 or P-521 (verification fails), critical certificate
+// policies (Verify refuses the chain), revocation (CRL, OCSP), and issuer
+// names compared other than byte for byte.
 
 import { Util } from library("Util", "1.0");
 import { BigInt } from library("BigInt", "1.0");
@@ -290,7 +301,7 @@ fn _mgf1(seed: block, n: int, hashName): block {
         let take = (n - at < len(h) ? n - at : len(h));
         Buffer.Copy(h, 0, out, at, take);
         at += take;
-        i += 1;
+        i++;
     }
     return out;
 }
@@ -397,9 +408,11 @@ fn _items(b, t) {
 fn _content(b, t): block { return Buffer.Slice(b, t.start, t.len); }
 fn _whole(b, t): block { return Buffer.Slice(b, t.hdr, t.stop - t.hdr); }
 
-// A non-negative, minimally encoded INTEGER as a BigInt, or nil.
-fn _uint(b, t) {
-    if (t == nil || t.tag != 0x02 || t.len == 0) { return nil; }
+// A non-negative, minimally encoded INTEGER of at most maxLen bytes as a BigInt,
+// or nil. The bound comes first: turning bytes into a BigInt takes time
+// quadratic in their count, and the bytes come from the peer.
+fn _uint(b, t, maxLen: int) {
+    if (t == nil || t.tag != 0x02 || t.len == 0 || t.len > maxLen) { return nil; }
     let first = Buffer.ReadU8At(b, t.start);
     if ((first & 0x80) != 0) { return nil; }
     if (first == 0 && t.len > 1 && (Buffer.ReadU8At(b, t.start + 1) & 0x80) == 0) { return nil; }
@@ -408,8 +421,8 @@ fn _uint(b, t) {
 
 // A non-negative INTEGER of at most 4 bytes as an int, or -1.
 fn _smallInt(b, t): int {
-    let v = _uint(b, t);
-    if (v == nil || t.len > 4) { return -1; }
+    let v = _uint(b, t, 4);
+    if (v == nil) { return -1; }
     return BigInt.ToInt(v);
 }
 
@@ -446,6 +459,8 @@ fn _oid(b, t) {
 
 // A modulus of 2048 to 8192 bits (RFC 7518 3.3 sets the floor) and an odd
 // exponent from 3 to 2^32 - 1.
+const _RSA_N_BYTES = 1025;  // an 8192-bit modulus, plus the 0x00 a DER INTEGER puts before a high bit
+
 fn _rsaKey(n, e) {
     let bits = BigInt.BitLength(n);
     if (bits < 2048 || bits > 8192) { return nil; }
@@ -474,33 +489,44 @@ fn _rsaFromDer(b, at: int, end: int) {
     if (t == nil || t.tag != 0x30 || t.stop != end) { return nil; }
     let xs = _items(b, t);
     if (xs == nil || len(xs) != 2) { return nil; }
-    let n = _uint(b, xs[0]);
-    let e = _uint(b, xs[1]);
+    let n = _uint(b, xs[0], _RSA_N_BYTES);
+    let e = _uint(b, xs[1], 5);
     if (n == nil || e == nil) { return nil; }
     return _rsaKey(n, e);
 }
 
 global _CURVE_OIDS = { "1.2.840.10045.3.1.7": "P-256", "1.3.132.0.34": "P-384" };
 
-// SubjectPublicKeyInfo item t: SEQUENCE { AlgorithmIdentifier, BIT STRING }.
+// SubjectPublicKeyInfo item t: SEQUENCE { AlgorithmIdentifier, BIT STRING } ->
+// { oid, alg (the AlgorithmIdentifier's items), at, stop (the key's bytes) },
+// or nil when malformed.
 fn _spki(b, t) {
     if (t == nil || t.tag != 0x30) { return nil; }
     let parts = _items(b, t);
     if (parts == nil || len(parts) != 2 || parts[0].tag != 0x30 || parts[1].tag != 0x03) { return nil; }
     let alg = _items(b, parts[0]);
-    if (alg == nil || len(alg) < 1) { return nil; }
-    let oid = _oid(b, alg[0]);
+    let oid = (alg == nil || len(alg) < 1 || len(alg) > 2) ? nil : _oid(b, alg[0]);
     let bits = parts[1];
-    if (bits.len < 1 || Buffer.ReadU8At(b, bits.start) != 0) { return nil; }
-    let kAt = bits.start + 1;
-    if (oid == "1.2.840.113549.1.1.1") { return _rsaFromDer(b, kAt, bits.stop); }
-    if (oid == "1.2.840.10045.2.1") {
+    if (oid == nil || bits.len < 1 || Buffer.ReadU8At(b, bits.start) != 0) { return nil; }
+    if (len(alg) == 2 && alg[1].tag == 0x05 && alg[1].len != 0) { return nil; }     // a NULL holds nothing
+    return { oid: oid, alg: alg, at: bits.start + 1, stop: bits.stop };
+}
+
+// The key of SubjectPublicKeyInfo s (from _spki), or nil when its kind is not
+// supported.
+fn _key(b, s) {
+    if (s == nil) { return nil; }
+    let alg = s.alg;
+    if (s.oid == "1.2.840.113549.1.1.1") {                                 // RFC 3279: NULL parameters, which some omit
+        return (len(alg) == 1 || alg[1].tag == 0x05) ? _rsaFromDer(b, s.at, s.stop) : nil;
+    }
+    if (s.oid == "1.2.840.10045.2.1") {
         if (len(alg) != 2) { return nil; }
         let crv = Object.TryGet(_CURVE_OIDS, _oid(b, alg[1]) ?? "", nil);
-        return (crv == nil) ? nil : _ecPoint(crv, Buffer.Slice(b, kAt, bits.len - 1));
+        return (crv == nil) ? nil : _ecPoint(crv, Buffer.Slice(b, s.at, s.stop - s.at));
     }
-    if (oid == "1.3.101.112" && len(alg) == 1 && bits.len == 33) {        // RFC 8410: no parameters
-        return { _pub: true, kty: "OKP", crv: "Ed25519", pub: Util.BinToHex(Buffer.Slice(b, kAt, 32)), alg: nil, kid: nil };
+    if (s.oid == "1.3.101.112" && len(alg) == 1 && s.stop - s.at == 32) {   // RFC 8410: no parameters
+        return { _pub: true, kty: "OKP", crv: "Ed25519", pub: Util.BinToHex(Buffer.Slice(b, s.at, 32)), alg: nil, kid: nil };
     }
     return nil;
 }
@@ -595,8 +621,8 @@ fn _name(b, t) {
         }
         Array.Append(texts, String.Join(Array.Reverse(parts), "+"));
     }
-    // RFC 4514 writes the last RDN first; inside one, OpenSSL's order (last first) too.
-    return { text: String.Join(Array.Reverse(texts), ","), attrs: attrs, der: _whole(b, t) };
+    // RFC 4514 writes the last RDN first; inside one, OpenSSL's order (last first) too. rdns: each RDN's text, last first.
+    return { text: String.Join(Array.Reverse(texts), ","), rdns: texts, attrs: attrs, der: _whole(b, t) };
 }
 
 // Days since 1970-01-01 of a civil date (H. Hinnant's days_from_civil).
@@ -638,7 +664,7 @@ fn _time(b, t) {
     let h = num(at + 4, 2);
     let mi = num(at + 6, 2);
     let se = num(at + 8, 2);
-    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 59) { return nil; }
+    if (mo < 1 || mo > 12 || d < 1 || d > _days(y + mo / 12, mo % 12 + 1, 1) - _days(y, mo, 1) || h > 23 || mi > 59 || se > 59) { return nil; }
     return _days(y, mo, d) * 86400 + h * 3600 + mi * 60 + se;
 }
 
@@ -716,8 +742,15 @@ global _EKU = {
 global _KEY_USAGE = ["digitalSignature", "nonRepudiation", "keyEncipherment", "dataEncipherment", "keyAgreement",
                      "keyCertSign", "cRLSign", "encipherOnly", "decipherOnly"];
 
-// The extensions Verify understands; a critical one outside this list fails it.
-global _KNOWN_CRITICAL = ["2.5.29.19", "2.5.29.15", "2.5.29.37", "2.5.29.17", "2.5.29.14", "2.5.29.35"];
+// The extensions X509 reads: a critical one outside this list fails Verify,
+// and only these must hold well-formed DER (RFC 5280 4.2 ignores the rest).
+global _KNOWN_CRITICAL = ["2.5.29.19", "2.5.29.15", "2.5.29.37", "2.5.29.17", "2.5.29.14", "2.5.29.30", "2.5.29.35"];
+
+// A DNS name or domain as compared: lower case, without a final dot.
+fn _dnsNorm(s: string): string {
+    let d = String.ToLower(s);
+    return String.EndsWith(d, ".") ? String.Left(d, len(d) - 1) : d;
+}
 
 // The single DER value inside extension value v (an OCTET STRING item).
 fn _extValue(b, v) {
@@ -725,8 +758,9 @@ fn _extValue(b, v) {
     return (x == nil || x.stop != v.stop) ? nil : x;
 }
 
-// Reads one extension into cert; false when it is malformed.
+// Reads one extension into cert; false when it is one X509 reads and malformed.
 fn _readExt(b, oid, v, cert): bool {
+    if (!Array.Contains(_KNOWN_CRITICAL, oid)) { return true; }
     let x = _extValue(b, v);
     if (x == nil) { return false; }
     if (oid == "2.5.29.17") {                                              // subjectAltName
@@ -767,6 +801,7 @@ fn _readExt(b, oid, v, cert): bool {
     if (oid == "2.5.29.15") {                                              // keyUsage
         if (x.tag != 0x03 || x.len < 1) { return false; }
         let unused = Buffer.ReadU8At(b, x.start);
+        if (unused > 7 || (x.len == 1 && unused > 0)) { return false; }
         let used = [];
         iter (i from 0 to (x.len - 1) * 8 - unused) {
             let byte = Buffer.ReadU8At(b, x.start + 1 + (i >> 3));
@@ -792,12 +827,41 @@ fn _readExt(b, oid, v, cert): bool {
         cert.subjectKeyId = Util.BinToHex(_content(b, x));
         return true;
     }
-    if (oid == "2.5.29.35") {                                              // authorityKeyIdentifier
+    if (oid == "2.5.29.30") {                                              // nameConstraints
+        // { [0] permitted, [1] excluded }, each a non-empty SEQUENCE OF { base GeneralName, min, max }.
         let xs = _items(b, x);
-        if (x.tag != 0x30 || xs == nil) { return false; }
-        foreach (k in xs) { if (k.tag == 0x80) { cert.authorityKeyId = Util.BinToHex(_content(b, k)); } }
+        if (x.tag != 0x30 || xs == nil || len(xs) == 0) { return false; }
+        cert._nc = { permitted: [], excluded: [] };
+        var last = 0x9f;
+        foreach (t in xs) {
+            let subs = _items(b, t);
+            if (t.tag <= last || t.tag > 0xa1 || subs == nil || len(subs) == 0) { return false; }
+            last = t.tag;
+            foreach (s in subs) {
+                let gs = _items(b, s);
+                if (s.tag != 0x30 || gs == nil || len(gs) == 0) { return false; }
+                let g = gs[0];
+                let raw = _content(b, g);
+                if (g.tag == 0x87 && len(raw) != 8 && len(raw) != 32) { return false; }
+                let dn = (g.tag == 0xa4) ? _name(b, _extValue(b, g)) : nil;
+                if (g.tag == 0xa4 && dn == nil) { return false; }
+                // base nil: a form X509 does not check, or with a minimum or maximum (RFC 5280 allows neither).
+                var base = nil;
+                if (len(gs) == 1) {
+                    if (g.tag == 0x82 || g.tag == 0x86) { base = _dnsNorm(Buffer.ToString(raw)); }
+                    else if (g.tag == 0x81) { base = Buffer.ToString(raw); }
+                    else if (g.tag == 0x87) { base = Buffer.ToArray(raw); }
+                    else if (dn != nil) { base = dn.rdns; }
+                }
+                Array.Append((t.tag == 0xa0) ? cert._nc.permitted : cert._nc.excluded, { tag: g.tag, base: base });
+            }
+        }
         return true;
     }
+    // authorityKeyIdentifier, the last of the seven
+    let xs = _items(b, x);
+    if (x.tag != 0x30 || xs == nil) { return false; }
+    foreach (k in xs) { if (k.tag == 0x80) { cert.authorityKeyId = Util.BinToHex(_content(b, k)); } }
     return true;
 }
 
@@ -823,11 +887,15 @@ fn _cert(der) {
     let serial = f[i];
     // The signature algorithm inside the signed part must be the outer one (RFC 5280 4.1.1.2).
     if (serial.tag != 0x02 || serial.len == 0 || !Buffer.Equals(_whole(b, f[i + 1]), _whole(b, parts[1]))) { return nil; }
+    // A serial may be negative, but minimal: no leading 00 or FF the next byte makes redundant.
+    let s0 = Buffer.ReadU8At(b, serial.start);
+    if (serial.len > 1 && (s0 == 0 || s0 == 0xff) && (Buffer.ReadU8At(b, serial.start + 1) & 0x80) == (s0 & 0x80)) { return nil; }
     let sa = _sigAlg(b, parts[1]);
     let issuer = _name(b, f[i + 2]);
     let validity = _items(b, f[i + 3]);
     let subject = _name(b, f[i + 4]);
-    if (sa == nil || issuer == nil || subject == nil || f[i + 3].tag != 0x30 || validity == nil || len(validity) != 2) { return nil; }
+    let spki = _spki(b, f[i + 5]);
+    if (sa == nil || issuer == nil || subject == nil || spki == nil || f[i + 3].tag != 0x30 || validity == nil || len(validity) != 2) { return nil; }
     let nb = _time(b, validity[0]);
     let na = _time(b, validity[1]);
     let sig = parts[2];
@@ -838,21 +906,28 @@ fn _cert(der) {
     let cert = {
         der: der, version: version, serial: Util.BinToHex(sn),
         subject: subject.text, issuer: issuer.text, subjectAttrs: subject.attrs, issuerAttrs: issuer.attrs,
-        notBefore: nb, notAfter: na, publicKey: _spki(b, f[i + 5]), sigAlg: sa.name,
+        notBefore: nb, notAfter: na, publicKey: _key(b, spki), sigAlg: sa.name,
         san: { dns: [], ip: [], email: [], uri: [] }, isCA: false, pathLen: nil,
         keyUsage: nil, extKeyUsage: nil, subjectKeyId: nil, authorityKeyId: nil,
-        fingerprint: Hash.Sha256(der), extensions: [],
+        fingerprint: Hash.Sha256(der), extensions: [], _nc: nil,
         _subjectDer: subject.der, _issuerDer: issuer.der, _alg: sa.alg, _saltLen: sa.saltLen,
         _tbs: _whole(b, parts[0]), _sig: Buffer.Slice(b, sig.start + 1, sig.len - 1)
     };
-    // [1] issuerUniqueID and [2] subjectUniqueID are skipped; [3] holds the extensions.
+    // [1] issuerUniqueID and [2] subjectUniqueID (version 2 on, skipped), then
+    // [3] the extensions (version 3): in this order, each at most once.
     var j = i + 6;
+    var last = 0;
     while (j < len(f)) {
         let x = f[j];
-        j += 1;
-        if (x.tag == 0x81 || x.tag == 0x82) { continue; }
+        j++;
+        if (x.tag <= last || (x.tag != 0x81 && x.tag != 0x82 && x.tag != 0xa3) || version < 2) { return nil; }
+        last = x.tag;
+        if (x.tag != 0xa3) {
+            if (x.len < 1 || Buffer.ReadU8At(b, x.start) > 7) { return nil; }     // a BIT STRING
+            continue;
+        }
         let wrap = _items(b, x);
-        if (x.tag != 0xa3 || version != 3 || wrap == nil || len(wrap) != 1 || wrap[0].tag != 0x30) { return nil; }
+        if (version != 3 || wrap == nil || len(wrap) != 1 || wrap[0].tag != 0x30) { return nil; }
         let exts = _items(b, wrap[0]);
         if (exts == nil) { return nil; }
         foreach (e in exts) {
@@ -885,7 +960,6 @@ fn _timeErr(cert, now: int): string {
 
 fn _criticalErr(cert): string {
     foreach (e in cert.extensions) {
-        if (e.oid == "2.5.29.30") { return "name constraints are not supported: " + cert.subject; }
         if (e.critical && !Array.Contains(_KNOWN_CRITICAL, e.oid)) { return "unsupported critical extension " + e.oid + ": " + cert.subject; }
     }
     return "";
@@ -912,6 +986,105 @@ fn _names(issuer, cert): bool {
 
 fn _isSelfIssued(c): bool { return Buffer.Equals(c._subjectDer, c._issuerDer); }
 
+// --- name constraints (RFC 5280 4.2.1.10) ---------------------------------------------
+
+// A host of an email or URI under base: base itself, or with ".x" any name under x.
+fn _hostIn(host: string, base: string): bool {
+    return String.StartsWith(base, ".") ? String.EndsWith(host, base) : host == base;
+}
+
+// A DNS name under base: base or any name under it (".x": under x only). With wild a
+// "*.x" counts as each name it covers, so a wildcard cannot pass an excluded subtree.
+fn _dnsIn(name: string, base: string, wild: bool): bool {
+    if (base == "" || name == base || String.EndsWith(name, String.StartsWith(base, ".") ? base : "." + base)) { return true; }
+    let dot = String.IndexOf(base, ".");
+    return wild && dot > 0 && String.StartsWith(name, "*.") && String.Substr(base, dot) == String.Substr(name, 1);
+}
+
+// A mailbox under base: "user@host" that mailbox, else its host as _hostIn.
+fn _mailIn(mail: string, base: string): bool {
+    let at = String.LastIndexOf(mail, "@");
+    if (at < 0) { return false; }
+    let host = _dnsNorm(String.Substr(mail, at + 1));
+    let bat = String.LastIndexOf(base, "@");
+    if (bat < 0) { return _hostIn(host, _dnsNorm(base)); }
+    return String.Left(mail, at) == String.Left(base, bat) && host == _dnsNorm(String.Substr(base, bat + 1));
+}
+
+// Is name, of form tag, under subtree base (the form _readExt keeps it in)? wild: as _dnsIn.
+fn _ncIn(tag: int, name, base, wild: bool): bool {
+    if (tag == 0x82) { return _dnsIn(_dnsNorm(name), base, wild); }
+    if (tag == 0x81) { return _mailIn(name, base); }
+    if (tag == 0x86) {                                                      // the URI's host
+        let m = Regex.Capture(name, """^[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#@]*@)?([^/?#:@\[\]]+)(?::[0-9]*)?(?:[/?#]|$)""");
+        return m != nil && _hostIn(_dnsNorm(m[1]), base);
+    }
+    if (tag == 0x87) {                                                      // address, then mask
+        let ip = Net.IpToBytes(name);
+        let n = len(ip);
+        if (len(base) != 2 * n) { return false; }
+        iter (i from 0 to n) { if ((ip[i] & base[n + i]) != (base[i] & base[n + i])) { return false; } }
+        return true;
+    }
+    // directoryName: base's RDNs begin the name's; both lists run last first
+    let off = len(name) - len(base);
+    if (off < 0) { return false; }
+    iter (i from 0 to len(base)) { if (String.ToLower(name[off + i]) != String.ToLower(base[i])) { return false; } }
+    return true;
+}
+
+// What keeps a name of c out of ca's name constraints, or "": each name of a
+// form with permitted subtrees must be in one, and in no excluded subtree.
+fn _ncErr(ca, c): string {
+    let nc = ca._nc;
+    if (nc == nil) { return ""; }
+    let mails = Array.Concat(c.san.email, []);
+    foreach (a in c.subjectAttrs) { if (a[0] == "emailAddress" && a[1] != nil) { Array.Append(mails, a[1]); } }
+    let rdns = _name(c._subjectDer, _tlv(c._subjectDer, 0, len(c._subjectDer))).rdns;
+    let names = [[0x82, c.san.dns], [0x87, c.san.ip], [0x81, mails], [0x86, c.san.uri], [0xa4, (len(rdns) > 0) ? [rdns] : []]];
+    // A subtree X509 cannot check refuses c only when c holds a name of its form (RFC 5280 4.2.1.10).
+    let forms = (len(mails) > 0) ? [0x81] : [];
+    if (len(rdns) > 0) { Array.Append(forms, 0xa4); }
+    foreach (e in c.extensions) {
+        if (e.oid == "2.5.29.17") { foreach (g in _items(e.value, _tlv(e.value, 0, len(e.value)))) { Array.Append(forms, g.tag); } }
+    }
+    foreach (s in Array.Concat(nc.permitted, nc.excluded)) {
+        if (s.base == nil && Array.Contains(forms, s.tag)) { return "unsupported name constraints: " + ca.subject; }
+    }
+    foreach (form in names) {
+        let tag = form[0];
+        foreach (name in form[1]) {
+            var permitted = nil;                                            // nil: no permitted subtree of this form
+            foreach (s in nc.permitted) { if (s.tag == tag) { permitted = permitted == true || _ncIn(tag, name, s.base, false); } }
+            if (permitted == false) { return "not permitted by the name constraints of " + ca.subject + ": " + c.subject; }
+            foreach (s in nc.excluded) {
+                if (s.tag == tag && _ncIn(tag, name, s.base, true)) { return "excluded by the name constraints of " + ca.subject + ": " + c.subject; }
+            }
+        }
+    }
+    return "";
+}
+
+// What keeps ca, a root or an intermediate, from issuing the last certificate of
+// path with below non-self-issued intermediates under ca, or "".
+fn _issuerErr(ca, path, below: int, ctx): string {
+    let cert = path[len(path) - 1];
+    var err = _timeErr(ca, ctx.now);
+    if (err == "") { err = _criticalErr(ca); }
+    if (err == "") { err = _ekuErr(ca, ctx.purpose); }
+    if (err == "" && !ca.isCA && !(ca.version == 1 && _isSelfIssued(ca))) { err = "not a CA: " + ca.subject; }
+    if (err == "" && ca.keyUsage != nil && !Array.Contains(ca.keyUsage, "keyCertSign")) { err = "not for signing certificates: " + ca.subject; }
+    if (err == "" && ca.pathLen != nil && below > ca.pathLen) { err = "path length exceeded at " + ca.subject; }
+    // Name constraints bind every certificate under ca; a self-issued one only as the leaf.
+    var k = 0;
+    while (err == "" && k < len(path)) {
+        if (k == 0 || !_isSelfIssued(path[k])) { err = _ncErr(ca, path[k]); }
+        k++;
+    }
+    if (err == "" && !_signedBy(cert, ca)) { err = "bad signature from " + ca.subject + " on " + cert.subject; }
+    return err;
+}
+
 // A path from path's last certificate up to a root: the full chain, or nil
 // (st.err says why). below counts the non-self-issued intermediates under it.
 fn _build(path, below: int, ctx, st) {
@@ -921,23 +1094,16 @@ fn _build(path, below: int, ctx, st) {
     }
     foreach (r in ctx.roots) {
         if (!_names(r, cert)) { continue; }
-        if (!_signedBy(cert, r)) { st.err = "bad signature from " + r.subject + " on " + cert.subject; continue; }
-        let te = _timeErr(r, ctx.now);
-        if (te != "") { st.err = te; continue; }
-        return Array.Concat(path, [r]);
+        let err = _issuerErr(r, path, below, ctx);
+        if (err == "") { return Array.Concat(path, [r]); }
+        st.err = err;
     }
     if (len(path) >= 8) { st.err = "chain too long"; return nil; }
     foreach (ca in ctx.pool) {
         var used = false;
         foreach (p in path) { if (p.fingerprint == ca.fingerprint) { used = true; } }
         if (used || !_names(ca, cert)) { continue; }
-        var err = _timeErr(ca, ctx.now);
-        if (err == "") { err = _criticalErr(ca); }
-        if (err == "") { err = _ekuErr(ca, ctx.purpose); }
-        if (err == "" && !ca.isCA) { err = "not a CA: " + ca.subject; }
-        if (err == "" && ca.keyUsage != nil && !Array.Contains(ca.keyUsage, "keyCertSign")) { err = "not for signing certificates: " + ca.subject; }
-        if (err == "" && ca.pathLen != nil && below > ca.pathLen) { err = "path length exceeded at " + ca.subject; }
-        if (err == "" && !_signedBy(cert, ca)) { err = "bad signature from " + ca.subject + " on " + cert.subject; }
+        let err = _issuerErr(ca, path, below, ctx);
         if (err != "") { st.err = err; continue; }
         let r = _build(Array.Concat(path, [ca]), below + (_isSelfIssued(ca) ? 0 : 1), ctx, st);
         if (r != nil) { return r; }
@@ -1004,7 +1170,7 @@ class PublicKey {
     fn static FromDer(der) {
         if (!Type.IsBlock(der)) { return nil; }
         let t = _tlv(der, 0, len(der));
-        return (t == nil || t.stop != len(der)) ? nil : _spki(der, t);
+        return (t == nil || t.stop != len(der)) ? nil : _key(der, _spki(der, t));
     }
 
     fn static FromPem(pem) {
@@ -1027,7 +1193,7 @@ class PublicKey {
         if (j.kty == "RSA") {
             let nb = bytes(j.n);
             let eb = bytes(j.e);
-            if (nb == nil || eb == nil || len(nb) == 0 || len(eb) == 0) { return nil; }
+            if (nb == nil || eb == nil || len(nb) == 0 || len(eb) == 0 || len(nb) > _RSA_N_BYTES || len(eb) > 5) { return nil; }
             key = _rsaKey(BigInt.FromBytes(nb), BigInt.FromBytes(eb));
         } else if (j.kty == "EC" && (j.crv == "P-256" || j.crv == "P-384")) {
             let size = _curve(j.crv).size;
@@ -1077,8 +1243,9 @@ class PublicKey {
             let t = _tlv(sig, 0, len(sig));
             let xs = _items(sig, t);
             if (t == nil || t.tag != 0x30 || t.stop != len(sig) || xs == nil || len(xs) != 2) { return false; }
-            r = _uint(sig, xs[0]);
-            s = _uint(sig, xs[1]);
+            let most = _curve(key.crv).size + 1;
+            r = _uint(sig, xs[0], most);
+            s = _uint(sig, xs[1], most);
             if (r == nil || s == nil) { return false; }
         }
         return _ecdsaVerify(key, data, r, s, h);
@@ -1123,17 +1290,16 @@ class X509 {
     fn static MatchesHost(cert, host): bool {
         let c = _asCert(cert);
         if (c == nil || !Type.IsString(host) || host == "" || String.Contains(host, "*")) { return false; }
-        var h = String.ToLower(host);
+        var h = host;
         if (String.StartsWith(h, "[") && String.EndsWith(h, "]")) { h = String.Substr(h, 1, len(h) - 2); }
-        if (String.EndsWith(h, ".")) { h = String.Left(h, len(h) - 1); }
+        h = _dnsNorm(h);
         if (Net.IsValidIP(h)) {
             let want = Net.IpToBytes(h);
             foreach (ip in c.san.ip) { if (Net.IpToBytes(ip) == want) { return true; } }
             return false;
         }
         foreach (raw in c.san.dns) {
-            var d = String.ToLower(raw);
-            if (String.EndsWith(d, ".")) { d = String.Left(d, len(d) - 1); }
+            let d = _dnsNorm(raw);
             if (d == h) { return true; }
             if (String.StartsWith(d, "*.")) {
                 let suffix = String.Substr(d, 1);                       // ".example.com"

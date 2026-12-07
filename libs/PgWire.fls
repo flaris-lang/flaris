@@ -1,5 +1,8 @@
-// PgWire.fls - PostgreSQL client in pure Flaris: the frontend/backend protocol 3.0.
+// PgWire.fls - PostgreSQL client in pure Flaris (protocol 3.0) - SCRAM-SHA-256, TLS, parameters,
+//   transactions, LISTEN/NOTIFY, COPY and a pool. No plugin, no `--unsafe`.
 // Version: 1.0
+// Category: data
+// Keywords: database db
 //
 // Talks to PostgreSQL (and CockroachDB, Neon, Supabase, RDS, ...) over a
 // Stream socket: no libpq, no plugin, no --unsafe, and every wait parks only
@@ -190,7 +193,20 @@ fn _textMessage(type: int, s: string): block {
     return b;
 }
 
+// The bytes a message of type t holds before its first string or repeated
+// field; _readBody refuses a shorter one, so its reader can take them as given.
+fn _fixedBody(t: int): int {
+    if (t == 75) { return 8; }                   // BackendKeyData: pid, secret
+    if (t == 82 || t == 65) { return 4; }        // Authentication: code; NotificationResponse: pid
+    if (t == 84) { return 2; }                   // RowDescription: field count
+    if (t == 90) { return 1; }                   // ReadyForQuery: transaction status
+    return 0;
+}
+
+// The NUL-terminated string at off; the rest of b when there is no NUL, "" at
+// or past the end.
 fn _cstrAt(b: block, off: int): string {
+    if (off >= len(b)) { return ""; }
     let end: int = Buffer.IndexOf(b, 0, off);
     if (end < 0) { return Buffer.ToString(b, off, len(b) - off); }
     if (end == off) { return ""; }
@@ -216,7 +232,7 @@ fn _hexBytes(s: string): block|nil {
         let lo: int = _nibble(Char.Code(String.CharAt(s, i + 1)));
         if (hi < 0 || lo < 0) { return nil; }
         out[o] = hi * 16 + lo;
-        o += 1;
+        o++;
         i += 2;
     }
     return out;
@@ -233,8 +249,8 @@ fn _escapedBytes(s: string): block {
         let c = src[i];
         if (c == 92 && i + 1 < n && src[i + 1] == 92) { out[o] = 92; i += 2; }
         else if (c == 92 && i + 3 < n) { out[o] = (src[i + 1] - 48) * 64 + (src[i + 2] - 48) * 8 + (src[i + 3] - 48); i += 4; }
-        else { out[o] = c; i += 1; }
-        o += 1;
+        else { out[o] = c; i++; }
+        o++;
     }
     return Buffer.Slice(out, 0, o);
 }
@@ -289,7 +305,7 @@ fn _parseArray(s: string, el: int) {
         let c = String.CharAt(s, i);
         if (c == '{') {
             Array.Append(stack, []);
-            i += 1;
+            i++;
             continue;
         }
         if (c == '}') {
@@ -297,21 +313,21 @@ fn _parseArray(s: string, el: int) {
             let done = stack[len(stack) - 1];
             Array.RemoveAt(stack, len(stack) - 1);
             Array.Append(stack[len(stack) - 1], done);
-            i += 1;
+            i++;
             continue;
         }
-        if (c == ',') { i += 1; continue; }
+        if (c == ',') { i++; continue; }
         var text = "";
         var quoted = false;
         if (c == '"') {
             quoted = true;
-            i += 1;
+            i++;
             while (i < n && String.CharAt(s, i) != '"') {
-                if (String.CharAt(s, i) == '\\' && i + 1 < n) { i += 1; }
+                if (String.CharAt(s, i) == '\\' && i + 1 < n) { i++; }
                 text += String.Substr(s, i, 1);
-                i += 1;
+                i++;
             }
-            i += 1;
+            i++;
         } else {
             let end = String.IndexOfAnyFrom(s, ",}", i);
             text = String.Substr(s, i, ((end < 0) ? n : end) - i);
@@ -470,11 +486,11 @@ fn _pctDecode(s: string): string {
         let c = b[i];
         if (c == 37 && i + 2 < n) {
             let h = Convert.ParseRadix(Buffer.ToString(b, i + 1, 2), 16);
-            if (h != nil) { out[o] = h; o += 1; i += 3; continue; }
+            if (h != nil) { out[o] = h; o++; i += 3; continue; }
         }
         out[o] = c;
-        o += 1;
-        i += 1;
+        o++;
+        i++;
     }
     return Buffer.ToString(out, 0, o);
 }
@@ -484,22 +500,22 @@ fn _parseKeywords(s: string, o) {
     let n = String.Length(s);
     var i = 0;
     while (i < n) {
-        while (i < n && String.CharAt(s, i) == ' ') { i += 1; }
+        while (i < n && String.CharAt(s, i) == ' ') { i++; }
         if (i >= n) { break; }
         let eq = String.IndexOfFrom(s, "=", i);
         if (eq < 0) { throw _pgErr("connect", "PgWire: malformed connection string near '" + String.Substr(s, i) + "'"); }
         let key = String.Trim(String.Substr(s, i, eq - i));
         i = eq + 1;
-        while (i < n && String.CharAt(s, i) == ' ') { i += 1; }
+        while (i < n && String.CharAt(s, i) == ' ') { i++; }
         var val = "";
         if (i < n && String.CharAt(s, i) == '\'') {
-            i += 1;
+            i++;
             while (i < n && String.CharAt(s, i) != '\'') {
-                if (String.CharAt(s, i) == '\\' && i + 1 < n) { i += 1; }
+                if (String.CharAt(s, i) == '\\' && i + 1 < n) { i++; }
                 val += String.Substr(s, i, 1);
-                i += 1;
+                i++;
             }
-            i += 1;
+            i++;
         } else {
             let sp = String.IndexOfFrom(s, " ", i);
             let end = (sp < 0) ? n : sp;
@@ -784,18 +800,18 @@ class PgWire {
         this._run(nested ? "SAVEPOINT " + sp : "BEGIN", nil);
         let outer = !nested && _txOwner == nil;
         if (outer) { _txOwner = Fiber.Id(); }
-        _depth += 1;
+        _depth++;
         var r = nil;
         try {
             try {
                 let info = VM.GetFunctionInfo(f);
                 r = (info != nil && info.Arity >= 1) ? f(this) : f();
             } catch (e) {
-                _depth -= 1;
+                _depth--;
                 this._tryRun(nested ? "ROLLBACK TO SAVEPOINT " + sp + "; RELEASE SAVEPOINT " + sp : "ROLLBACK");
                 throw e;
             }
-            _depth -= 1;
+            _depth--;
             if (r == false) {
                 this._run(nested ? "ROLLBACK TO SAVEPOINT " + sp + "; RELEASE SAVEPOINT " + sp : "ROLLBACK", nil);
                 return false;
@@ -1061,6 +1077,7 @@ class PgWire {
         iter (i from 0 to nf) {
             let name = _cstrAt(b, off);
             off += String.Length(name) + 1;
+            if (off + 18 > len(b)) { this._protocol("a RowDescription shorter than its fields"); }
             let oid = Buffer.ReadU32At(b, off + 6, true);
             off += 18;
             Array.Append(fields, { name: name, type: oid });
@@ -1107,6 +1124,7 @@ class PgWire {
         let n = Stream.ReadI32(_sock, true);
         if (n == nil) { this._lost(); }
         if (n < 4 || n > _MAX_MESSAGE) { this._protocol("bad message length " + str(n) + " for type " + str(t)); }
+        if (n - 4 < _fixedBody(t)) { this._protocol("a message of type " + str(t) + " shorter than its fixed fields"); }
         _mt = t;
         if (n == 4) {
             _mb = Buffer.Create(0, 1);
@@ -1256,6 +1274,7 @@ class PgWire {
                 if (code != 12 && password == nil) { throw _pgErr("auth", "PgWire: the server wants a password for user '" + user + "' and none was given"); }
                 if (code == 3) { this._send(_textMessage(112, password)); continue; }
                 if (code == 5) {
+                    if (len(mb) < 8) { this._protocol("an MD5 password request without its salt"); }
                     let inner = Digest.Md5(password + user);
                     let salted = Buffer.Concat(Buffer.FromString(inner), Buffer.Slice(mb, 4, 4));
                     this._send(_textMessage(112, "md5" + Digest.Md5(salted)));
@@ -1337,14 +1356,14 @@ class PgPool {
                 let db = _idle[len(_idle) - 1];
                 Array.RemoveAt(_idle, len(_idle) - 1);
                 if (db.IsConnected()) { return db; }
-                _open -= 1;
+                _open--;
             }
             if (_open < _size) {
-                _open += 1;
+                _open++;
                 try {
                     return PgWire.Connect(_opts);
                 } catch (e) {
-                    _open -= 1;
+                    _open--;
                     throw e;
                 }
             }
@@ -1360,7 +1379,7 @@ class PgPool {
         if (db == nil) { return; }
         if (_closed || !db.IsConnected() || db.TransactionStatus() != "idle") {
             db.Close();
-            _open -= 1;
+            _open--;
         } else {
             Array.Append(_idle, db);
         }

@@ -1,6 +1,9 @@
-// HttpUtil.fls - HTTP wire parsing: URLs, query strings, headers, chunked
-// bodies and route patterns.
+// HttpUtil.fls - HTTP wire parsing - URLs, query strings, form encoding, headers, chunked bodies and route
+//   patterns. Pure string work with no I/O except chunked decoding, which reads from a stream. No `--unsafe`
+//   required.
 // Version: 1.0
+// Category: web
+// Keywords: url querystring encoding web
 //
 // Pure string work with no I/O except DecodeChunked, which reads from a stream.
 // All functions are static; nothing here holds state.
@@ -36,6 +39,10 @@
 //     HttpUtil.ResolveUrl("http://a/b/c/d?q", "../g")     // "http://a/b/g"
 //     HttpUtil.ResolveUrl("https://a/b", "//cdn.x/y")     // "https://cdn.x/y"
 //
+//   In a web URL (http, https, ws, wss, ftp, file) both read a '\' before the
+//   query as '/', as browsers do: "https://a.example\@b.example" is host
+//   a.example, and "/\b.example" resolves to another host, not to a path.
+//
 // Query strings:
 //   ParseQuery(s)              -> object   percent-decoded, '+' as space,
 //                                          keys decoding to empty are skipped
@@ -47,7 +54,12 @@
 //
 // Headers:
 //   ParseHeaders(text)         -> object   CRLF-delimited, no status line;
-//                                          keys lowercased, values left-trimmed
+//                                          keys lowercased, values trimmed
+//   ParseDate(s)               -> int|nil  an HTTP-date as Unix seconds: IMF-fixdate,
+//                                          or the obsolete RFC 850 and asctime forms
+//   CrossSite(headers, trusted?) -> string "" when the request came from this site
+//                                          or from no web page, else why not -
+//                                          what CsrfMiddleware and Ws.Accept refuse
 //
 // Bodies:
 //   ReadExact(s, n)            -> block|nil   exactly n bytes from a stream, or nil
@@ -91,7 +103,7 @@ class HttpUtil
                 if (String.Length(hex) < 2) { hex = "0" + hex; }
                 out = out + "%" + hex;
             }
-            i += 1;
+            i++;
         }
         return out;
     }
@@ -113,16 +125,18 @@ class HttpUtil
             let c = String.CharAt(s, i);
             if (c == '+') {
                 out[w] = 32;
-                w += 1;
-                i += 1;
-            } else if (c == '%' && i + 2 < n) {
-                let v: int = Convert.ParseRadix(String.Substr(s, i + 1, 2), 16) ?? -1;
-                if (v < 0) { out[w] = Char.Code(c); w += 1; i += 1; }
-                else       { out[w] = v;            w += 1; i += 3; }
+                w++;
+                i++;
+            } else if (c == '%' && i + 2 < n && Char.IsXDigit(String.CharAt(s, i + 1)) && Char.IsXDigit(String.CharAt(s, i + 2))) {
+                // Both digits are checked first: ParseRadix also takes "% a" and "%+f",
+                // which every other decoder leaves literal.
+                out[w] = Convert.ParseRadix(String.Substr(s, i + 1, 2), 16);
+                w++;
+                i += 3;
             } else {
                 out[w] = Char.Code(c);
-                w += 1;
-                i += 1;
+                w++;
+                i++;
             }
         }
         return String.Left(Buffer.ToString(out), w);
@@ -148,7 +162,7 @@ class HttpUtil
                 k = HttpUtil.UrlDecode(k);
                 if (String.Length(k) > 0) { res[k] = HttpUtil.UrlDecode(v); }
             }
-            i = i + 1;
+            i++;
         }
         return res;
     }
@@ -171,13 +185,47 @@ class HttpUtil
                 out = out + String.Replace(HttpUtil.UrlEncode(k), "%20", "+") + "=" +
                             String.Replace(HttpUtil.UrlEncode(sv), "%20", "+");
             }
-            i = i + 1;
+            i++;
         }
         return out;
     }
 
+    // "" when a request with these (lowercased) headers may have come from this site, else why not - decided as
+    // Go's CrossOriginProtection decides, from headers a browser sets and a page cannot forge:
+    //   - Sec-Fetch-Site, sent by every current browser, must be "same-origin", or "none" (typed in, a bookmark)
+    //   - without it, an Origin header must name this host, port included
+    //   - with neither, no web page sent it - curl, a server, an app - and it passes
+    // trusted: other origins allowed, such as ["https://admin.example.com"]. Behind a proxy the Host it forwards
+    // must be the one the browser used.
+    fn static CrossSite(headers, trusted?): string {
+        let h = headers ?? {};
+        let origin = Object.TryGet(h, "origin", nil);
+        let o = (origin == nil) ? "" : String.ToLower(str(origin));
+        let ok = (o != "") && Array.Any(trusted ?? [], fn(t) { return String.ToLower(str(t)) == o; });
+        let site = Object.TryGet(h, "sec-fetch-site", nil);
+        if (site != nil && site != "") {
+            if (site == "same-origin" || site == "none" || ok) { return ""; }
+            return "a " + str(site) + " request";
+        }
+        if (o == "" || ok) { return ""; }
+        let at = String.IndexOf(o, "://");
+        let host = Object.TryGet(h, "host", nil);
+        if (at > 0 && host != nil && String.Substr(o, at + 3) == String.ToLower(str(host))) { return ""; }
+        return "origin " + str(origin) + " is not this host";
+    }
+
+    // An HTTP-date (RFC 9110 5.6.7) as Unix seconds: IMF-fixdate, or the
+    // obsolete RFC 850 and asctime forms a recipient must still read.
+    fn static ParseDate(s: string): int|nil {
+        foreach (fmt in ["%a, %d %b %Y %H:%M:%S GMT", "%A, %d-%b-%y %H:%M:%S GMT", "%a %b %e %H:%M:%S %Y"]) {
+            let at = Time.Parse(s, fmt);
+            if (at != nil) { return at; }
+        }
+        return nil;
+    }
+
     // CRLF header block (no status line) -> object. Keys are lowercased for
-    // consistent lookup; values are left-trimmed.
+    // consistent lookup; values are trimmed (RFC 9110 5.5).
     fn static ParseHeaders(s: string): object {
         let res = {};
         if (s == nil) { return res; }
@@ -189,10 +237,10 @@ class HttpUtil
                 let c: int = String.IndexOf(line, ":");
                 if (c > 0) {
                     res[String.ToLower(String.Left(line, c))] =
-                        String.TrimLeft(String.Substr(line, c + 1, String.Length(line) - c - 1));
+                        String.Trim(String.Substr(line, c + 1, String.Length(line) - c - 1));
                 }
             }
-            i = i + 1;
+            i++;
         }
         return res;
     }
@@ -205,11 +253,14 @@ class HttpUtil
         let scheme: string = "http";
         let rest: string = url;
 
+        // A "://" after a '/', '?' or '#' is in the path or the query - as in
+        // "example.com/login?next=http://other" - and the URL has no scheme.
         let si: int = String.IndexOf(url, "://");
-        if (si > 0) {
+        if (si > 0 && String.IndexOfAnyFrom(String.Left(url, si), "/?#", 0) < 0) {
             scheme = String.ToLower(String.Left(url, si));
             rest = String.Substr(url, si + 3);
         }
+        if (HttpUtil._isWeb(scheme)) { rest = HttpUtil._webSlashes(rest); }
         let fragment: string = "";
         let hi: int = String.IndexOf(rest, '#');
         if (hi >= 0) {
@@ -273,12 +324,12 @@ class HttpUtil
 
     // RFC 3986 5.2.2, strict: a reference with a scheme is used as it is.
     fn static ResolveUrl(base: string, ref: string): string {
-        let r = HttpUtil._splitRef(String.Trim(ref ?? ""));
+        let b = HttpUtil._splitRef(base ?? "", true);
+        let r = HttpUtil._splitRef(String.Trim(ref ?? ""), b.scheme == nil || HttpUtil._isWeb(b.scheme));
         if (r.scheme != nil) {
             r.path = HttpUtil._removeDots(r.path);
             return HttpUtil._joinRef(r);
         }
-        let b = HttpUtil._splitRef(base ?? "");
         if (r.authority == nil) {
             if (r.path == "") {
                 r.path = b.path;
@@ -302,14 +353,16 @@ class HttpUtil
     }
 
     // Split a URI reference into the five parts of RFC 3986 appendix B. An
-    // absent part is nil; the path is always a string, possibly empty.
-    fn static _splitRef(s: string): object {
+    // absent part is nil; the path is always a string, possibly empty. web:
+    // whether a reference without a scheme belongs to a web URL.
+    fn static _splitRef(s: string, web: bool): object {
         let r = { scheme: nil, authority: nil, path: "", query: nil, fragment: nil };
         let end: int = String.IndexOfAnyFrom(s, ":/?#", 0);
         if (end > 0 && String.CharAt(s, end) == ':' && HttpUtil._isScheme(String.Left(s, end))) {
             r.scheme = String.ToLower(String.Left(s, end));
             s = String.Substr(s, end + 1);
         }
+        if ((r.scheme == nil) ? web : HttpUtil._isWeb(r.scheme)) { s = HttpUtil._webSlashes(s); }
         let hash: int = String.IndexOf(s, "#");
         if (hash >= 0) {
             r.fragment = String.Substr(s, hash + 1);
@@ -330,6 +383,23 @@ class HttpUtil
         return r;
     }
 
+    // A web URL (a WHATWG special scheme): browsers read each '\' before its
+    // query as '/', so "https://a.example\@b.example" goes to a.example. The
+    // parsers here read it the same way, or an allowlist built on them is fooled.
+    fn static _isWeb(scheme: string): bool {
+        return scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" ||
+               scheme == "ftp" || scheme == "file";
+    }
+
+    // s with each '\' before the first '?' or '#' made a '/'.
+    fn static _webSlashes(s: string): string {
+        let end: int = String.IndexOfAnyFrom(s, "?#", 0);
+        if (end < 0) { end = String.Length(s); }
+        let head: string = String.Left(s, end);
+        if (!String.Contains(head, "\\")) { return s; }
+        return String.Replace(head, "\\", "/") + String.Substr(s, end);
+    }
+
     // ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ), tested by byte value.
     fn static _isScheme(s: string): bool {
         let n: int = String.Length(s);
@@ -340,7 +410,7 @@ class HttpUtil
             if (!alpha && (i == 0 || !((c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46))) {
                 return false;
             }
-            i += 1;
+            i++;
         }
         return n > 0;
     }
@@ -372,7 +442,7 @@ class HttpUtil
             } else if (seg != ".") {
                 Array.Append(out, seg);
             }
-            i += 1;
+            i++;
         }
         let res: string = String.Join(out, "/");
         if (dirEnd && len(out) > 0) { res = res + "/"; }
@@ -394,15 +464,15 @@ class HttpUtil
 
         while (pi < len(pat)) {
             let pseg: string = pat[pi];
-            if (String.Length(pseg) == 0) { pi = pi + 1; continue; }
-            while (ri < len(path) && String.Length(path[ri]) == 0) { ri = ri + 1; }
+            if (String.Length(pseg) == 0) { pi++; continue; }
+            while (ri < len(path) && String.Length(path[ri]) == 0) { ri++; }
 
             if (pseg == "*") {
                 let rest: string = "";
                 while (ri < len(path)) {
                     if (String.Length(rest) > 0) { rest = rest + "/"; }
                     rest = rest + path[ri];
-                    ri = ri + 1;
+                    ri++;
                 }
                 params["*"] = rest;
                 req.params = params;
@@ -414,10 +484,10 @@ class HttpUtil
             } else if (pseg != path[ri]) {
                 return false;
             }
-            pi = pi + 1;
-            ri = ri + 1;
+            pi++;
+            ri++;
         }
-        while (ri < len(path) && String.Length(path[ri]) == 0) { ri = ri + 1; }
+        while (ri < len(path) && String.Length(path[ri]) == 0) { ri++; }
         if (ri < len(path)) { return false; }
         req.params = params;
         return true;
@@ -453,7 +523,10 @@ class HttpUtil
             line = String.Trim(line);
             if (String.Length(line) == 0) { continue; }
 
-            let n: int = Convert.ParseRadix(line, 16) ?? -1;
+            // Hex digits only: ParseRadix would also take a sign or inner spaces.
+            var hex = true;
+            iter (k from 0 to String.Length(line)) { hex = hex && Char.IsXDigit(String.CharAt(line, k)); }
+            let n: int = hex ? (Convert.ParseRadix(line, 16) ?? -1) : -1;
             if (n < 0) { return nil; }
             if (n == 0) { break; }
             if (total + n > limit) { return nil; }

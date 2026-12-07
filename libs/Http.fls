@@ -1,5 +1,8 @@
-// Http.fls - HTTP/1.1 client for Flaris.
+// Http.fls - HTTP/1.1 client - GET, POST, fiber-based async, cookie jar, multipart form builder, retry with
+//   backoff. Plain HTTP over TCP; add the Https library for TLS.
 // Version: 1.0
+// Category: web
+// Keywords: rest client fetch request web
 //
 // HTTP/1.1 over TCP and TLS. https:// URLs work directly - the same engine runs
 // over an encrypted stream, so framing, chunked decoding, redirects and cookies
@@ -66,7 +69,8 @@
 //
 // Redirects: 301/302/303/307/308 are followed up to 5 hops, the Location
 // resolved against the current URL (relative paths, "../", "//host/x"). A
-// redirect to a scheme other than http/https ends the request with nil.
+// redirect to a scheme other than http/https, or from https to http, ends the
+// request with nil. The follow option (below) stops or checks each hop.
 // Credentials in a URL ("user:pw@host") are never sent: pass an Authorization
 // header instead.
 //
@@ -91,6 +95,11 @@
 //                0 for no limit
 // A response head of more than 1000 lines fails the request (nil), and so
 // does a gzip or deflate body that does not decode.
+//   follow     - true (default) follows redirects; false returns every 3xx
+//                as the response; a function is called with the absolute
+//                URL of each hop Http would follow, and false from it
+//                returns that 3xx. Check each hop against an allowlist:
+//                  { follow: fn(next) { return allowedHost(next); } }
 //   keepAlive  - false sends the request on a connection of its own
 //   proxy      - "http://[user:password@]host:port", or false for none; by
 //                default http_proxy / https_proxy from the environment
@@ -107,6 +116,13 @@
 //                it), IP addresses, IPv4 ranges ("10.0.0.0/8"), each with an
 //                optional ":port"; overrides no_proxy
 //   insecure, sni - https only, as for Stream.ConnectTls
+//   pin        - https only: the SHA-256 fingerprint of the server's
+//                certificate, in hex as Stream.TlsPeerCert gives it or
+//                openssl x509 -fingerprint -sha256 prints it, or a list of
+//                them. It stands in for the CA and host name checks, so a
+//                self-signed certificate works; a connection whose
+//                certificate it does not name ends the request with nil
+//                before anything is sent.
 // Http.Transport(opts) and Https.Transport(opts) take the same keys.
 //
 // Connections (HTTP/1.1 keep-alive): a connection whose response was read to
@@ -211,13 +227,6 @@ global ContentType = {
     CSV:           "text/csv",
 };
 
-// Header names held in variables: a string literal passed as an index or an
-// argument is copied on every use.
-global _K_CENC:string = "content-encoding";
-global _K_TE:string   = "transfer-encoding";
-global _K_CL:string   = "content-length";
-global _K_KA:string   = "keep-alive";
-
 const HTTP_MAX_BODY  = 67108864;   // default maxBodyBytes of a buffered response: 64 MiB
 const HTTP_MAX_LINES = 1000;       // status and header lines in one response head
 
@@ -285,7 +294,7 @@ class Http {
             else if (b >= 65 && b <= 70)  { d = b - 55; }  // 'A'-'F'
             if (d < 0) { break; }
             n = n * 16 + d;
-            i = i + 1;
+            i++;
         }
         return i == 0 ? -1 : n;
     }
@@ -306,6 +315,17 @@ class Http {
         return _httpPlainTransport;
     }
 
+    // The pin option as lowercase hex without colons, or nil.
+    fn static _pins(opts) {
+        if (opts == nil || !("pin" in opts) || opts["pin"] == nil) { return nil; }
+        let p = opts["pin"];
+        let out = [];
+        foreach (f in Type.Is(p, Type.Array) ? p : [p]) {
+            Array.Append(out, String.Replace(String.ToLower(Convert.ToString(f)), ":", ""));
+        }
+        return out;
+    }
+
     // One transport shape over Stream. Plain TCP and TLS differ only in how the
     // connection is opened; every call after that is identical.
     //
@@ -318,13 +338,15 @@ class Http {
         let ms = (opts != nil && ("timeoutMs" in opts)) ? opts["timeoutMs"] : 30000;
         let rms = (opts != nil && ("readTimeoutMs" in opts)) ? opts["readTimeoutMs"] : ms;
         let idleSec = ms >= 1000 ? ms / 1000 : 1;
-        let insecure = opts != nil && ("insecure" in opts) && opts["insecure"] == true;
+        let pins = Http._pins(opts);
+        let insecure = pins != nil || (opts != nil && ("insecure" in opts) && opts["insecure"] == true);
         let sni = (opts != nil && ("sni" in opts)) ? opts["sni"] : nil;
         let tls = { };
         if (opts != nil) {
             foreach (val, key in opts) { tls[key] = val; }
         }
         tls["timeoutMs"] = ms;
+        tls["insecure"] = insecure;
         return {
             secure:    secure,
             builtin:   true,
@@ -334,13 +356,16 @@ class Http {
             tls:       tls,
             insecure:  insecure,
             sni:       sni,
+            pin:       pins,
             keepAlive: !(opts != nil && ("keepAlive" in opts) && opts["keepAlive"] == false),
             deadlineMs: (opts != nil && ("deadlineMs" in opts)) ? opts["deadlineMs"] : nil,
             maxBodyBytes: (opts != nil && ("maxBodyBytes" in opts)) ? opts["maxBodyBytes"] : nil,
+            follow:    (opts != nil && ("follow" in opts)) ? opts["follow"] : true,
             // What a pooled connection must agree on besides scheme, host and
             // port: the socket timeout it carries and how its TLS was verified.
             key:       (secure ? "https|" : "http|") + Convert.ToString(rms) + "|" +
-                       (insecure ? "insecure" : "verify") + "|" + Convert.ToString(sni ?? ""),
+                       (insecure ? "insecure" : "verify") + "|" + Convert.ToString(sni ?? "") + "|" +
+                       (pins == nil ? "" : String.Join(pins, ",")),
             twin:      nil,
             connect:  fn(host, port) {
                           if (secure) { return Stream.ConnectTls(host, port, tls); }
@@ -524,9 +549,9 @@ class Http {
     // decodes past `cap` (0: Inflate's own 256 MiB cap).
     fn static _decodeBody(hdrs, body, cap: int) {
         if (body == nil || len(body) == 0) { return body; }
-        let ce = (hdrs == nil) ? nil : hdrs[_K_CENC];
+        let ce = (hdrs == nil) ? nil : hdrs["content-encoding"];
         if (ce == nil) { return body; }
-        let enc:string = String.ToLower(String.Trim(ce));
+        let enc:string = String.ToLower(ce);
         let max = cap > 0 ? cap : nil;
         if (enc == "gzip" || enc == "x-gzip") {
             let out = Inflate.Gzip(body, nil, max);
@@ -542,14 +567,15 @@ class Http {
     }
 
     // Resolve a Location header against the URL of the hop that sent it
-    // (RFC 3986 section 5). nil when the target is not http or https - there is
-    // no other scheme this client can follow.
+    // (RFC 3986 section 5). nil when the client does not follow it: a scheme
+    // other than http or https, or http from https - that hop would carry the
+    // request, its body and credentials, in clear text.
     fn static _redirectTarget(loc, parsed, target) {
         let base = parsed.scheme + "://" + Http._hostHeader(parsed.scheme, parsed.host, parsed.port) + target;
         let next = HttpUtil.ResolveUrl(base, loc);
         let lower = String.ToLower(next);
-        if (String.StartsWith(lower, "http://") || String.StartsWith(lower, "https://")) { return next; }
-        return nil;
+        if (String.StartsWith(lower, "https://")) { return next; }
+        return (parsed.scheme == "http" && String.StartsWith(lower, "http://")) ? next : nil;
     }
 
     // --------------------------------------------------------
@@ -567,7 +593,7 @@ class Http {
         while (len(list) > 0) {
             let e = list[len(list) - 1];
             Array.RemoveAt(list, len(list) - 1);
-            _httpIdleCount -= 1;
+            _httpIdleCount--;
             if (now < e.until && (now - e.at < checkMs || Stream.WaitReadable(e.s, 1) == nil)) {
                 return e.s;
             }
@@ -593,7 +619,7 @@ class Http {
         while (len(list) > 0 && len(list) >= _httpPoolCfg.maxIdlePerHost) {
             let old = list[0];
             Array.RemoveAt(list, 0);
-            _httpIdleCount -= 1;
+            _httpIdleCount--;
             Stream.Close(old.s);
         }
         if (_httpIdleCount >= _httpPoolCfg.maxIdle) {
@@ -601,7 +627,7 @@ class Http {
             return 0;
         }
         Array.Append(list, { s: s, at: now, until: now + keepMs });
-        _httpIdleCount += 1;
+        _httpIdleCount++;
         return 0;
     }
 
@@ -615,7 +641,7 @@ class Http {
             while (len(list) > 0 && list[0].until <= now) {
                 let old = list[0];
                 Array.RemoveAt(list, 0);
-                _httpIdleCount -= 1;
+                _httpIdleCount--;
                 Stream.Close(old.s);
             }
             if (len(list) == 0) { Object.Delete(_httpIdle, key); }
@@ -627,7 +653,7 @@ class Http {
     // server's Keep-Alive header says it closes sooner (a second of margin).
     fn static _keepMs(hdrs): int {
         var ms: int = _httpPoolCfg.idleTimeoutMs;
-        let ka = hdrs[_K_KA];
+        let ka = hdrs["keep-alive"];
         if (ka != nil) {
             let at = String.IndexOf(String.ToLower(ka), "timeout=");
             if (at >= 0) {
@@ -692,13 +718,13 @@ class Http {
             url = v;
         } else {
             let h = String.ToLower(parsed.host);
-            if (h == "localhost" || h == "::1" || String.StartsWith(h, "127.")) { return nil; }
+            if (h == "localhost" || Net.IsLoopback(h)) { return nil; }
             url = Http._env(parsed.scheme == "https" ? "https_proxy" : "http_proxy");
             if (url == nil) { return nil; }
             if (skip == nil) { skip = Http._env("no_proxy"); }
         }
         if (skip != nil && Http._bypass(parsed.host, parsed.port, skip)) { return nil; }
-        let u = HttpUtil.ParseUrl(String.Contains(url, "://") ? url : "http://" + url);
+        let u = HttpUtil.ParseUrl(url);
         if (u == nil || u.scheme != "http" || len(u.host) == 0) {
             throw new HttpUnsupportedError(100, "Http: proxy '" + url + "' is not an http:// proxy");
         }
@@ -858,6 +884,14 @@ class Http {
             s = x.a ? Fiber.Await(Stream.ConnectAsync("tcp", x.host, x.port, ms))
                     : Stream.Connect("tcp", x.host, x.port, ms);
         }
+        // A pinned connection goes on only with a certificate the pin names.
+        if (s != nil && tr.secure && tr.pin != nil) {
+            let c = Stream.TlsPeerCert(s);
+            if (c == nil || !Array.Contains(tr.pin, c.sha256)) {
+                Stream.Close(s);
+                return nil;
+            }
+        }
         // The connect timeout is now the socket's; reads get their own.
         if (s != nil && ms != tr.rms) { Stream.SetTimeout(s, tr.rms); }
         return s;
@@ -964,7 +998,7 @@ class Http {
         var any = false;
         var lines = 0;
         while (true) {
-            lines += 1;
+            lines++;
             if (lines > HTTP_MAX_LINES) { return nil; }
             let statusLine = Http._line(x);
             if (statusLine == nil) {
@@ -978,20 +1012,26 @@ class Http {
             let status = sp > 0 ? Convert.ParseInt(String.Substr(statusLine, sp + 1, 3)) : nil;
             if (status == nil || status < 100) { return nil; }
 
-            // Header names are lowercased; a repeated name keeps its last
-            // value. Every Set-Cookie is kept, in res.setCookies.
+            // Header names are lowercased and values trimmed (RFC 9110 5.5); a
+            // repeated name keeps its last value. Every Set-Cookie is kept, in
+            // res.setCookies.
             let hdrs = { };
             let setCookies = [];
             var line = Http._line(x);
+            var last = nil;
             while (line != nil && len(line) > 0) {
                 let c = String.IndexOf(line, ':');
-                if (c > 0) {
+                if (line[0] == ' ' || line[0] == '\t') {
+                    // obs-fold (RFC 9112 5.2): the line goes on the value before it, after a space.
+                    if (last != nil) { hdrs[last] = String.Trim(hdrs[last] + " " + String.Trim(line)); }
+                } else if (c > 0) {
                     let k = String.ToLower(String.Left(line, c));
-                    let v = String.TrimLeft(String.Substr(line, c + 1));
+                    let v = String.Trim(String.Substr(line, c + 1));
                     hdrs[k] = v;
-                    if (k == "set-cookie") { Array.Append(setCookies, String.Trim(v)); }
+                    last = k;
+                    if (k == "set-cookie") { Array.Append(setCookies, v); }
                 }
-                lines += 1;
+                lines++;
                 if (lines > HTTP_MAX_LINES) { return nil; }
                 line = Http._line(x);
             }
@@ -1012,15 +1052,15 @@ class Http {
         x.reuse = x.key != nil && !x.cut && h.version == "HTTP/1.1";
         let conn = hdrs.connection;
         if (conn != nil && conn != "keep-alive" && String.Contains(String.ToLower(conn), "close")) { x.reuse = false; }
-        let te = hdrs[_K_TE];
-        let cl = hdrs[_K_CL];
+        let te = hdrs["transfer-encoding"];
+        let cl = hdrs["content-length"];
         if (method == "HEAD" || st == 204 || st == 304 || st == 101) {
             x.mode = 0;
             if (st == 101) { x.reuse = false; }
         } else if (te != nil) {
             x.mode = String.Contains(String.ToLower(te), "chunked") ? 2 : 3;
         } else if (cl != nil) {
-            let n = Convert.ParseInt(String.Trim(cl));
+            let n = Convert.ParseInt(cl);
             if (n == nil || n < 0) { return false; }
             x.mode = 1;
             x.left = n;
@@ -1167,6 +1207,7 @@ class Http {
         // response has a default: it is all held in memory. A stream does not.
         let mbb = (transport == nil) ? nil : transport.maxBodyBytes;
         let cap: int = (mbb == nil) ? (open ? 0 : HTTP_MAX_BODY) : (mbb > 0 ? mbb : 0);
+        let follow: any = (transport == nil) ? true : (transport.follow ?? true);
 
         // A caller's "Connection: close" keeps this request out of the pool.
         var close = false;
@@ -1221,12 +1262,15 @@ class Http {
                 let h = Http._send(x, req, curMethod);
                 if (h != nil && Http._frame(x, curMethod, h)) {
                     let st = h.status;
-                    if ((st == 301 || st == 302 || st == 303 || st == 307 || st == 308) &&
-                        ("location" in h.headers)) {
+                    let isRedirect = (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) &&
+                                     ("location" in h.headers);
+                    let next = isRedirect ? Http._redirectTarget(h.headers["location"], parsed, path) : nil;
+                    // A hop the caller turns down leaves its 3xx as the response.
+                    if (isRedirect && follow != false && (next == nil || follow == true || follow(next))) {
                         // Read past the redirect's own body so its connection
                         // can carry the next hop.
                         Http._body(x);
-                        redirectUrl = Http._redirectTarget(h.headers["location"], parsed, path);
+                        redirectUrl = next;
                         if (redirectUrl != nil &&
                             (st == 303 || ((st == 301 || st == 302) && curMethod != "GET"))) {
                             curMethod = "GET";
@@ -1259,7 +1303,7 @@ class Http {
 
             if (redirectUrl == nil) { return response; }
             curUrl = redirectUrl;
-            redirects = redirects + 1;
+            redirects++;
             // Leaving the caller's origin drops whatever authenticated them
             // to it. Once dropped they stay dropped, even if a later hop
             // returns to the origin: a redirect chain through a third party
@@ -1327,7 +1371,7 @@ class Http {
             if (!retry) {
                 return resp;
             }
-            attempt = attempt + 1;
+            attempt++;
             if (attempt < attempts) {
                 var pause = wait;
                 if (honour && resp != nil && (resp.status == 429 || resp.status == 503)) {
@@ -1350,15 +1394,10 @@ class Http {
         if (raw == nil) { return nil; }
         let v = String.Trim(Convert.ToString(raw));
         if (len(v) > 0 && String.IsNumeric(v)) { return Convert.ParseInt(v) * 1000; }
-        // RFC 9110 section 5.6.7: IMF-fixdate, and the obsolete RFC 850 and asctime forms.
-        foreach (fmt in ["%a, %d %b %Y %H:%M:%S GMT", "%A, %d-%b-%y %H:%M:%S GMT", "%a %b %e %H:%M:%S %Y"]) {
-            let at = Time.Parse(v, fmt);
-            if (at != nil) {
-                let ms = (at - Time.Now()) * 1000;
-                return ms > 0 ? ms : 0;
-            }
-        }
-        return nil;
+        let at = HttpUtil.ParseDate(v);
+        if (at == nil) { return nil; }
+        let ms = (at - Time.Now()) * 1000;
+        return ms > 0 ? ms : 0;
     }
 
     // Default retry predicate: transport failures and transient server errors.
@@ -1379,7 +1418,7 @@ class Http {
     //    body     : string  - request body
     //    output   : string  - save response body to file path (skips body in return)
     //    timeout  : int     - seconds (default 30)
-    //    follow   : bool    - follow redirects (default true)
+    //    follow   : bool    - follow redirects as Request does (default true)
     //    insecure : bool    - skip TLS verification (default false)
     //
     //  Returns: { status: int, body: string } or nil if curl not found / failed.
@@ -1420,7 +1459,12 @@ class Http {
         // must not reach the body or the status line.
         let args = ["-s", "-w", "\\n%{http_code}", "-X", Convert.ToString(method),
                     "--max-time", Convert.ToString(int(timeout))];
-        if (follow)   { Array.Append(args, "-L"); }
+        if (follow) {
+            // As Request follows: to http or https, and only to https from an https URL.
+            Array.Append(args, "-L");
+            Array.Append(args, "--proto-redir");
+            Array.Append(args, String.StartsWith(String.ToLower(url), "https:") ? "=https" : "=http,https");
+        }
         if (insecure) { Array.Append(args, "-k"); }
 
         if (headers != nil) {
@@ -1685,7 +1729,7 @@ class Http {
     fn static PoolStats() {
         var hosts = 0;
         foreach (list in Object.Values(_httpIdle)) {
-            if (len(list) > 0) { hosts += 1; }
+            if (len(list) > 0) { hosts++; }
         }
         return { idle: _httpIdleCount, hosts: hosts };
     }
@@ -1870,7 +1914,7 @@ class HttpStream
             let nl = String.IndexOfFrom(_buf, "\n", _pos);
             if (nl >= 0) {
                 var end = nl;
-                if (end > _pos && _buf[end - 1] == 13) { end -= 1; }
+                if (end > _pos && _buf[end - 1] == 13) { end--; }
                 let line = String.Substr(_buf, _pos, end - _pos);
                 _pos = nl + 1;
                 return line;
@@ -1899,7 +1943,7 @@ class HttpStream
             _next = 0;
         }
         let ev = _events[_next];
-        _next += 1;
+        _next++;
         return ev;
     }
 
@@ -1976,7 +2020,7 @@ class SseParser
             pos = e + 1;
             if (s[e] == 13) {
                 if (pos < n) {
-                    if (s[pos] == 10) { pos += 1; }
+                    if (s[pos] == 10) { pos++; }
                 } else {
                     _cr = true;
                 }
@@ -2032,6 +2076,8 @@ class SseParser
 // Only the name=value pair is kept; cookie attributes (Path, Domain, Expires,
 // HttpOnly, ...) are ignored - this is a simple session jar, not a full
 // RFC 6265 store. Cookies set on a redirect response are not auto-captured.
+// ApplyTo sends every cookie the jar holds, whatever the host: keep one jar
+// per site, or another site receives that site's session.
 // =============================================================================
 
 class CookieJar
@@ -2087,7 +2133,7 @@ class CookieJar
         while (j < len(kv)) {
             if (j > 1) value = value + "=";
             value = value + kv[j];
-            j = j + 1;
+            j++;
         }
         _cookies.Set(name, String.Trim(value));
         return this;
@@ -2113,7 +2159,7 @@ class CookieJar
         var i:int = 0;
         while (i < len(names)) {
             Array.Append(parts, names[i] + "=" + Convert.ToString(_cookies.Get(names[i])));
-            i = i + 1;
+            i++;
         }
         return String.Join(parts, "; ");
     }
@@ -2204,7 +2250,7 @@ class Multipart
             } else {
                 out = out + p.value + "\r\n";
             }
-            i = i + 1;
+            i++;
         }
         out = out + "--" + _boundary + "--\r\n";
         if (bin == nil) { return out; }

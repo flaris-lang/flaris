@@ -48,17 +48,17 @@ fn bench(name: string, f: fn, n: int) {
 fn benchSep() { Console.WriteLine(String.Repeat("-", 74)); }
 
 fn check(cond, msg) {
-    testsRun += 1;
+    testsRun++;
     if (!cond) {
-        testsFailed += 1;
+        testsFailed++;
         Console.WriteLine("FAIL:", msg);
     }
 }
 
 fn checkEq(actual, expected, msg) {
-    testsRun += 1;
+    testsRun++;
     if (actual != expected) {
-        testsFailed += 1;
+        testsFailed++;
         Console.WriteLine("FAIL:", msg, " expected=", expected, " got=", actual);
     }
 }
@@ -131,9 +131,41 @@ fn test_options() {
     checkEq(refused.HostKey(), nil, "no host key before a connection");
 }
 
+// The client's first packet (its KEXINIT) as a fake server given packets received it.
+global gClientKexinit = "";
+
+// SSH wire forms for the fake servers: a string with its uint32 length, and an unencrypted packet.
+fn sshStr(s: string) {
+    let b = Buffer.Create(4, 1);
+    Buffer.WriteU32At(b, 0, len(s), true);
+    return Buffer.Concat(b, Buffer.FromString(s));
+}
+fn sshPacket(payload) {
+    var pad = 8 - ((5 + len(payload)) % 8);
+    if (pad < 4) { pad += 8; }
+    let head = Buffer.Create(5, 1);
+    Buffer.WriteU32At(head, 0, 1 + len(payload) + pad, true);
+    Buffer.WriteU8At(head, 4, pad);
+    return Buffer.Concat(Buffer.Concat(head, payload), Buffer.Create(pad, 1));
+}
+// A server KEXINIT with every algorithm the client needs; kex is its key exchange list.
+fn kexinit(kex: string) {
+    var b = Buffer.Create(17, 1);
+    Buffer.WriteU8At(b, 0, 20);
+    foreach (n in [kex, "ssh-ed25519", "chacha20-poly1305@openssh.com", "chacha20-poly1305@openssh.com",
+                   "hmac-sha2-256", "hmac-sha2-256", "none", "none", "", ""]) { b = Buffer.Concat(b, sshStr(n)); }
+    return Buffer.Concat(b, Buffer.Create(5, 1));
+}
+fn ignoreMsg() {
+    let b = Buffer.Create(5, 1);
+    Buffer.WriteU8At(b, 0, 2);
+    return b;
+}
+
 // A server that greets with `banner` and then does `after`: "close",
-// "silence" or "garbage". Returns the port.
-fn fakeServer(banner: string, after: string): int {
+// "silence" or "garbage", or, given an array of payloads, reads the client's
+// KEXINIT, sends them as packets and stays silent. Returns the port.
+fn fakeServer(banner: string, after): int {
     let port = 43000 + Math.RandomInt(0, 2000);
     let ls = Stream.Listen("tcp", port);
     if (ls == nil) { return 0; }
@@ -145,7 +177,11 @@ fn fakeServer(banner: string, after: string): int {
                 // A close with the client's version line unread is a reset, and
                 // Windows then drops the banner before the client reads it.
                 if (Stream.WaitReadable(c, 2000) != nil) { Stream.ReadLine(c); }
-                if (after == "garbage") {
+                if (Type.IsArray(after)) {
+                    if (Stream.WaitReadable(c, 2000) != nil) { gClientKexinit = Buffer.ToString(Stream.ReadBytes(c, 4096)); }
+                    foreach (m in after) { Stream.WriteAll(c, sshPacket(m)); }
+                    Fiber.Sleep(1500);
+                } else if (after == "garbage") {
                     Stream.WaitReadable(c, 2000);
                     Stream.WriteAll(c, String.Repeat("\x01", 64));
                     Fiber.Sleep(200);
@@ -187,6 +223,27 @@ fn test_fake_servers() {
     checkEq(rd.ok, false, "garbage after the version is refused");
     check(rd.errorKind == "protocol" || rd.errorKind == "closed" || rd.errorKind == "timeout",
           "garbage: protocol, closed or timeout, got " + str(rd.errorKind));
+
+    // Strict key exchange (Terrapin, CVE-2023-48795): with a server that offers it, the first exchange takes
+    // only its own messages, so a stray one before or inside it ends the connection.
+    let strictKex = "curve25519-sha256,kex-strict-s-v00@openssh.com";
+    let p5 = fakeServer("SSH-2.0-strict\r\n", [ignoreMsg(), kexinit(strictKex)]);
+    let e = new SshClient("127.0.0.1", p5, { user: "x", password: "y", hostKey: "any", timeoutMs: 1000 });
+    let re = e.Connect();
+    checkEq(re.errorKind, "protocol", "strict: a packet before the server's KEXINIT is refused");
+    check(String.Contains(str(re.error), "before its KEXINIT"), "strict: says why, got " + str(re.error));
+    check(String.Contains(gClientKexinit, "kex-strict-c-v00@openssh.com"), "the client offers strict key exchange");
+
+    let p6 = fakeServer("SSH-2.0-strict\r\n", [kexinit(strictKex), ignoreMsg()]);
+    let f = new SshClient("127.0.0.1", p6, { user: "x", password: "y", hostKey: "any", timeoutMs: 1000 });
+    let rf = f.Connect();
+    checkEq(rf.errorKind, "protocol", "strict: a stray packet inside the first exchange is refused");
+    check(String.Contains(str(rf.error), "unexpected message 2"), "strict: names the message, got " + str(rf.error));
+
+    // A server without it keeps the old leniency: the IGNORE is skipped and the client waits for the key reply.
+    let p7 = fakeServer("SSH-2.0-plain\r\n", [ignoreMsg(), kexinit("curve25519-sha256")]);
+    let g = new SshClient("127.0.0.1", p7, { user: "x", password: "y", hostKey: "any", timeoutMs: 500 });
+    checkEq(g.Connect().errorKind, "timeout", "without strict mode an IGNORE before KEXINIT is skipped");
 }
 
 fn test_live() {

@@ -9,6 +9,7 @@
 import { HttpServer, HttpStatus } from library("HttpServer", "1.0");
 
 import { HttpUtil } from library("HttpUtil", "1.0");
+import { Deflate } from library("Deflate", "1.0");
 
 global testsRun    = 0;
 global testsFailed = 0;
@@ -39,18 +40,18 @@ fn bench(name: string, f: fn, n: int) {
 fn benchSep() { Console.WriteLine(String.Repeat("-", 74)); }
 
 fn check(cond, msg) {
-    testsRun = testsRun + 1;
+    testsRun++;
     if (!cond) {
-        testsFailed = testsFailed + 1;
+        testsFailed++;
         Console.WriteLine("FAIL:", msg);
     }
     return 0;
 }
 
 fn checkEq(actual, expected, msg) {
-    testsRun = testsRun + 1;
+    testsRun++;
     if (actual != expected) {
-        testsFailed = testsFailed + 1;
+        testsFailed++;
         Console.WriteLine("FAIL:", msg, " expected=", expected, " got=", actual);
     }
     return 0;
@@ -74,6 +75,12 @@ fn openConn(port: int) {
     let c = Stream.Connect("tcp", "127.0.0.1", port);
     if (c != nil) { Stream.SetTimeout(c, 4000); }
     return c;
+}
+
+// n bytes as text: a read from a socket returns only what has arrived.
+fn readText(c, n: int): string {
+    let b = HttpUtil.ReadExact(c, n);
+    return (b == nil) ? "" : Buffer.ToString(b);
 }
 
 // Read one response off an open connection. headOnly skips the body (HEAD).
@@ -105,13 +112,13 @@ fn readResponse(c, headOnly: bool) {
                     while (t != nil && t != "") { t = Stream.ReadLine(c); }
                     more = false;
                 } else {
-                    body = body + Stream.ReadString(c, n);
+                    body = body + readText(c, n);
                     Stream.ReadLine(c);
                 }
             }
         } else {
             let n = Convert.ParseInt(Object.TryGet(ho, "content-length", "0") ?? "0") ?? 0;
-            if (n > 0) { body = Stream.ReadString(c, n); }
+            if (n > 0) { body = readText(c, n); }
         }
     }
     return { code: code, status: statusLine, headers: ho, body: body };
@@ -198,7 +205,7 @@ fn requestBytes(port: int, path: string) {
 
     let n    = Convert.ParseInt(Object.TryGet(ho, "content-length", "0") ?? "0") ?? 0;
     let body = nil;
-    if (n > 0) { body = Stream.ReadBytes(c, n); }
+    if (n > 0) { body = HttpUtil.ReadExact(c, n); }
     Stream.Close(c);
     return { code: code, headers: ho, body: body };
 }
@@ -357,6 +364,20 @@ fn test_response_builders() {
     // A handler that raises still produces a 500 rather than killing the fiber.
     let r7 = req1(gPort, "GET", "/boom");
     checkEq(r7.code, 500, "raising handler yields 500");
+    checkEq(Object.TryGet(r7.headers, "x-content-type-options", ""), "nosniff", "  with nosniff, as every response");
+    check(!String.Contains(r7.body, "exploded") && !String.Contains(r7.body, ".fls"),
+          "  and a body that names neither the exception nor the code");
+
+    // TRACE has no built-in handler, so a request's headers are never echoed back (Cross-Site Tracing).
+    let tr = request(gPort, "TRACE / HTTP/1.1\r\nHost: t\r\nX-Trace-Secret: s3cr3t\r\nConnection: close\r\n\r\n", false);
+    check(tr != nil && tr.code == 405 && !String.Contains(tr.body, "s3cr3t"), "TRACE is a 405 that echoes nothing");
+
+    // Each source keeps its own values, and a repeated key keeps its last value.
+    let src = request(gPort, "POST /sources?role=q1&role=q2 HTTP/1.1\r\nHost: t\r\nCookie: role=c1\r\nX-Role: h1\r\n"
+        + "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 15\r\nConnection: close\r\n\r\nrole=f1&role=f2", false);
+    let so = (src == nil) ? nil : Json.Parse(src.body);
+    check(so != nil && so.q == "q2" && so.f == "f2" && so.c == "c1" && so.h == "h1",
+          "query, form, cookie and header stay apart; a repeated key keeps its last value");
 
     // A handler that writes nothing still gets a response.
     let r8 = req1(gPort, "GET", "/silent");
@@ -422,7 +443,7 @@ fn test_async_handlers() {
         });
     }
     let spins = 0;
-    while (len(gAsyncBodies) < n && spins < 1000) { Fiber.Sleep(5); spins += 1; }
+    while (len(gAsyncBodies) < n && spins < 1000) { Fiber.Sleep(5); spins++; }
     let dt = Time.Millis() - t0;
     checkEq(len(gAsyncBodies), n, "every concurrent async request completed");
     checkEq(gAsyncBodies[0], "slow-250", "concurrent async request body");
@@ -431,6 +452,7 @@ fn test_async_handlers() {
     // An exception escaping an async handler is a 500, and the server carries on.
     let e = req1(gPort, "GET", "/async-throw");
     checkEq((e == nil) ? 0 : e.code, 500, "async handler exception becomes a 500");
+    check(e != nil && !String.Contains(e.body, "async failure"), "  whose body does not carry the exception");
     checkEq(req1(gPort, "GET", "/").code, 200, "server still serving after an async failure");
     return 0;
 }
@@ -547,7 +569,7 @@ fn test_pipelining() {
     let inOrder = 0;
     iter (i from 0 to 40) {
         let x = readResponse(c, false);
-        if (x != nil && x.code == 200 && Json.Parse(x.body).id == str(i)) { inOrder += 1; }
+        if (x != nil && x.code == 200 && Json.Parse(x.body).id == str(i)) { inOrder++; }
     }
     checkEq(inOrder, 40, "40 pipelined requests past the read-ahead all answered in order");
     let last = readResponse(c, false);
@@ -579,6 +601,8 @@ fn test_limits() {
     // Malformed request line.
     let r3 = request(gLimitPort, "NOTAREQUEST\r\n\r\n", false);
     checkEq(r3.code, 400, "malformed request line rejected with 400");
+    check(Object.TryGet(r2.headers, "x-content-type-options", "") == "nosniff"
+          && Object.TryGet(r3.headers, "x-content-type-options", "") == "nosniff", "  the server's own 431 and 400 carry nosniff");
 
     // Non-numeric Content-Length.
     let r4 = request(gLimitPort,
@@ -609,13 +633,14 @@ fn test_static() {
 
     // A file that stats but cannot be read gets a proper 404, not a 200 head
     // promising bytes that never come.
-    // POSIX only: chmod cannot take read access away on Windows.
+    // Only where chmod takes read access away: not on Windows, not for root.
     if (Os.Name() != "Windows") {
         let locked = Path.Combine(gStaticDir, "locked.txt");
         File.WriteText(locked, "secret");
         Os.Execute("chmod 000 '" + locked + "'");
-        let rl = req1(gPort, "GET", "/pub/locked.txt");
-        checkEq(rl.code, 404, "an unreadable file is a 404");
+        if (File.ReadText(locked) == nil) {
+            checkEq(req1(gPort, "GET", "/pub/locked.txt").code, 404, "an unreadable file is a 404");
+        }
         Os.Execute("chmod 644 '" + locked + "'");
         File.Delete(locked);
     }
@@ -725,6 +750,19 @@ fn test_request_framing() {
         + "Connection: close\r\n\r\nAAAAA", false).code, 400, "Content-Length '0x10' rejected");
     checkEq(request(gPort, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 5 \r\n"
         + "Connection: close\r\n\r\nAAAAA", false).code, 200, "trailing space in a value is still fine");
+
+    // Lengths past 64 bits are refused, never wrapped: 2^64 + 5 read modulo 2^64 would be a length of 5, and the bytes
+    // after AAAAA would then be served as a second request.
+    let next = "GET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+    let wrapCL = rawExchange(gPort, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 18446744073709551621\r\n\r\nAAAAA" + next);
+    check(wrapCL.code == 400 && !wrapCL.second, "Content-Length 2^64 + 5 rejected, nothing smuggled");
+    checkEq(request(gPort, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 9223372036854775807\r\n"
+        + "Connection: close\r\n\r\nAAAAA", false).code, 413, "the largest Content-Length is too large, not wrapped");
+    let wrapChunk = rawExchange(gPort, "POST /raw HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+        + "10000000000000005\r\nhello\r\n0\r\n\r\n" + next);
+    check(wrapChunk.code == 400 && !wrapChunk.second, "chunk size 2^64 + 5 rejected, nothing smuggled");
+    checkEq(request(gPort, "POST /raw HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        + "7fffffffffffffff\r\nhello\r\n0\r\n\r\n", false).code, 413, "the largest chunk size is too large, not wrapped");
 
     // A header name outside the token characters.
     checkEq(request(gPort, "GET / HTTP/1.1\r\nHost: t\r\nX Bad: v\r\nConnection: close\r\n\r\n", false).code,
@@ -987,7 +1025,7 @@ fn test_access_log() {
 // connection nor the process.
 fn waitHookErrors(srv, n: int) {
     let spins = 0;
-    while (srv.HookErrors() < n && spins < 200) { Fiber.Sleep(5); spins += 1; }
+    while (srv.HookErrors() < n && spins < 200) { Fiber.Sleep(5); spins++; }
     return srv.HookErrors();
 }
 
@@ -995,7 +1033,7 @@ fn waitHookErrors(srv, n: int) {
 // the client can be back before the entry exists.
 fn waitSeen(arr, n: int) {
     let tries = 0;
-    while (len(arr) < n && tries < 500) { Fiber.Sleep(1); tries += 1; }
+    while (len(arr) < n && tries < 500) { Fiber.Sleep(1); tries++; }
     return len(arr);
 }
 
@@ -1045,6 +1083,41 @@ fn test_timing() {
     checkEq(gAccess[len(gAccess) - 1].timing, nil, "entry.timing is nil when off");
 }
 
+// tlsProxy: clients reach the server over TLS through a proxy, so req.secure holds, cookies default to Secure,
+// and HSTS goes out on every response, the server's own errors included.
+fn test_tls_proxy() {
+    Console.WriteLine("== tlsProxy and hsts ==");
+    let srv = new HttpServer({ port: 0, host: "127.0.0.1", tlsProxy: true, hsts: { maxAge: 60, includeSubDomains: true, preload: true } });
+    srv.Get("/",       fn(req, res) { res.Text("secure=" + str(req.secure)); });
+    srv.Get("/cookie", fn(_req, res) { res.SetCookie("a", "b").Text("ok"); });
+    srv.Get("/own",    fn(_req, res) { res.Header("Strict-Transport-Security", "max-age=5").Text("ok"); });
+    srv.Get("/boom",   fn(_req, _res) { throw(1, "handler bug"); });
+    let port = srv.ListenAsync();
+    let hsts = "max-age=60; includeSubDomains; preload";
+    let r = req1(port, "GET", "/");
+    check(r != nil && r.body == "secure=true", "req.secure holds behind a TLS proxy");
+    checkEq(Object.TryGet(r.headers, "strict-transport-security", ""), hsts, "  and HSTS goes out, its options rendered");
+    check(String.Contains(rawHeaders(port, "GET /cookie HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"), "a=b; Path=/; SameSite=Lax; HttpOnly; Secure"),
+          "  a cookie defaults to Secure");
+    let e5 = req1(port, "GET", "/boom");
+    let e4 = request(port, "NOTAREQUEST\r\n\r\n", false);
+    check(e5 != nil && e5.code == 500 && Object.TryGet(e5.headers, "strict-transport-security", "") == hsts
+          && e4 != nil && e4.code == 400 && Object.TryGet(e4.headers, "strict-transport-security", "") == hsts,
+          "  on the server's own 500 and 400 too");
+    checkEq(countLines(rawHeaders(port, "GET /own HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"), "Strict-Transport-Security: max-age=5"), 1,
+            "  a handler's own value wins, sent once");
+    srv.Stop(500);
+
+    // Without TLS on the client's side the option sends nothing: a browser ignores HSTS over plain HTTP.
+    let plain = new HttpServer({ port: 0, host: "127.0.0.1", hsts: true });
+    plain.Get("/", fn(req, res) { res.Text("secure=" + str(req.secure)); });
+    let p2 = plain.ListenAsync();
+    let r2 = req1(p2, "GET", "/");
+    check(r2 != nil && r2.body == "secure=false" && !Object.HasKey(r2.headers, "strict-transport-security"),
+          "hsts on a plain listener sends nothing");
+    plain.Stop(500);
+}
+
 fn test_hook_failures() {
     Console.WriteLine("== throwing hooks ==");
 
@@ -1085,11 +1158,19 @@ fn test_hook_failures() {
     checkEq(waitHookErrors(srv2, 2), 2, "async OnAccess exceptions are counted");
     srv2.Stop(500);
 
-    // A failed handshake runs OnTlsError; a pkcs12 file that does not exist
-    // makes every handshake fail without needing a certificate.
-    if (Stream.TlsServerAvailable()) {
+    // A failed handshake runs OnTlsError: plain HTTP sent to the TLS port fails
+    // every handshake. Listen loads the certificate, so it must be a real one.
+    if (Stream.TlsServerAvailable() && Os.Which("openssl") != nil) {
+        let dir  = Directory.CreateTemp("flaris_tlshook");
+        let key  = Path.Combine(dir, "key.pem");
+        let cert = Path.Combine(dir, "cert.pem");
+        let p12  = Path.Combine(dir, "server.p12");
+        Os.RunEx("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-keyout", key, "-out", cert,
+                             "-days", "2", "-nodes", "-subj", "/CN=localhost"], { Stdin: "" });
+        Os.RunEx("openssl", ["pkcs12", "-export", "-out", p12, "-inkey", key, "-in", cert, "-passout", "pass:x"],
+                 { Stdin: "" });
         let srv3 = new HttpServer({ port: 0, idleTimeoutMs: 400, readTimeoutMs: 1000,
-                                    tls: { pkcs12File: "/nonexistent/flaris-test.p12", password: "x" } });
+                                    tls: { pkcs12File: p12, password: "x" } });
         srv3.OnTlsError(fn(_peer, _msg) { throw(9, "tls hook failed"); });
         let port3 = srv3.ListenAsync();
         iter (i from 0 to 2) {
@@ -1103,6 +1184,7 @@ fn test_hook_failures() {
         checkEq(waitHookErrors(srv3, 2), 2, "a throwing OnTlsError is contained, once per handshake");
         check(srv3.IsRunning(), "the TLS server is still running after OnTlsError threw");
         srv3.Stop(500);
+        Directory.DeleteAll(dir);
     }
     return 0;
 }
@@ -1366,6 +1448,13 @@ fn test_file_semantics() {
         "GET /pub/hello.txt HTTP/1.1\r\nHost: t\r\nIf-Modified-Since: " + lm
         + "\r\nConnection: close\r\n\r\n", false);
     checkEq(ims.code, 304, "If-Modified-Since revalidates to 304");
+    // The obsolete RFC 850 and asctime forms of the date are read too.
+    let lmAt = HttpUtil.ParseDate(lm);
+    foreach (old in [Time.Format(lmAt, "%A, %d-%b-%y %H:%M:%S GMT"), Time.Format(lmAt, "%a %b %e %H:%M:%S %Y")]) {
+        let o = request(gPort, "GET /pub/hello.txt HTTP/1.1\r\nHost: t\r\nIf-Modified-Since: " + old
+            + "\r\nConnection: close\r\n\r\n", false);
+        checkEq(o.code, 304, "If-Modified-Since as " + old);
+    }
 
     // Byte ranges. "static-content" is 14 bytes.
     let rg = request(gPort,
@@ -1448,6 +1537,8 @@ fn test_response_framing() {
     let ro = req1(gPort, "GET", "/own-date");
     checkEq(Object.TryGet(ro.headers, "date", ""), "Thu, 01 Jan 1970 00:00:00 GMT",
             "handler Date is not overwritten");
+    checkEq(countLines(rawHeaders(gPort, "GET /own-date HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"),
+                       "X-Content-Type-Options"), 1, "a handler's own nosniff is sent once");
 
     // 40 KB string body - above the coalescing threshold, so header and body
     // are written separately and every byte must still land.
@@ -1504,6 +1595,11 @@ fn test_static_exposure() {
         let escd = req1(gPort, "GET", "/pub/escapedir/flaris_outside_root.txt");
         checkEq(escd.code, 404, "a symlinked directory is not traversed");
         check(!String.Contains(escd.body, "OUTSIDE_THE_ROOT"), "symlinked directory target not disclosed");
+
+        // A precompressed sidecar that is a symlink counts as absent: the real file goes out.
+        let side = request(gPort, "GET /gz/plain.txt HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\n"
+                                + "Connection: close\r\n\r\n", false);
+        checkEq(side.body, "PLAIN", "a symlinked .gz sidecar is not followed");
     }
 
     // The guards are opt-out: with them off, dotfiles and symlinks are served.
@@ -1526,11 +1622,6 @@ fn test_static_exposure() {
 // ---------------------------------------------------------------------------
 fn test_gzip_sidecar() {
     Console.WriteLine("== gzip sidecar ==");
-
-    if (!File.Exists(Path.Combine(gStaticDir, "zipped.txt.gz"))) {
-        Console.WriteLine("   (gzip(1) unavailable - skipped)");
-        return 0;
-    }
 
     // Client takes gzip: the sidecar answers, with the original file's type.
     let gz = request(gPort,
@@ -1583,13 +1674,13 @@ fn test_request_object() {
     checkEq(j.missing, "dflt",            "header default when absent");
     check(String.Contains(j.peer, "127.0.0.1"), "peer address recorded");
 
-    // req.headers: lowercased names, the value with its leading whitespace
-    // removed, and the last of a repeated header.
+    // req.headers: lowercased names, the value without the whitespace around
+    // it (RFC 9110 5.5), and the last of a repeated header.
     let hr = request(gPort, "GET /headers HTTP/1.1\r\nHost: t\r\nX-Mixed-Case:   v1 \r\n"
         + "X-Dup: first\r\nx-dup: second\r\nX-Empty:\r\nX-Utf8: " + "åäö"
         + "\r\nConnection: close\r\n\r\n", false);
     let hj = Json.Parse(hr.body);
-    checkEq(hj["x-mixed-case"], "v1 ", "header value left-trimmed only");
+    checkEq(hj["x-mixed-case"], "v1", "header value trimmed at both ends");
     checkEq(hj["x-dup"], "second", "repeated header keeps the last value");
     checkEq(hj["x-empty"], "", "empty header value kept");
     checkEq(hj["x-utf8"], "åäö", "non-ASCII bytes allowed in a value");
@@ -1615,6 +1706,9 @@ fn test_status_helpers() {
     checkEq(HttpStatus.MimeFor("a.png"),  "image/png",                "mime png");
     checkEq(HttpStatus.MimeFor("a.json"), "application/json",         "mime json");
     checkEq(HttpStatus.MimeFor("a.zzz"),  "application/octet-stream", "mime fallback");
+    checkEq(HttpStatus.MimeFor("A.SVG"),  "image/svg+xml; charset=utf-8",   "mime svg names its charset");
+    checkEq(HttpStatus.MimeFor("a.xml"),  "application/xml; charset=utf-8", "mime xml names its charset");
+    checkEq(HttpStatus.MimeFor("v1.2/notes"), "application/octet-stream", "a dot in a directory is no extension");
     return 0;
 }
 
@@ -1727,6 +1821,9 @@ fn buildServer() {
     srv.Get("/async-slow",  asyncSlowH);
     srv.Get("/async-throw", asyncThrow);
     srv.Post("/len",    fn(req, res) { res.Text(str(req.ContentLength())); });
+    srv.Post("/sources", fn(req, res) {
+        res.Json({ q: req.Query("role"), f: req.FormValue("role"), c: req.Cookie("role"), h: req.Header("x-role") });
+    });
     srv.Put("/verb",    fn(_req, res) { res.Text("PUT"); });
     srv.Patch("/verb",  fn(_req, res) { res.Text("PATCH"); });
     srv.Query("/verb",  fn(_req, res) { res.Text("QUERY"); });
@@ -1763,7 +1860,7 @@ fn buildServer() {
         res.Bytes(b);
     });
     srv.Get("/own-date", fn(_req, res) {
-        res.Header("Date", "Thu, 01 Jan 1970 00:00:00 GMT").Text("d");
+        res.Header("Date", "Thu, 01 Jan 1970 00:00:00 GMT").Header("X-Content-Type-Options", "nosniff").Text("d");
     });
 
     // --- cookies and form bodies ---
@@ -1797,7 +1894,7 @@ fn buildServer() {
     srv.Get("/boom",   fn(_req, _res) { throw(1, "handler exploded"); });
     srv.Get("/plus/:name", fn(req, res) { res.Text(req.Param("name")); });
     srv.Get("/chunkboom", fn(_req, res) { res.StartChunked("text/plain"); res.WriteChunk("part"); throw(1, "mid-stream"); });
-    srv.Get("/silent", fn(_req, _res) { _sink = _sink + 1; });
+    srv.Get("/silent", fn(_req, _res) { _sink++; });
 
     srv.Get("/stream", fn(_req, res) {
         res.StartChunked("text/plain; charset=utf-8");
@@ -1866,7 +1963,7 @@ fn buildStreamServer() {
         // An object, not locals: a closure captures scalars by value, so
         // counting into a plain local would silently stay at zero.
         let acc = { total: 0, chunks: 0 };
-        let n = req.ReadBody(fn(b) { acc.total = acc.total + len(b); acc.chunks = acc.chunks + 1; return true; }, 0);
+        let n = req.ReadBody(fn(b) { acc.total = acc.total + len(b); acc.chunks++; return true; }, 0);
         res.Json({ n: n, total: acc.total, chunks: acc.chunks });
     });
     // Text() still works: it drains a pending body on demand.
@@ -1951,10 +2048,10 @@ fn setupStaticDir() {
     File.WriteText(Path.Combine(dir, "hello.txt"),  "static-content");
     File.WriteText(Path.Combine(dir, "page.html"),  "<p>page</p>");
     File.WriteText(Path.Combine(dir, "index.html"), "<p>index</p>");
-    // A precompressed sidecar for the { gzip: true } mount. gzip(1) is present
-    // on every platform the suite runs on; without it those checks skip.
-    File.WriteText(Path.Combine(dir, "zipped.txt"), String.Repeat("compress me. ", 200));
-    Os.Execute("gzip -k -9 -f '" + Path.Combine(dir, "zipped.txt") + "' 2>/dev/null");
+    // A precompressed sidecar for the { gzip: true } mount.
+    let zipped = String.Repeat("compress me. ", 200);
+    File.WriteText(Path.Combine(dir, "zipped.txt"), zipped);
+    File.WriteAllBytes(Path.Combine(dir, "zipped.txt.gz"), Deflate.Gzip(zipped));
 
     // Files that must never be served, and a symlink escaping the mount root.
     File.WriteText(Path.Combine(dir, ".env"), "SECRET_TOKEN=hunter2");
@@ -1965,10 +2062,12 @@ fn setupStaticDir() {
     File.WriteText(Path.Combine(dir, "sub", "a.b.txt"), "DOTTED_NAME_OK");
     Directory.Ensure(Path.Combine(dir, ".well-known"));
     File.WriteText(Path.Combine(dir, ".well-known", "probe.txt"), "WELLKNOWN_OK");
-    File.WriteText(Path.Combine(Os.TempDir(), "flaris_outside_root.txt"), "OUTSIDE_THE_ROOT");
-    Os.Execute("ln -sf '" + Path.Combine(Os.TempDir(), "flaris_outside_root.txt")
-               + "' '" + Path.Combine(dir, "escape.txt") + "' 2>/dev/null");
-    Os.Execute("ln -sf '" + Os.TempDir() + "' '" + Path.Combine(dir, "escapedir") + "' 2>/dev/null");
+    File.WriteText(Path.Combine(dir, "plain.txt"), "PLAIN"); // before the outside file, so its link looks fresh
+    let outside = Path.Combine(Os.TempDir(), "flaris_outside_root.txt");
+    File.WriteText(outside, "OUTSIDE_THE_ROOT");
+    File.CreateSymlink(outside, Path.Combine(dir, "escape.txt"));
+    File.CreateSymlink(Os.TempDir(), Path.Combine(dir, "escapedir"));
+    File.CreateSymlink(outside, Path.Combine(dir, "plain.txt.gz"));
     return dir;
 }
 
@@ -2014,6 +2113,7 @@ fn async Main() {
     test_access_log();
     test_timing();
     test_hook_failures();
+    test_tls_proxy();
     test_graceful_shutdown();
     test_file_semantics();
     test_gzip_sidecar();

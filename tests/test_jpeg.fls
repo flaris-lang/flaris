@@ -15,8 +15,8 @@ global passed = 0;
 global failed = 0;
 
 fn check(cond, label: string) {
-    if (cond) { passed += 1; }
-    else { failed += 1; Console.WriteLine("FAIL: " + label); }
+    if (cond) { passed++; }
+    else { failed++; Console.WriteLine("FAIL: " + label); }
 }
 
 // How many pixels differ, and by how much at most in any channel.
@@ -27,7 +27,7 @@ fn compare(a: block, b: block, n: int) {
         let x = a[i];
         let y = b[i];
         if (x != y) {
-            bad += 1;
+            bad++;
             iter (sh from 0 to 4) {
                 let d = Math.Abs(((x >> (sh * 8)) & 255) - ((y >> (sh * 8)) & 255));
                 if (d > worst) { worst = d; }
@@ -49,7 +49,7 @@ fn testFixtures() {
         let ref = Png.Load("./tests/jpeg/" + name + ".png");
         check(img != nil, name + ": decodes");
         if (img == nil) { continue; }
-        count += 1;
+        count++;
         let w = Convert.ParseInt(f[1]);
         let h = Convert.ParseInt(f[2]);
         check(img.Width == w && img.Height == h && len(img.Pixels) == w * h, name + ": " + str(w) + "x" + str(h));
@@ -64,6 +64,22 @@ fn testFixtures() {
               name + ": Info reads the same from the headers alone");
     }
     check(count == 18, "all 18 fixtures were read");
+}
+
+// A side x side progressive gray JPEG, flat 128: one DC scan whose only code,
+// one 0 bit, is "no change", so its data is a zero bit per block.
+fn flatProgressive(side: int): block {
+    let blocks = ((side + 7) / 8) * ((side + 7) / 8);
+    let head = [0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0];
+    iter (i from 0 to 64) { Array.Append(head, 1); }
+    foreach (x in [0xFF, 0xC2, 0, 11, 8, side >> 8, side & 255, side >> 8, side & 255, 1, 1, 0x11, 0,
+                   0xFF, 0xC4, 0, 20, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                   0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 0, 0]) { Array.Append(head, x); }
+    let b = Buffer.Create(len(head) + (blocks + 7) / 8 + 2, 1);
+    iter (i from 0 to len(head)) { b[i] = head[i]; }
+    b[len(b) - 2] = 0xFF;
+    b[len(b) - 1] = 0xD9;
+    return b;
 }
 
 fn testRefusals() {
@@ -82,7 +98,7 @@ fn testRefusals() {
         let n = len(b);
         iter (k from 1 to 20) {
             let part = Buffer.Slice(b, 0, n * k / 20);
-            try { if (Jpeg.Decode(part) == nil) { cuts += 1; } } catch (_e) { raised += 1; }
+            try { if (Jpeg.Decode(part) == nil) { cuts++; } } catch (_e) { raised++; }
         }
     }
     check(cuts == 76 && raised == 0, "a file cut short anywhere gives nil (" + str(cuts) + " of 76, " + str(raised) + " raised)");
@@ -96,7 +112,7 @@ fn testRefusals() {
 
     // Lossless (SOF3), arithmetic coding (SOF9) and 12-bit samples are refused.
     var sof = 2;
-    while (!(good[sof] == 0xFF && good[sof + 1] == 0xC0)) { sof += 1; }
+    while (!(good[sof] == 0xFF && good[sof + 1] == 0xC0)) { sof++; }
     foreach (m in [0xC3, 0xC9]) {
         let x = Buffer.Slice(good, 0, len(good));
         x[sof + 1] = m;
@@ -105,6 +121,22 @@ fn testRefusals() {
     let deep = Buffer.Slice(good, 0, len(good));
     deep[sof + 4] = 12;
     check(Jpeg.Decode(deep) == nil, "12-bit samples are refused");
+
+    // A progressive image keeps a coefficient per sample until its last scan:
+    // past the 16 M items one array holds, it still decodes.
+    let big = Jpeg.Decode(flatProgressive(4100));
+    check(big != nil && big.Width == 4100 && big.Progressive && big.Pixels[0] == 0xFF808080
+          && big.Pixels[4100 * 4100 - 1] == 0xFF808080, "a 16.8 M pixel progressive image decodes");
+
+    // A marker early in the scan data ends it: the blocks after it would be
+    // decoded from zero bits, so the image is damaged and gives nil.
+    var sos = 2;
+    while (!(good[sos] == 0xFF && good[sos + 1] == 0xDA)) { sos++; }
+    let early = Buffer.Slice(good, 0, len(good));
+    let at = sos + 2 + Buffer.ReadU16At(good, sos + 2, true) + 16;
+    early[at] = 0xFF;
+    early[at + 1] = 0xD9;
+    check(good[at - 1] != 0xFF && Jpeg.Decode(early) == nil, "a marker early in the scan data gives nil, not an image from zeros");
 }
 
 fn testGraphics() {
@@ -125,10 +157,35 @@ fn testGraphics() {
     check(canvas.GetPixel(10, 10) == gray.Pixels[10 * 45 + 10], "DrawImage composites a JPEG");
 }
 
+global _sink = 0;
+
+fn bench(name: string, f: fn, n: int) {
+    f(); f(); f();
+    let t0: int = Time.Ticks();
+    iter (i from 0 to n) { f(); }
+    let dt: int = Time.Ticks() - t0;
+    Console.WriteLine(
+        String.PadRight(name, 48),
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToMs(dt)]), 9), " ms  ",
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToUs(dt) / float(n)]), 11), " µs/call"
+    );
+}
+
+fn benchmarks() {
+    Console.WriteLine("");
+    Console.WriteLine("--- Benchmarks ---");
+    let base = File.ReadAllBytes("./tests/jpeg/q75_420.jpg");
+    let prog = File.ReadAllBytes("./tests/jpeg/progressive_420.jpg");
+    bench("Jpeg.Info", fn() { _sink = _sink + Jpeg.Info(base).Width; }, 2000);
+    bench("Jpeg.Decode baseline 4:2:0", fn() { _sink = _sink + Jpeg.Decode(base).Width; }, 20);
+    bench("Jpeg.Decode progressive 4:2:0", fn() { _sink = _sink + Jpeg.Decode(prog).Width; }, 20);
+}
+
 fn Main(): int {
     testFixtures();
     testRefusals();
     testGraphics();
+    benchmarks();
     Console.WriteLine("");
     Console.WriteLine("Tests run: " + str(passed + failed) + ", failed: " + str(failed));
     if (failed == 0) { Console.WriteLine("✅ All JPEG tests passed!"); }

@@ -35,8 +35,8 @@ fn esc(s: string): string {
 }
 
 fn check(cond, label: string) {
-    if (cond) { passed += 1; }
-    else { failed += 1; Console.WriteLine("FAIL: " + label); }
+    if (cond) { passed++; }
+    else { failed++; Console.WriteLine("FAIL: " + label); }
 }
 
 // Generated from the AWS SigV4 test suite: 37 cases.
@@ -166,7 +166,7 @@ fn testBotocore() {
     let auth = { accessKeyId: "K", secretAccessKey: "S", region: "us-east-1", service: "s3" };
     let r = SigV4.Sign("PUT", "http://h/b/k", { "x-amz-date": "stale" }, "x", auth, { time: BOTO_TIME });
     var dates = 0;
-    foreach (_v, k in r.headers) { if (String.ToLower(k) == "x-amz-date") { dates += 1; } }
+    foreach (_v, k in r.headers) { if (String.ToLower(k) == "x-amz-date") { dates++; } }
     check(dates == 1 && r.headers["X-Amz-Date"] == "20261128T120000Z", "a caller's X-Amz-Date is replaced, not sent twice");
     check(String.Contains(r.canonicalRequest, "x-amz-content-sha256:" + Hash.Sha256("x")), "S3 signs the body hash");
     var threw = false;
@@ -178,6 +178,8 @@ fn testBotocore() {
 }
 
 // ---------------------------------------------------------------- the fake S3
+
+global _blob64k = Buffer.Create(65536, 1);
 
 const FAKE_KEY = "AKIAFAKEFAKEFAKE";
 const FAKE_SECRET = "fake/secret+key";
@@ -282,7 +284,7 @@ fn fakeS3(req, res) {
         return;
     }
     if (req.method == "PUT") {
-        _etags += 1;
+        _etags++;
         let meta = {};
         foreach (v, k in req.headers) { if (String.StartsWith(k, "x-amz-meta-")) { meta[k] = v; } }
         let b = req.body ?? "";
@@ -444,11 +446,49 @@ fn testLive() {
     check(s3.Request("DELETE", bucket, nil, nil, nil).ok, "delete the bucket again");
 }
 
+// ---------------------------------------------------------------- benchmarks
+
+global _sink = 0;
+
+fn bench(name: string, f: fn, n: int) {
+    f(); f(); f();
+    let t0: int = Time.Ticks();
+    iter (i from 0 to n) { f(); }
+    let dt: int = Time.Ticks() - t0;
+    Console.WriteLine(
+        String.PadRight(name, 48),
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToMs(dt)]), 9), " ms  ",
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToUs(dt) / float(n)]), 11), " µs/call"
+    );
+}
+
+// The round trips go to the fake S3 in this process, which checks each signature.
+fn benchmarks() {
+    Console.WriteLine("");
+    Console.WriteLine("--- Benchmarks ---");
+    let auth = { accessKeyId: BOTO_KEY, secretAccessKey: BOTO_SECRET, region: "us-east-1", service: "s3" };
+    let url = "https://bucket.s3.amazonaws.com/photos/2026/a%20b.jpg?list-type=2&prefix=x";
+    bench("SigV4.Sign, S3 GET", fn() { _sink = _sink + len(SigV4.Sign("GET", url, nil, nil, auth, { time: BOTO_TIME }).signature); }, 2000);
+    bench("SigV4.Sign, S3 PUT of 64 KB", fn() { _sink = _sink + len(SigV4.Sign("PUT", url, nil, _blob64k, auth, { time: BOTO_TIME }).signature); }, 500);
+    bench("SigV4.Presign", fn() { _sink = _sink + len(SigV4.Presign("GET", url, auth, 3600, { time: BOTO_TIME })); }, 2000);
+
+    let srv = new HttpServer({ port: 0, host: "127.0.0.1" });
+    srv.OnRequest(fakeS3);
+    let port = srv.ListenAsync();
+    let s3 = new S3({ endpoint: "http://127.0.0.1:" + str(port), accessKeyId: FAKE_KEY, secretAccessKey: FAKE_SECRET, region: "eu-north-1" });
+    iter (i from 0 to 20) { s3.Put("bench", "k/" + str(i), "value " + str(i), nil); }
+    bench("S3 Put round trip", fn() { _sink = _sink + s3.Put("bench", "k/0", "value", nil).status; }, 200);
+    bench("S3 Get round trip", fn() { _sink = _sink + len(s3.Get("bench", "k/1", nil).body); }, 200);
+    bench("S3 List of 20, round trip", fn() { _sink = _sink + len(s3.List("bench", { prefix: "k/" }).objects); }, 100);
+    srv.Stop();
+}
+
 fn Main(): int {
     testSuite();
     testBotocore();
     testClient();
     testLive();
+    benchmarks();
     Console.WriteLine("");
     Console.WriteLine("Tests run: " + str(passed + failed) + ", failed: " + str(failed));
     if (failed == 0) { Console.WriteLine("✅ All S3 tests passed!"); }

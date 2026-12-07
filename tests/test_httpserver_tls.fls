@@ -15,6 +15,7 @@
 
 import { HttpServer } from library("HttpServer", "1.0");
 import { Https } from library("Https", "1.0");
+import { Http } from library("Http", "1.0");
 import { HttpUtil } from library("HttpUtil", "1.0");
 
 global testsRun    = 0;
@@ -25,9 +26,9 @@ const SCRIPT   = "tests/test_httpserver_tls.fls";
 const PASSWORD = "testpass";
 
 fn check(cond, msg) {
-    testsRun = testsRun + 1;
+    testsRun++;
     if (!cond) {
-        testsFailed = testsFailed + 1;
+        testsFailed++;
         Console.WriteLine("FAIL: ", msg);
     } else {
         Console.WriteLine("ok:   ", msg);
@@ -36,9 +37,9 @@ fn check(cond, msg) {
 }
 
 fn checkEq(actual, expected, msg) {
-    testsRun = testsRun + 1;
+    testsRun++;
     if (actual != expected) {
-        testsFailed = testsFailed + 1;
+        testsFailed++;
         Console.WriteLine("FAIL: ", msg, " expected=", expected, " got=", actual);
     } else {
         Console.WriteLine("ok:   ", msg);
@@ -75,7 +76,8 @@ fn async serve(dir: string) {
             pkcs12File:         Path.Combine(dir, "server.p12"),
             password:           PASSWORD,
             handshakeTimeoutMs: 5000
-        }
+        },
+        hsts: true
     });
 
     // The client sends plain HTTP to this port on purpose; report it.
@@ -97,13 +99,21 @@ fn async serve(dir: string) {
 
     srv.Static("/pub", Path.Combine(dir, "pub"));
 
+    // A plain listener an https redirect points down to.
+    let plain = new HttpServer({ port: 0, host: "127.0.0.1" });
+    plain.Get("/land", fn(_req, res) { res.Text("landed"); });
+    plain.ListenAsync();
+    srv.Get("/down", fn(_req, res) { res.Redirect("http://127.0.0.1:" + str(plain.Port()) + "/land", 307); });
+    srv.Get("/up",   fn(_req, res) { res.Redirect("/json", 307); });
+
     srv.ListenAsync();
-    Console.WriteLine("TLS_READY ", srv.Port(), " secure=", srv.IsSecure());
+    Console.WriteLine("TLS_READY ", srv.Port(), " secure=", srv.IsSecure(), " plain=", plain.Port());
 
     let stdin = Stream.Stdin();
     var line = await Stream.ReadLineAsync(stdin);
     while (line != nil) { line = await Stream.ReadLineAsync(stdin); }
     srv.Stop(1000);
+    plain.Stop(1000);
     return 0;
 }
 
@@ -190,7 +200,7 @@ fn async waitForLine(out, prefix: string, timeoutMs: int) {
     return nil;
 }
 
-fn async runChecks(dir: string, port: int, out) {
+fn async runChecks(dir: string, port: int, plainPort: int, out) {
     let base = "https://127.0.0.1:" + str(port);
 
     Console.WriteLine("\n[ Handshake and request ]");
@@ -198,8 +208,20 @@ fn async runChecks(dir: string, port: int, out) {
     checkEq(root == nil ? 0 : root.status, 200, "GET / over TLS");
     check(root != nil && String.Contains(root.body, "secure=true"), "  req.secure is true");
     check(root != nil && Object.TryGet(root.headers, "date", "") != "", "  Date header present");
+    checkEq(root == nil ? "" : Object.TryGet(root.headers, "strict-transport-security", ""), "max-age=31536000", "  HSTS with the hsts option");
     check(root != nil && String.Contains(Object.TryGet(root.headers, "server", "") ?? "", "Flaris"),
           "  Server header");
+
+    Console.WriteLine("\n[ Redirects ]");
+    let up = Https.GetInsecure(base + "/up");
+    check(up != nil && up.status == 200 && String.Contains(up.body, "42"), "a redirect within https is followed");
+    let landed = Http.Get("http://127.0.0.1:" + str(plainPort) + "/land");
+    check(landed != nil && landed.body == "landed", "the plain endpoint answers directly");
+    checkEq(Https.GetInsecure(base + "/down"), nil, "a redirect from https down to http is not followed");
+    if (Os.Which("curl") != nil) {
+        let viaCurl = Http.Curl(base + "/down", { insecure: true, timeout: 5 });
+        checkEq(viaCurl == nil ? 0 : viaCurl.status, 307, "  nor by Http.Curl, which returns the 307");
+    }
 
     // The certificate really is the one generated here, not an accidental plaintext path.
     let conn = Stream.ConnectTls("127.0.0.1", port, { insecure: true, timeoutMs: 5000 });
@@ -210,6 +232,21 @@ fn async runChecks(dir: string, port: int, out) {
 
     let js = Https.GetInsecure(base + "/json");
     check(js != nil && String.Contains(js.body, "\"ok\":true"), "GET /json");
+
+    Console.WriteLine("\n[ Pinning ]");
+    let fp = fingerprint(Path.Combine(dir, "cert.pem")) ?? "";
+    var colons = "";
+    iter (i from 0 to 32) { colons = colons + (i > 0 ? ":" : "") + String.Substr(fp, 2 * i, 2); }
+    checkEq(Https.Get(base + "/json"), nil, "without a pin the self-signed certificate is refused");
+    let pinned = Http.Request("GET", base + "/json", nil, nil, nil, { pin: fp });
+    checkEq(pinned == nil ? 0 : pinned.status, 200, "the pinned certificate is accepted");
+    checkEq(Http.Request("GET", base + "/json", nil, nil, nil, { pin: String.Repeat("0", 64), insecure: true }), nil,
+            "a certificate the pin does not name ends the request, insecure or not");
+    let listed = Http.Request("GET", base + "/json", nil, nil, nil,
+                              Https.Transport({ pin: [String.Repeat("0", 64), String.ToUpper(colons)] }));
+    checkEq(listed == nil ? 0 : listed.status, 200, "  one of a list, in openssl's form, through Https.Transport");
+    let pinnedAsync = await Http.RequestAsync("GET", base + "/json", nil, nil, nil, { pin: fp });
+    checkEq(pinnedAsync == nil ? 0 : pinnedAsync.status, 200, "  and from an async request");
 
     Console.WriteLine("\n[ Keep-alive ]");
     let first  = conn == nil ? nil : exchange(conn, "/");
@@ -248,6 +285,22 @@ fn async runChecks(dir: string, port: int, out) {
     let after = Https.GetInsecure(base + "/json");
     checkEq(after == nil ? 0 : after.status, 200, "server still serving after a failed handshake");
 
+    // The server takes TLS 1.2 or newer with ECDHE key exchange only, not the OS default's 3DES, SHA-1 and plain-RSA
+    // suites. An OpenSSL 3 client offers TLS 1.1 and 3DES only at security level 0, a setting LibreSSL does not know.
+    Console.WriteLine("\n[ Cipher suites ]");
+    let ver = Os.RunEx("openssl", ["version"], { Stdin: "", Timeout: 10000 });
+    let level = (ver != nil && String.Contains(ver.Stdout, "LibreSSL")) ? "" : ":@SECLEVEL=0";
+    let suite = fn(proto: string, name: string) {
+        let r = Os.RunEx("openssl", ["s_client", "-connect", "127.0.0.1:" + str(port), proto, "-cipher", name + level],
+                         { Stdin: "", Timeout: 10000 });
+        return r != nil && String.Contains(r.Stdout, "Cipher is " + name);
+    };
+    check(suite("-tls1_2", "ECDHE-RSA-AES128-GCM-SHA256"), "ECDHE with AES-GCM is accepted");
+    check(!suite("-tls1_1", "ECDHE-RSA-AES128-SHA"), "TLS 1.1 is refused");
+    check(!suite("-tls1_2", "ECDHE-RSA-AES128-SHA"), "CBC with SHA-1 is refused, also with ECDHE");
+    check(!suite("-tls1_2", "AES128-GCM-SHA256"), "plain-RSA key exchange is refused");
+    check(!suite("-tls1_2", "DES-CBC3-SHA"), "3DES is refused");
+
     Console.WriteLine("\n[ Stalled handshakes ]");
     // One peer connects and sends nothing, another sends the first six bytes of
     // a ClientHello and stops. Each waits out the 5 s handshake timeout on its
@@ -267,6 +320,13 @@ fn async runChecks(dir: string, port: int, out) {
     check(took < 2000, "  without waiting for them (" + str(took) + " ms)");
     if (silent != nil) { Stream.Close(silent); }
     if (partial != nil) { Stream.Close(partial); }
+
+    Console.WriteLine("\n[ Certificate checked at Listen ]");
+    let bad = new HttpServer({ port: 0, host: "127.0.0.1",
+                               tls: { pkcs12File: Path.Combine(dir, "server.p12"), password: "wrong" } });
+    let msg = "";
+    try { bad.ListenAsync(); bad.Stop(); } catch (e) { msg = e.Error; }
+    check(String.Contains(msg, "cannot serve TLS: PKCS#12 import failed"), "a wrong password fails Listen, with the reason");
 
     Console.WriteLine("===========================");
     Console.WriteLine("Tests run:", testsRun, " failed:", testsFailed);
@@ -317,7 +377,8 @@ fn async Main() {
         check(false, "server starts (got " + str(ready) + ")");
     } else {
         check(String.Contains(ready, "secure=true"), "server reports IsSecure()");
-        await runChecks(dir, Convert.ParseInt(String.Split(ready, " ")[1]) ?? 0, srv.Stdout);
+        let plainPort = Convert.ParseInt(String.Substr(ready, String.LastIndexOf(ready, "=") + 1)) ?? 0;
+        await runChecks(dir, Convert.ParseInt(String.Split(ready, " ")[1]) ?? 0, plainPort, srv.Stdout);
     }
 
     Stream.Close(srv.Stdin);

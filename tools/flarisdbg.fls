@@ -16,9 +16,6 @@
 //   COMMANDS    the (fdb) prompt, one method per command.
 //   SESSION     start the VM, connect, configure, then serve stops until the program ends.
 //
-// What the built-in prompt had and this tool does not:
-//   `stack`         dropped: the operand stack is VM internals and DAP does not carry it.
-//   `b :<line>`     a breakpoint in any file; setBreakpoints always names one.
 // A VM without setFunctionBreakpoints answers `b <function>` with "not supported", lists other fibers' state
 // as "?" and may show the program's output after the stop it led up to.
 //
@@ -149,10 +146,12 @@ fn unquote(s) {
 
 class Fdb {
     let dap = nil;
-    let thread: int = 0;   // the fiber that stopped
-    let frames = [];       // its stack, innermost first
+    let thread: int = 0;   // the fiber that stopped: steps and `c` are its
+    let viewed: int = 0;   // the fiber whose stack is shown: the stopped one until `fiber <id>`
+    let frames = [];       // the viewed fiber's stack, innermost first
     let level: int = 0;    // the selected frame
     let breaks = [];       // {id, file, line, vmId, hits}; ids are ours, the VM renumbers on every resend
+    let watching = "";     // the watched address as the VM names it ("0xA000"); the VM watches one
     let nextId: int = 1;
     let lastStep = "";     // an empty line repeats it
 
@@ -281,7 +280,7 @@ class Fdb {
         let after = -1;
         foreach (ins in r.body.instructions) {
             let ip = this.IpOf(ins.address);
-            if (ip >= cur) after = after + 1;
+            if (ip >= cur) after++;
             if (after >= half) break;
             Console.WriteLine((ip == cur ? ">> " : "   ") + "[" + String.PadLeft("" + ip, 4, '0') + "] " + ins.instruction);
         }
@@ -299,11 +298,26 @@ class Fdb {
             let close = String.IndexOf(t.name, ")");
             let state = open >= 0 && close > open ? String.Substr(t.name, open + 1, close - open - 1) : "?";
             let wait = close > open ? String.Trim(String.Substr(t.name, close + 1)) : "";
-            let row = (t.id == this.thread ? "->" : "  ") + " #" + String.PadRight("" + t.id, 3) + " " +
+            let row = (t.id == this.viewed ? "->" : "  ") + " #" + String.PadRight("" + t.id, 3) + " " +
                 String.PadRight(state, 11) + " frames=" + String.PadRight("" + len(fr), 3) +
                 (len(fr) == 0 ? "  <no frames>" : "  " + fr[0].name + " (" + fr[0].source.path + ":" + fr[0].line + ")");
             Console.WriteLine(row + (wait == "" ? "" : "  " + wait));
         }
+    }
+
+    // `fiber [<id>]`: show another fiber's stack; without an id, the stopped fiber's again.
+    fn async CmdFiber(arg) {
+        let id = arg == "" ? this.thread : Convert.ParseInt(arg) ?? -1;
+        let st = await this.dap.Request("stackTrace", { threadId: id });
+        let fr = st.success ? st.body.stackFrames : [];
+        if (len(fr) == 0) {
+            Console.WriteLine("no fiber " + arg + " with frames to show");
+            return;
+        }
+        this.viewed = id;
+        this.frames = fr;
+        this.level = 0;
+        Console.WriteLine("[fiber " + id + "] " + this.FrameLine(0));
     }
 
     // DAP replaces a whole set on every change: the line breakpoints of one file, or all function breakpoints.
@@ -357,7 +371,7 @@ class Fdb {
             Console.WriteLine(isFunction ? arg + ": " + b.message : "cannot set a breakpoint at '" + arg + "'");
             return;
         }
-        this.nextId = this.nextId + 1;
+        this.nextId++;
         Console.WriteLine("breakpoint " + b.id + " at " + this.Where(b) + (isFunction ? " (" + arg + ")" : ""));
     }
 
@@ -394,6 +408,35 @@ class Fdb {
     fn CmdInfo() {
         if (len(this.breaks) == 0) Console.WriteLine("no breakpoints");
         foreach (b in this.breaks) Console.WriteLine("  " + b.id + "  " + this.Where(b) + "  hits=" + b.hits);
+        if (this.watching != "") Console.WriteLine("  watch  " + this.watching);
+    }
+
+    // `watch <address>`: a number, or a variable holding one (a pointer, Buffer.GetAddress); replaces the last.
+    fn async CmdWatch(arg) {
+        let addr = arg;
+        if (arg != "" && !(arg[0] >= '0' && arg[0] <= '9') && len(this.frames) > 0) {
+            let r = await this.dap.Request("evaluate", { expression: arg, frameId: this.frames[this.level].id, context: "repl" });
+            if (r.success && r.body.type == "int") addr = r.body.result;
+        }
+        let info = await this.dap.Request("dataBreakpointInfo", { name: addr, asAddress: true });
+        let id = info.success ? info.body.dataId : nil;
+        if (id == nil) {
+            Console.WriteLine("cannot watch '" + arg + "': give an address, or a variable that holds one");
+            return;
+        }
+        await this.dap.Request("setDataBreakpoints", { breakpoints: [{ dataId: id, accessType: "readWrite" }] });
+        this.watching = id;
+        Console.WriteLine("watching " + id + ": stops at a read or write that starts there");
+    }
+
+    fn async CmdUnwatch() {
+        if (this.watching == "") {
+            Console.WriteLine("nothing is watched");
+            return;
+        }
+        await this.dap.Request("setDataBreakpoints", { breakpoints: [] });
+        Console.WriteLine("stopped watching " + this.watching);
+        this.watching = "";
     }
 
     fn CmdHelp() {
@@ -403,6 +446,9 @@ class Fdb {
         Console.WriteLine("  b [<file>:]<line>  set a line breakpoint");
         Console.WriteLine("  delete [<id>]      delete one breakpoint, or all of them");
         Console.WriteLine("  info               list breakpoints and their hit counts");
+        Console.WriteLine("  watch <address>    stop where memory at an address is read or written; a variable");
+        Console.WriteLine("                     holding the address works too. One at a time");
+        Console.WriteLine("  unwatch            stop watching it");
         Console.WriteLine("  bt                 backtrace, innermost frame first");
         Console.WriteLine("  frame <n>          select frame <n>");
         Console.WriteLine("  up / down [n]      move <n> frames outward / inward (default 1)");
@@ -411,7 +457,10 @@ class Fdb {
         Console.WriteLine("  list               source around the selected frame");
         Console.WriteLine("  dis [n]            bytecode around the selected frame, n instructions either side");
         Console.WriteLine("  fibers             every live fiber, its state and what it waits on");
+        Console.WriteLine("  fiber [<id>]       show fiber <id>'s stack (no id: the stopped fiber's); steps stay");
+        Console.WriteLine("                     with the fiber that stopped");
         Console.WriteLine("  c                  continue execution");
+        Console.WriteLine("  Ctrl-C             pause the running program");
         Console.WriteLine("  q                  quit the program");
         Console.WriteLine("  help               this list");
     }
@@ -419,6 +468,7 @@ class Fdb {
     // The banner, then commands until one resumes the program or ends it.
     fn async OnStopped(body) {
         this.thread = body.threadId ?? 0;
+        this.viewed = this.thread;
         let st = await this.dap.Request("stackTrace", { threadId: this.thread });
         this.frames = st.success ? st.body.stackFrames : [];
         this.level = 0;
@@ -429,7 +479,7 @@ class Fdb {
             let vmId = Convert.ParseInt(String.Substr(detail, 11));
             foreach (b in this.breaks) {
                 if (b.vmId == vmId) {
-                    b.hits = b.hits + 1;
+                    b.hits++;
                     detail = "Breakpoint " + b.id;
                 }
             }
@@ -481,6 +531,8 @@ class Fdb {
             else if (cmd == "b" || cmd == "break") await this.CmdBreak(arg);
             else if (cmd == "delete" || cmd == "d") await this.CmdDelete(arg);
             else if (cmd == "info") this.CmdInfo();
+            else if (cmd == "watch") await this.CmdWatch(arg);
+            else if (cmd == "unwatch") await this.CmdUnwatch();
             else if (cmd == "bt" || cmd == "backtrace" || cmd == "where") this.CmdBacktrace();
             else if (len(this.frames) == 0 && (cmd == "locals" || cmd == "p" || cmd == "print" || cmd == "l" ||
                      cmd == "list" || cmd == "dis" || cmd == "disas")) Console.WriteLine("no frame to inspect");
@@ -489,6 +541,7 @@ class Fdb {
             else if (cmd == "l" || cmd == "list") this.CmdList();
             else if (cmd == "dis" || cmd == "disas") await this.CmdDisassemble(arg);
             else if (cmd == "fibers") await this.CmdFibers();
+            else if (cmd == "fiber") await this.CmdFiber(arg);
             else if (cmd == "frame" || cmd == "f") this.SelectLevel(arg == "" ? this.level : Convert.ParseInt(arg) ?? 0);
             else if (cmd == "up") this.SelectLevel(this.level + (arg == "" ? 1 : Convert.ParseInt(arg) ?? 0));
             else if (cmd == "down") this.SelectLevel(this.level - (arg == "" ? 1 : Convert.ParseInt(arg) ?? 0));
@@ -506,6 +559,7 @@ class Fdb {
 fn usage() {
     eprint("Usage: flarisdbg [--vm=<flarisvm>] [<vm flags>] <program> [<program args>]");
     eprint("Runs <program> under the VM's debugger and stops at the start of Main; type 'help' at the (fdb) prompt.");
+    eprint("Ctrl-C pauses the running program.");
 }
 
 fn async Main(): int {
@@ -529,6 +583,8 @@ fn async Main(): int {
         usage();
         return 1;
     }
+    // Ctrl-C reaches the program's VM as well, which pauses at its next line and reports the stop: we only stay.
+    VM.OnSignal(VM.SignalNumber("SIGINT"), fn(_s) { return; });
 
     // A port a concurrent session holds makes the VM exit at once; another random one is tried.
     let child = nil;

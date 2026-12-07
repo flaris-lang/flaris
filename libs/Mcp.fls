@@ -1,0 +1,244 @@
+// =============================================================================
+// Mcp.fls - Model Context Protocol server over stdio (revision 2026-07-28): expose tools, resources and
+//   prompts to an LLM client such as Claude Code, which starts the program and talks JSON-RPC on its stdin
+//   and stdout.
+// Version: 1.0
+// Category: web
+// Keywords: mcp model context protocol llm ai agent claude tool tools json-rpc stdio
+//
+// Usage:
+//   import { McpServer } from library("Mcp", "1.0");
+//
+//   fn Main() {
+//       let s = new McpServer("weather", "1.0.0");
+//       s.AddTool("forecast", "The forecast for a city",
+//           { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+//           fn(args) { return "Sunny in " + args.city; });
+//       s.Serve(); // until the client closes stdin
+//       return 0;
+//   }
+//
+// Register the program with the client, e.g. for Claude Code:
+//   claude mcp add weather -- flarisvm /path/to/weather.fls
+//
+// The protocol owns stdout: write logs to stderr with Stream.WriteString(Stream.Stderr(), ...), never with
+// Console.
+//
+// McpServer:
+//   new McpServer(name, version)
+//   .Instructions(text)   - how a model should use the server, sent with server/discover
+//   .AddTool(name, description, inputSchema, handler)
+//       handler(args) returns a string (one text block), any other value (its JSON as text, and the value
+//       as structuredContent) or nil (no content). An exception becomes an isError result carrying its
+//       message, which the client shows to the model. An async handler is awaited.
+//   .AddResource(uri, name, mimeType, description, handler)
+//       handler(uri) returns the resource's text, or nil when it is gone (the read is then refused).
+//   .AddPrompt(name, description, arguments, handler)
+//       arguments: [{ name, description, required }]. handler(args) returns a string (one user message) or
+//       an array of { role, content } messages with string content.
+//   .Handle(line)         - one JSON-RPC message in, its response line out (nil for a notification)
+//   .Serve()              - Handle every line of stdin until it closes
+//
+// Protocol: stateless. Every request names its protocol version and the client's capabilities in
+// params._meta; server/discover reports the versions, the capabilities and the server's name. An
+// `initialize` from a client of an earlier revision is refused with the versions this server supports.
+// Resources are text; a binary (blob) resource is not supported.
+// =============================================================================
+
+const PROTOCOL_VERSION = "2026-07-28"; // the revision this server speaks
+const META_VERSION = "io.modelcontextprotocol/protocolVersion"; // request _meta: the client's revision
+const META_CAPS = "io.modelcontextprotocol/clientCapabilities"; // request _meta: required on every request
+const META_SERVER = "io.modelcontextprotocol/serverInfo"; // result _meta: this server's name and version
+const LIST_TTL_MS = 3600000; // tools, resources and prompts are fixed once Serve runs: lists keep an hour
+const PARSE_ERROR = -32700; // JSON-RPC: the line is not JSON
+const INVALID_REQUEST = -32600; // JSON-RPC: not a request object
+const METHOD_NOT_FOUND = -32601; // JSON-RPC: no such method
+const INVALID_PARAMS = -32602; // unknown tool or prompt, missing argument or _meta, resource not found
+const INTERNAL_ERROR = -32603; // a resource or prompt handler failed
+const UNSUPPORTED_VERSION = -32022; // MCP: the requested revision is not served
+
+fn _text(s) {
+    return { type: "text", text: s };
+}
+
+fn _find(items, key: string, value) {
+    foreach (it in items) {
+        if (it[key] == value) return it;
+    }
+    return nil;
+}
+
+class McpServer {
+    let name = "";
+    let version = "";
+    let instructions = "";
+    let tools = [];     // { name, description, inputSchema, handler }
+    let resources = []; // { uri, name, mimeType, description, handler }
+    let prompts = [];   // { name, description, arguments, handler }
+
+    fn Constructor(name: string, version: string) {
+        this.name = name;
+        this.version = version;
+    }
+
+    fn Instructions(text: string) {
+        this.instructions = text;
+        return this;
+    }
+
+    fn AddTool(name: string, description: string, inputSchema, handler) {
+        Array.Append(this.tools, { name: name, description: description, inputSchema: inputSchema, handler: handler });
+        return this;
+    }
+
+    fn AddResource(uri: string, name: string, mimeType: string, description: string, handler) {
+        Array.Append(this.resources, { uri: uri, name: name, mimeType: mimeType, description: description, handler: handler });
+        return this;
+    }
+
+    fn AddPrompt(name: string, description: string, arguments, handler) {
+        Array.Append(this.prompts, { name: name, description: description, arguments: arguments ?? [], handler: handler });
+        return this;
+    }
+
+    fn result(id, body) {
+        let meta = {};
+        meta[META_SERVER] = { name: this.name, version: this.version };
+        body.resultType = "complete";
+        body._meta = meta;
+        return Json.Stringify({ jsonrpc: "2.0", id: id, result: body });
+    }
+
+    fn error(id, code: int, message: string, data?) {
+        let err = { code: code, message: message };
+        if (data != nil) err.data = data;
+        return Json.Stringify({ jsonrpc: "2.0", id: id, error: err });
+    }
+
+    // A list result, cacheable for LIST_TTL_MS.
+    fn list(id, key: string, items) {
+        let body = { ttlMs: LIST_TTL_MS, cacheScope: "public" };
+        body[key] = items;
+        return this.result(id, body);
+    }
+
+    fn capabilities() {
+        let caps = {};
+        if (len(this.tools) > 0) caps.tools = {};
+        if (len(this.resources) > 0) caps.resources = {};
+        if (len(this.prompts) > 0) caps.prompts = {};
+        return caps;
+    }
+
+    fn callTool(id, p) {
+        let t = _find(this.tools, "name", p.name);
+        if (t == nil) return this.error(id, INVALID_PARAMS, "Unknown tool: " + str(p.name));
+        let res = { content: [], isError: false };
+        try {
+            let v = Fiber.Await(t.handler(p.arguments ?? {}));
+            if (Type.Of(v) == Type.String) Array.Append(res.content, _text(v));
+            else if (v != nil) {
+                res.structuredContent = v;
+                Array.Append(res.content, _text(Json.Stringify(v)));
+            }
+        } catch (e) {
+            res.isError = true;
+            Array.Append(res.content, _text(e.Error));
+        }
+        return this.result(id, res);
+    }
+
+    fn readResource(id, p) {
+        let r = _find(this.resources, "uri", p.uri);
+        let text = nil;
+        if (r != nil) {
+            try {
+                text = Fiber.Await(r.handler(p.uri));
+            } catch (e) {
+                return this.error(id, INTERNAL_ERROR, e.Error);
+            }
+        }
+        if (text == nil) return this.error(id, INVALID_PARAMS, "Resource not found", { uri: p.uri ?? "" });
+        return this.result(id, { contents: [{ uri: p.uri, mimeType: r.mimeType, text: text }], ttlMs: 0, cacheScope: "public" });
+    }
+
+    fn getPrompt(id, p) {
+        let pr = _find(this.prompts, "name", p.name);
+        if (pr == nil) return this.error(id, INVALID_PARAMS, "Unknown prompt: " + str(p.name));
+        let args = p.arguments ?? {};
+        foreach (a in pr.arguments) {
+            if (a.required == true && args[a.name] == nil) return this.error(id, INVALID_PARAMS, "Missing required argument: " + a.name);
+        }
+        let v = nil;
+        try {
+            v = Fiber.Await(pr.handler(args));
+        } catch (e) {
+            return this.error(id, INTERNAL_ERROR, e.Error);
+        }
+        let messages = [];
+        if (Type.Of(v) == Type.String) Array.Append(messages, { role: "user", content: _text(v) });
+        else {
+            foreach (m in v ?? []) Array.Append(messages, { role: m.role ?? "user", content: _text(m.content) });
+        }
+        return this.result(id, { description: pr.description, messages: messages });
+    }
+
+    // One JSON-RPC message in, the response line out; nil for a notification, which has nothing to answer.
+    fn Handle(line: string) {
+        let msg = Json.Parse(line);
+        if (msg == nil) return this.error(nil, PARSE_ERROR, "Parse error");
+        if (Type.Of(msg) != Type.Object || Type.Of(msg.method) != Type.String) return this.error(nil, INVALID_REQUEST, "Invalid request");
+        let id = msg.id;
+        if (id == nil) return nil;
+        let p = msg.params ?? {};
+        let meta = p._meta ?? {};
+        let supported = { supported: [PROTOCOL_VERSION], requested: meta[META_VERSION] ?? p.protocolVersion ?? "" };
+        if (msg.method == "initialize") return this.error(id, UNSUPPORTED_VERSION, "Unsupported protocol version", supported);
+        if (meta[META_VERSION] == nil || meta[META_CAPS] == nil) {
+            return this.error(id, INVALID_PARAMS, "Missing _meta " + (meta[META_VERSION] == nil ? META_VERSION : META_CAPS));
+        }
+        if (meta[META_VERSION] != PROTOCOL_VERSION) return this.error(id, UNSUPPORTED_VERSION, "Unsupported protocol version", supported);
+
+        let m = msg.method;
+        if (m == "server/discover") {
+            let body = { supportedVersions: [PROTOCOL_VERSION], capabilities: this.capabilities(), ttlMs: LIST_TTL_MS, cacheScope: "public" };
+            if (this.instructions != "") body.instructions = this.instructions;
+            return this.result(id, body);
+        }
+        if (m == "tools/call") return this.callTool(id, p);
+        if (m == "resources/read") return this.readResource(id, p);
+        if (m == "prompts/get") return this.getPrompt(id, p);
+        if (m == "tools/list") {
+            let out = [];
+            foreach (t in this.tools) Array.Append(out, { name: t.name, description: t.description, inputSchema: t.inputSchema });
+            return this.list(id, "tools", out);
+        }
+        if (m == "resources/list") {
+            let out = [];
+            foreach (r in this.resources) Array.Append(out, { uri: r.uri, name: r.name, description: r.description, mimeType: r.mimeType });
+            return this.list(id, "resources", out);
+        }
+        if (m == "resources/templates/list") return this.list(id, "resourceTemplates", []);
+        if (m == "prompts/list") {
+            let out = [];
+            foreach (pr in this.prompts) Array.Append(out, { name: pr.name, description: pr.description, arguments: pr.arguments });
+            return this.list(id, "prompts", out);
+        }
+        return this.error(id, METHOD_NOT_FOUND, "Method not found: " + m);
+    }
+
+    // Answers every line of stdin until the client closes it.
+    fn Serve() {
+        let input = Stream.Stdin();
+        let output = Stream.Stdout();
+        while (true) {
+            let line = Fiber.Await(Stream.ReadLineAsync(input));
+            if (line == nil) return 0;
+            if (String.Trim(line) == "") continue;
+            let reply = this.Handle(line);
+            if (reply != nil) Stream.WriteString(output, reply + "\n");
+        }
+    }
+}
+
+export { McpServer };

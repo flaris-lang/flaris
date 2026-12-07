@@ -23,7 +23,7 @@ global passed = 0;
 global failed = 0;
 
 fn check(cond, label: string) {
-    if (cond) { passed += 1; } else { failed += 1; Console.WriteLine("FAIL: " + label); }
+    if (cond) { passed++; } else { failed++; Console.WriteLine("FAIL: " + label); }
 }
 
 fn raises(f): bool {
@@ -47,7 +47,7 @@ global _lastAuth = nil;
 global _discovery = nil;    // what /.well-known/openid-configuration returns
 
 fn tokenEndpoint(req) {
-    _tokenCalls += 1;
+    _tokenCalls++;
     let f = req.form ?? {};
     _lastForm = f;
     _lastAuth = Object.TryGet(req.headers ?? {}, "authorization", nil);
@@ -83,7 +83,7 @@ fn startFake() {
     let app = new Router();
     app.Get("/.well-known/openid-configuration", fn(_req) { return Response.Json(_discovery, 200); });
     app.Get("/jwks", fn(_req) {
-        _jwksFetches += 1;
+        _jwksFetches++;
         return Response.Json(_rotated ? _fx.jwksRotated : _fx.jwks, 200);
     });
     app.Post("/token", fn(req) { return tokenEndpoint(req); });
@@ -232,6 +232,8 @@ fn testRefreshAndErrors() {
     let clear = fixtureClient({ tokenEndpoint: "http://idp.example.com/token" });
     check(clear.Refresh("rt-1").error == "insecure_endpoint", "a plain-http endpoint off this machine is refused");
     check(fixtureClient({ tokenEndpoint: "http://localhost:1/token", timeoutMs: 2000 }).Refresh("rt-1").error == "network_error", "http to localhost is allowed");
+    check(fixtureClient({ tokenEndpoint: "http://127.attacker.example/token" }).Refresh("rt-1").error == "insecure_endpoint", "a host name starting 127. is not this machine");
+    check(fixtureClient({ tokenEndpoint: "http://[::1]:1/token", timeoutMs: 2000 }).Refresh("rt-1").error == "network_error", "http to ::1 is allowed");
 }
 
 fn testClientAuth() {
@@ -365,6 +367,38 @@ fn testKeycloak(kc: string) {
     cb.Stop(1000);
 }
 
+// --- benchmarks ----------------------------------------------------------------
+
+global _sink = 0;
+
+fn bench(name: string, f: fn, n: int) {
+    f(); f(); f();
+    let t0: int = Time.Ticks();
+    iter (i from 0 to n) { f(); }
+    let dt: int = Time.Ticks() - t0;
+    Console.WriteLine(
+        String.PadRight(name, 48),
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToMs(dt)]), 9), " ms  ",
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToUs(dt) / float(n)]), 11), " µs/call"
+    );
+}
+
+// The round trips go to the fake provider in this process, over loopback.
+fn benchmarks() {
+    Console.WriteLine("");
+    Console.WriteLine("--- Benchmarks ---");
+    _mode = "";
+    _now = _fx.now;
+    _rotated = false;
+    let c = fixtureClient(nil);
+    bench("Authorize (state, nonce, PKCE)", fn() { _sink = _sink + len(c.Authorize().url); }, 2000);
+    c.Token({ scope: "b" });
+    bench("Token, cached", fn() { _sink = _sink + len(c.Token({ scope: "b" }).accessToken); }, 20000);
+    bench("ClientCredentials round trip", fn() { _sink = _sink + len(c.ClientCredentials(nil).accessToken); }, 200);
+    bench("Callback + RS256 ID token", fn() { _sink = _sink + len(redeem(c, _fx.tokens.good, _fx.nonce).claims.sub); }, 50);
+    bench("Callback + ES256 ID token", fn() { _sink = _sink + len(redeem(c, _fx.tokens.goodEs256, _fx.nonce).claims.sub); }, 10);
+}
+
 fn Main(): int {
     _fx = Json.Parse(File.ReadText("tests/oauth/fixtures.json"));
     let app = startFake();
@@ -375,6 +409,7 @@ fn Main(): int {
     testRefreshAndErrors();
     testClientAuth();
     testUserInfoAndDiscovery();
+    benchmarks();
     app.Stop(1000);
     let kc = Os.GetEnv("OAUTH_TEST_KEYCLOAK");
     if (kc == nil || kc == "") {

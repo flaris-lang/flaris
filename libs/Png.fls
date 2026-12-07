@@ -1,6 +1,9 @@
 // =============================================================================
-// Png.fls - PNG encoder / decoder for Flaris.
+// Png.fls - PNG encoder/decoder - every colour type and bit depth, all five filters, palette + tRNS.
+//   Adaptive row filtering makes files far smaller than a fixed filter.
 // Version: 1.0
+// Category: media
+// Keywords: image bitmap picture graphics
 //
 // A complete PNG codec written in Flaris, zlib stream included: IDAT data is
 // inflated and deflated by Inflate.Zlib / Deflate.Zlib from Deflate.fls. The
@@ -30,11 +33,8 @@
 //   6 (RGBA), at every bit depth the spec allows for each: 1/2/4/8/16 for
 //   grayscale, 1/2/4/8 for palette, 8/16 for the rest. All five filter types
 //   (None/Sub/Up/Average/Paeth) are reconstructed. Palette `tRNS` alpha is
-//   applied. 16-bit samples are reduced to their high byte. Output is always
-//   32-bit ARGB.
-//
-//   Interlaced (Adam7) images are rejected with `nil` rather than decoded as
-//   if they were progressive - which would yield a scrambled image.
+//   applied. 16-bit samples are reduced to their high byte. Adam7-interlaced
+//   images are decoded too. Output is always 32-bit ARGB.
 //
 // Encode support:
 //   32-bit ARGB in, colour type 6 (RGBA8) out, single IDAT, zlib level 6.
@@ -190,9 +190,7 @@ class Png {
         if (w > MAX_DIM || h > MAX_DIM) { return nil; }
         let maxPx = (opts != nil && opts.maxPixels != nil) ? opts.maxPixels : MAX_PIXELS;
         if (w * h > maxPx) { return nil; }
-        // Adam7 would need seven sub-image passes; decoding it as progressive
-        // produces a scrambled image, so refuse instead.
-        if (interlace != 0) { return nil; }
+        if (interlace > 1) { return nil; }
 
         var channels = 0;
         if (ct == 0)      { channels = 1; }
@@ -213,6 +211,7 @@ class Png {
         let rowBytes = (w * bitsPp + 7) / 8;
         var filtBpp  = (bitsPp + 7) / 8;
         if (filtBpp < 1) { filtBpp = 1; }
+        let passes = Png._passes(w, h, interlace, bitsPp);
 
         // Gather the IDAT chunks into one zlib stream.
         let idat = Buffer.Create(idatTotal, 1);
@@ -222,22 +221,22 @@ class Png {
         while (i < len(idatOff)) {
             Buffer.Copy(bytes, idatOff[i], idat, at, idatSz[i]);
             at = at + idatSz[i];
-            i = i + 1;
+            i++;
         }
 
         // maxPixels already bounds this size, so it may pass Inflate's 256 MiB cap.
-        let rawExpect = h * (1 + rowBytes);
+        var rawExpect = 0;
+        foreach (ps in passes) { rawExpect = rawExpect + ps.h * (1 + ps.rb); }
         let raw = Inflate.Zlib(idat, rawExpect, rawExpect);
         // A truncated-but-well-formed stream inflates to fewer bytes than IHDR
         // promised; the filter loop would then read uninitialised buffer into
         // pixels, so demand the exact length.
         if (raw == nil || len(raw) != rawExpect) { return nil; }
         // Filter types are 0..4; anything else is a corrupt file, not "None".
-        var fy = 0;
-        while (fy < h) {
-            let ft = (u8)raw[fy * (1 + rowBytes)];
-            if (ft > 4) { return nil; }
-            fy = fy + 1;
+        foreach (ps in passes) {
+            iter (fy from 0 to ps.h) {
+                if ((u8)raw[ps.off + fy * (1 + ps.rb)] > 4) { return nil; }
+            }
         }
 
         let out = Buffer.Create(w * h, 4);
@@ -246,7 +245,7 @@ class Png {
         // Claim an event only on the path that consumes it: an id nobody
         // waits for is never released back to the pool.
         var fast = false;
-        if (ct == 6 && bd == 8) {
+        if (ct == 6 && bd == 8 && interlace == 0) {
             let id = Event.Create();
             if (id >= 0) {
                 Buffer.ProcessEvent(Png._rgba8Kernel, raw, len(raw), rowBytes, id);
@@ -256,13 +255,45 @@ class Png {
             }
         }
         if (!fast) {
-            Png._unfilter(raw, h, rowBytes, filtBpp);
-            Png._expand(raw, out, w, h, rowBytes, ct, bd, plte, plteN, trns, trnsN);
+            // An Adam7 pass is a small image of its own, whose pixels then go
+            // to their places on the pass's grid.
+            foreach (ps in passes) {
+                let pr = interlace == 0 ? raw : Buffer.Slice(raw, ps.off, ps.h * (1 + ps.rb));
+                let po = interlace == 0 ? out : Buffer.Create(ps.w * ps.h, 4);
+                if (po == nil) { return nil; }
+                Png._unfilter(pr, ps.h, ps.rb, filtBpp);
+                Png._expand(pr, po, ps.w, ps.h, ps.rb, ct, bd, plte, plteN, trns, trnsN);
+                if (interlace == 0) { break; }
+                iter (py from 0 to ps.h) {
+                    let row = (ps.y0 + py * ps.dy) * w + ps.x0;
+                    iter (px from 0 to ps.w) { out[row + px * ps.dx] = po[py * ps.w + px]; }
+                }
+            }
             // For gray and RGB, tRNS is one colour that stands for transparent.
             if (trns != nil && (ct == 0 || ct == 2)) { Png._applyKey(out, w * h, ct, bd, trns, trnsN); }
         }
 
         return { Width: w, Height: h, Pixels: out };
+    }
+
+    // The sub-images the scanlines come in, in order, each { x0, y0, dx, dy, w,
+    // h, rb (row bytes), off (where its rows start) }: the whole image, or the
+    // seven Adam7 passes less the empty ones.
+    fn static _passes(w:int, h:int, interlace:int, bitsPp:int): array {
+        let grid = interlace == 0 ? [[0, 0, 1, 1]]
+                 : [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]];
+        let out = [];
+        var off = 0;
+        foreach (g in grid) {
+            let pw = (w - g[0] + g[2] - 1) / g[2];
+            let ph = (h - g[1] + g[3] - 1) / g[3];
+            if (pw > 0 && ph > 0) {
+                let rb = (pw * bitsPp + 7) / 8;
+                Array.Append(out, { x0: g[0], y0: g[1], dx: g[2], dy: g[3], w: pw, h: ph, rb: rb, off: off });
+                off = off + ph * (1 + rb);
+            }
+        }
+        return out;
     }
 
     // Load(path:string, opts?) -> { Width, Height, Pixels } or nil.
@@ -290,7 +321,7 @@ class Png {
             let up    = cur - (1 + rowBytes);
 
             if (ftype == 0) {
-                y = y + 1;
+                y++;
                 continue;
             }
 
@@ -319,9 +350,9 @@ class Png {
                 }
 
                 raw[cur + x] = raw[cur + x] + add;
-                x = x + 1;
+                x++;
             }
-            y = y + 1;
+            y++;
         }
         return;
     }
@@ -369,7 +400,7 @@ class Png {
                     }
 
                     b[cur + x] = b[cur + x] + add;
-                    x = x + 1;
+                    x++;
                 }
             }
             base = base + stride;
@@ -428,7 +459,7 @@ class Png {
                                     (raw[s] << 16) |
                                     (raw[s + step] << 8) |
                                     raw[s + 2 * step]);
-                    x = x + 1;
+                    x++;
                 }
             } else if (ct == 2) {                            // RGB
                 while (x < w) {
@@ -437,7 +468,7 @@ class Png {
                                     (raw[s] << 16) |
                                     (raw[s + step] << 8) |
                                     raw[s + 2 * step]);
-                    x = x + 1;
+                    x++;
                 }
             } else if (ct == 4) {                            // grayscale + alpha
                 while (x < w) {
@@ -445,10 +476,10 @@ class Png {
                     let g = raw[s];
                     let a = raw[s + step];
                     out[dst + x] = ((a << 24) | (g << 16) | (g << 8) | g);
-                    x = x + 1;
+                    x++;
                 }
             }
-            y = y + 1;
+            y++;
         }
         return;
     }
@@ -462,9 +493,9 @@ class Png {
             while (x < w) {
                 let g = Png._gray8(Png._samp(raw, cur, x, bd), bd);
                 out[dst + x] = (0xFF000000 | (g << 16) | (g << 8) | g);
-                x = x + 1;
+                x++;
             }
-            y = y + 1;
+            y++;
         }
         return;
     }
@@ -492,7 +523,7 @@ class Png {
         var i = 0;
         while (i < n) {
             if ((out[i] & 0xFFFFFF) == key) { out[i] = out[i] & 0xFFFFFF; }
-            i = i + 1;
+            i++;
         }
         return;
     }
@@ -511,7 +542,7 @@ class Png {
                       ((u8)plte[idx * 3] << 16) |
                       ((u8)plte[idx * 3 + 1] << 8) |
                       (u8)plte[idx * 3 + 2]);
-            i = i + 1;
+            i++;
         }
         return lut;
     }
@@ -524,9 +555,9 @@ class Png {
             var x = 0;
             while (x < w) {
                 out[dst + x] = lut[Png._samp(raw, cur, x, bd)];
-                x = x + 1;
+                x++;
             }
-            y = y + 1;
+            y++;
         }
         return;
     }
@@ -622,9 +653,9 @@ class Png {
                 raw[o + 1] = v >> 8;
                 raw[o + 2] = v;
                 raw[o + 3] = v >> 24;
-                x = x + 1;
+                x++;
             }
-            y = y + 1;
+            y++;
         }
         return;
     }
@@ -654,7 +685,7 @@ class Png {
                 ln[o + 1] = v >> 8;
                 ln[o + 2] = v;
                 ln[o + 3] = v >> 24;
-                x = x + 1;
+                x++;
             }
 
             var bestType = 0;
@@ -667,14 +698,14 @@ class Png {
                     bestType = f;
                     Buffer.Copy(cand, 0, best, 0, rowBytes);
                 }
-                f = f + 1;
+                f++;
             }
 
             let base = y * (1 + rowBytes);
             raw[base] = bestType;
             Buffer.Copy(best, 0, raw, base + 1, rowBytes);
             Buffer.Copy(ln, 4, pv, 4, rowBytes);
-            y = y + 1;
+            y++;
         }
         return;
     }
@@ -691,28 +722,28 @@ class Png {
                 let d = ln[i];
                 out[i - 4] = d;
                 score += d < 128 ? d : 256 - d;
-                i += 1;
+                i++;
             }
         } else if (f == 1) {
             while (i < end) {
                 let d = (u8)(ln[i] - ln[i - 4]);
                 out[i - 4] = d;
                 score += d < 128 ? d : 256 - d;
-                i += 1;
+                i++;
             }
         } else if (f == 2) {
             while (i < end) {
                 let d = (u8)(ln[i] - pv[i]);
                 out[i - 4] = d;
                 score += d < 128 ? d : 256 - d;
-                i += 1;
+                i++;
             }
         } else if (f == 3) {
             while (i < end) {
                 let d = (u8)(ln[i] - ((ln[i - 4] + pv[i]) >> 1));
                 out[i - 4] = d;
                 score += d < 128 ? d : 256 - d;
-                i += 1;
+                i++;
             }
         } else {
             while (i < end) {
@@ -729,7 +760,7 @@ class Png {
                 let d = (u8)(ln[i] - pred);
                 out[i - 4] = d;
                 score += d < 128 ? d : 256 - d;
-                i += 1;
+                i++;
             }
         }
         return score;

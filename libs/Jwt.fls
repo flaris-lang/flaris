@@ -1,5 +1,8 @@
-// Jwt.fls - JSON Web Token (JWT / JWS) library for Flaris.
+// Jwt.fls - JSON Web Tokens - issue and verify compact JWTs (HS256, HS512, and EdDSA/Ed25519) in Base64url
+//   format.
 // Version: 1.0
+// Category: web
+// Keywords: auth authentication token bearer
 //
 // Algorithms:
 //   HS256 / HS512 - symmetric, HMAC-SHA256 / HMAC-SHA512 with a shared secret.
@@ -18,11 +21,13 @@
 // Usage:
 //   import { Jwt } from library("Jwt", "1.0");
 //
-//   // Symmetric (HS256/HS512): issue + verify with one shared secret
+//   // Symmetric (HS256/HS512): issue + verify with one shared secret of at
+//   // least 32 bytes (64 for HS512), e.g. made with `openssl rand -hex 32`
+//   let secret  = Os.GetEnv("JWT_SECRET");
 //   let payload = { sub: "user-42", role: "admin" };
-//   let token = Jwt.EncodeHS256(payload, "my-secret", { exp: Time.Now() + 3600 });
-//   let ok    = Jwt.VerifyHS256(token, "my-secret");
-//   let valid = Jwt.VerifyHS256WithClaims(token, "my-secret", { leeway: 5 });
+//   let token = Jwt.EncodeHS256(payload, secret, { exp: Time.Now() + 3600 });
+//   let ok    = Jwt.VerifyHS256(token, secret);
+//   let valid = Jwt.VerifyHS256WithClaims(token, secret, { leeway: 5 });
 //   // (EncodeHS512 / VerifyHS512 / VerifyHS512WithClaims are identical with HS512.)
 //
 //   // Asymmetric (EdDSA): sign with the secret key, verify with the public key
@@ -41,8 +46,11 @@
 //
 // API (all static):
 //   Encode<Alg>(payload, key, options?)   - Alg = HS256 | HS512 | EdDSA
-//       →  token string or nil on error. For EdDSA, key is the hex secret key.
+//       →  token string or nil on error. For EdDSA, key is the hex secret key;
+//       an HMAC secret shorter than the hash (32 bytes for HS256, 64 for
+//       HS512, RFC 7518 3.2) is an error, as it is to every HMAC verifier.
 //       options: { iat:int, exp:int, nbf:int }  - Unix timestamps; omit to skip claim
+//                typ:string - the header's token type, "JWT" when absent
 //       The caller's payload object is never modified: option claims go into a copy.
 //
 //   Verify<Alg>(token, key)    - Alg = HS256 | HS512 | EdDSA | RS256 | RS384 | RS512
@@ -86,12 +94,16 @@
 //       →  bool  - checks exp, nbf, iat against current time, and aud/iss when asked
 //       options: { now:int, leeway:int, requireExp:bool, requireNbf:bool,
 //                  requireIat:bool, maxIatSkew:int, allowNoTimeClaims:bool,
-//                  aud:string|array, iss:string }
+//                  aud:string|array, iss:string, typ:string }
 //       aud: the audience(s) this service accepts. The token's aud (a string or an
 //            array) must contain at least one of them; a token without aud fails.
 //       iss: the expected issuer; the token's iss must equal it exactly.
-//       Both are checked only when given - a token's aud/iss is not rejected when
-//       the option is absent.
+//       typ: the token type the header must name, such as "at+jwt" (RFC 8725
+//            3.11), compared without case and without an "application/"
+//            prefix. Not a claim: the Verify*WithClaims and VerifyWith* calls
+//            check it, as ValidateClaims sees only the payload.
+//       Each is checked only when given - a token's aud/iss/typ is not rejected
+//       when the option is absent.
 //
 //   IsExpired(token) → bool      ExpiresAt(token) → int|nil
 //   GetClaim(token, name)        GetClaimFromDecoded(decoded, name)   (no verification)
@@ -156,7 +168,7 @@ fn _verifyAs(token, key, alg: string, claims: bool, opts): bool {
         if (!Type.IsString(token)) return false;
         let d = Jwt.Decode(token);
         if (!_verifyPub(d, _asKey(key), alg)) return false;
-        return !claims || Jwt.ValidateClaims(d.payload, opts);
+        return !claims || _claimsOk(d, opts);
     } catch (_e) {
         return false;
     }
@@ -169,11 +181,31 @@ fn _algIs(d, alg: string): bool {
     return Type.IsObject(h) && h.alg == alg && h.crit == nil;
 }
 
-// An HMAC secret must be a string, and not a public key: a verifier that
-// took a PEM key as its secret would accept tokens anyone holding that
-// public key can make.
-fn _hmacSecretOk(secret): bool {
-    return Type.IsString(secret) && len(secret) > 0 && !String.Contains(secret, "-----BEGIN");
+// An HMAC secret must be a string at least as long as the hash, minBytes (RFC
+// 7518 3.2): a shorter one can be guessed offline from any token it signed.
+// Nor a public key: a verifier that took a PEM key as its secret would accept
+// tokens anyone holding that public key can make.
+fn _hmacSecretOk(secret, minBytes: int): bool {
+    return Type.IsString(secret) && len(secret) >= minBytes && !String.Contains(secret, "-----BEGIN");
+}
+
+// The header's typ for options: opts.typ, else "JWT".
+fn _typOf(opts): string {
+    return (opts != nil && opts.typ != nil) ? opts.typ : "JWT";
+}
+
+// A token type without case and without "application/" (RFC 7515 4.1.9).
+fn _typKey(t): string {
+    let k = String.ToLower(t);
+    return String.StartsWith(k, "application/") ? String.Substr(k, 12) : k;
+}
+
+// The claims of decoded token d against opts, and its header's typ when opts
+// asks for one: every verifier that checks claims comes here.
+fn _claimsOk(d, opts): bool {
+    if (opts != nil && opts.typ != nil
+        && !(Type.IsString(d.header.typ) && _typKey(d.header.typ) == _typKey(opts.typ))) return false;
+    return Jwt.ValidateClaims(d.payload, opts);
 }
 
 // A time claim must be a number. A string would compare as "not expired"
@@ -211,7 +243,8 @@ class Jwt {
     }
 
     fn static EncodeHS256(payload:object, secret:string, options?) {
-        let header = { alg: "HS256", typ: "JWT" };
+        if (!_hmacSecretOk(secret, 32)) return nil;
+        let header = { alg: "HS256", typ: _typOf(options ?? nil) };
 
         let headerB64  = Util.Base64UrlEncode(Json.Stringify(header));
         let payloadB64 = Util.Base64UrlEncode(Json.Stringify(Jwt._claimsPayload(payload, options ?? nil)));
@@ -258,7 +291,7 @@ class Jwt {
     fn static VerifyHS256(token:string, secret): bool {
         try {
             let d = Jwt.Decode(token);
-            if (d == nil || !_algIs(d, "HS256") || !_hmacSecretOk(secret)) return false;
+            if (d == nil || !_algIs(d, "HS256") || !_hmacSecretOk(secret, 32)) return false;
             let expected = Crypto.HmacSha256(secret, d.signingInput);
             return Jwt._digestEq(expected, d.signatureHex);
         } catch (_e) {
@@ -340,10 +373,10 @@ class Jwt {
     // (which decodes again) and read the payload from its own copy.
     //   d: the result of Jwt.Decode, or nil.
     fn static VerifyDecodedHS256(d, secret, options?): bool {
-        if (d == nil || !_algIs(d, "HS256") || !_hmacSecretOk(secret)) return false;
+        if (d == nil || !_algIs(d, "HS256") || !_hmacSecretOk(secret, 32)) return false;
         let expected = Crypto.HmacSha256(secret, d.signingInput);
         if (!Jwt._digestEq(expected, d.signatureHex)) return false;
-        return Jwt.ValidateClaims(d.payload, options ?? nil);
+        return _claimsOk(d, options ?? nil);
     }
 
     // --------------------------------------------------------
@@ -351,7 +384,8 @@ class Jwt {
     // --------------------------------------------------------
 
     fn static EncodeHS512(payload:object, secret:string, options?) {
-        let header = { alg: "HS512", typ: "JWT" };
+        if (!_hmacSecretOk(secret, 64)) return nil;
+        let header = { alg: "HS512", typ: _typOf(options ?? nil) };
 
         let headerB64  = Util.Base64UrlEncode(Json.Stringify(header));
         let payloadB64 = Util.Base64UrlEncode(Json.Stringify(Jwt._claimsPayload(payload, options ?? nil)));
@@ -367,7 +401,7 @@ class Jwt {
     fn static VerifyHS512(token:string, secret): bool {
         try {
             let d = Jwt.Decode(token);
-            if (d == nil || !_algIs(d, "HS512") || !_hmacSecretOk(secret)) return false;
+            if (d == nil || !_algIs(d, "HS512") || !_hmacSecretOk(secret, 64)) return false;
             let expected = Crypto.HmacSha512(secret, d.signingInput);
             return Jwt._digestEq(expected, d.signatureHex);
         } catch (_e) {
@@ -377,10 +411,10 @@ class Jwt {
 
     fn static VerifyHS512WithClaims(token:string, secret, options?): bool {
         let d = Jwt.Decode(token);
-        if (d == nil || !_algIs(d, "HS512") || !_hmacSecretOk(secret)) return false;
+        if (d == nil || !_algIs(d, "HS512") || !_hmacSecretOk(secret, 64)) return false;
         let expected = Crypto.HmacSha512(secret, d.signingInput);
         if (!Jwt._digestEq(expected, d.signatureHex)) return false;
-        return Jwt.ValidateClaims(d.payload, options ?? nil);
+        return _claimsOk(d, options ?? nil);
     }
 
     // --------------------------------------------------------
@@ -390,7 +424,7 @@ class Jwt {
     // --------------------------------------------------------
 
     fn static EncodeEdDSA(payload:object, secretKeyHex:string, options?) {
-        let header = { alg: "EdDSA", typ: "JWT" };
+        let header = { alg: "EdDSA", typ: _typOf(options ?? nil) };
 
         let headerB64  = Util.Base64UrlEncode(Json.Stringify(header));
         let payloadB64 = Util.Base64UrlEncode(Json.Stringify(Jwt._claimsPayload(payload, options ?? nil)));
@@ -417,7 +451,7 @@ class Jwt {
         let d = Jwt.Decode(token);
         if (d == nil || !_algIs(d, "EdDSA")) return false;
         if (!Crypto.Ed25519Verify(d.signatureHex, publicKeyHex, d.signingInput)) return false;
-        return Jwt.ValidateClaims(d.payload, options ?? nil);
+        return _claimsOk(d, options ?? nil);
     }
 
     // --------------------------------------------------------
@@ -462,7 +496,7 @@ class Jwt {
             if (d == nil || !Type.IsObject(d.header)) return false;
             let alg = d.header.alg;
             if (!_algAllowed(alg, opts) || !_verifyPub(d, _asKey(key), alg)) return false;
-            return Jwt.ValidateClaims(d.payload, opts);
+            return _claimsOk(d, opts);
         } catch (_e) {
             return false;
         }
@@ -483,11 +517,11 @@ class Jwt {
                 if (!Array.Contains(_keyAlgs(k), alg) || (k.alg != nil && k.alg != alg)) continue;
                 if (kid != nil && k.kid != kid) continue;
                 if (found == nil) { found = k; }
-                count += 1;
+                count++;
             }
             if (found == nil || (kid == nil && count != 1)) return false;
             if (!_verifyPub(d, found, alg)) return false;
-            return Jwt.ValidateClaims(d.payload, opts);
+            return _claimsOk(d, opts);
         } catch (_e) {
             return false;
         }
@@ -536,7 +570,7 @@ class Jwt {
 
     // Create a new token from an existing valid token with an extended expiry.
     // Verifies the token first; returns nil if the token is invalid.
-    // The payload is re-encoded as-is except the exp claim is updated.
+    // The payload is re-encoded as-is except the exp claim is updated; the typ stays.
     fn static Refresh(token:string, secret:string, newExpSeconds:int) : string|nil {
         // Signature and claims: renewing an expired token would let a stolen
         // one live forever.
@@ -546,7 +580,7 @@ class Jwt {
         if (decoded == nil) return nil;
         let payload = decoded.payload;
         payload.exp = Time.Now() + newExpSeconds;
-        return Jwt.EncodeHS256(payload, secret);
+        return Jwt.EncodeHS256(payload, secret, { typ: decoded.header.typ });
     }
 }
 

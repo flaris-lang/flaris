@@ -1242,12 +1242,17 @@ Two things are outside that guarantee, and both are yours to control:
   the object pool hits `opt.maxSlabs`, the allocation raises
   `Exception.OutOfMemory` out of one more slab that only the raise may use, so
   the script (and your call) sees an ordinary raise, and it is told again if it
-  exhausts the pool again. A script that catches it and keeps allocating until
-  that last slab is full as well is stopped like a spent budget: every enclosing
-  `finally` runs, no `catch` is offered the `OutOfMemory`, and your call returns
-  `FLARIS_ERR_RAISED`. Each such stop lets the pool grow one slab past the
-  ceiling. An allocation that would pass `opt.maxAlloc` is refused the same
-  way, as an ordinary `Exception.OutOfMemory`. Building that exception is never
+  exhausts the pool again. A `catch` runs with the pool still at its ceiling, so
+  it frees what the `try` built before it creates anything; otherwise its first
+  allocation raises `OutOfMemory` again. A script that catches it and keeps
+  allocating until that last slab is full as well is stopped like a spent
+  budget: every enclosing `finally` runs, no `catch` is offered the
+  `OutOfMemory`, and your call returns `FLARIS_ERR_RAISED`. So is a script whose
+  single built-in call creates more than that slab holds (about 4,000 objects)
+  after the ceiling: a built-in finishes before its exception reaches a `catch`.
+  Each such stop lets the pool grow one slab past the ceiling. An allocation
+  that would pass `opt.maxAlloc` is refused the same way, as an ordinary
+  `Exception.OutOfMemory`. Building that exception is never
   refused, and neither is the rest of what the call that reached the ceiling
   builds, so that one call can pass it by that much; an array, map or buffer the
   script keeps does not grow past it. When the system itself refuses memory, the VM reports and exits —
@@ -1256,7 +1261,9 @@ Two things are outside that guarantee, and both are yours to control:
 - **The signal handlers are opt-out.** With `installSignals` left on, a
   `SIGINT`, `SIGTERM` or `SIGHUP` that no script handler has claimed ends the
   process immediately (exit code 128 + signal number) with nothing torn down. Set
-  `opt.installSignals = FLARIS_OFF` to keep your own. The VM never handles
+  `opt.installSignals = FLARIS_OFF` to keep your own. A signal your process
+  ignores when the first host is created stays ignored until a script registers a
+  handler for it with `VM.OnSignal`. The VM never handles
   `SIGSEGV`: a fault inside it reaches your handler, or the default.
   Destroying the last host that installed them puts the dispositions they
   replaced back, so a signal afterwards reaches whatever handler you had before —

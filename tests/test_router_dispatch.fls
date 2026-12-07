@@ -18,14 +18,14 @@ global testsFailed = 0;
 global _sink       = 0;
 
 fn check(cond, msg) {
-    testsRun = testsRun + 1;
-    if (!cond) { testsFailed = testsFailed + 1; Console.Error("  FAIL: ", msg); }
+    testsRun++;
+    if (!cond) { testsFailed++; Console.Error("  FAIL: ", msg); }
 }
 
 fn checkEq(actual, expected, msg) {
-    testsRun = testsRun + 1;
+    testsRun++;
     if (actual != expected) {
-        testsFailed = testsFailed + 1;
+        testsFailed++;
         Console.Error("  FAIL: ", msg, " - expected [", expected, "] got [", actual, "]");
     }
 }
@@ -51,8 +51,8 @@ fn allowedOf(mw, req, n:int): int {
     let ok:int = 0;
     let i:int  = 0;
     while (i < n) {
-        if (hit(mw, req).status != 429) { ok = ok + 1; }
-        i += 1;
+        if (hit(mw, req).status != 429) { ok++; }
+        i++;
     }
     return ok;
 }
@@ -82,6 +82,18 @@ fn test_matching() {
 
     // A fixed route and a parametric one that overlap must not shadow wrongly.
     checkEq(bodyOf(app._dispatch(mkReq("POST", "/health"))), "posted", "method selects the route");
+
+    // Registration calls chain: each returns the router, or the group.
+    let ch = new Router();
+    ch.Use(fn(r, next) { return next(r); })
+      .Get("/x", fn(_r) { return Response.Text("gx", nil); })
+      .Post("/x", fn(_r) { return Response.Text("px", nil); })
+      .NotFound(fn(_r) { return Response.Text("nf", nil); });
+    ch.Group("/g").Get("/a", fn(_r) { return Response.Text("ga", nil); })
+                  .Post("/a", fn(_r) { return Response.Text("pa", nil); });
+    checkEq(bodyOf(ch._dispatch(mkReq("POST", "/x"))), "px", "a chained registration is kept");
+    checkEq(bodyOf(ch._dispatch(mkReq("GET", "/nope"))), "nf", "a chained NotFound is kept");
+    checkEq(bodyOf(ch._dispatch(mkReq("POST", "/g/a"))), "pa", "a group's registrations chain too");
 
     // Catch-all, including the zero-remaining-segments case that a mount
     // registered as "/files/*" has to answer for a bare "/files".
@@ -184,7 +196,7 @@ fn test_middleware() {
     // logging still apply where no handler is registered.
     let app3 = new Router();
     global seen = 0;
-    app3.Use(fn(r, next) { seen = seen + 1; return next(r); });
+    app3.Use(fn(r, next) { seen++; return next(r); });
     app3.Get("/known", fn(_r) { return Response.Text("k", nil); });
     app3._dispatch(mkReq("GET", "/unknown"));
     checkEq(seen, 1, "global middleware runs on a 404 too");
@@ -263,7 +275,7 @@ fn authApp(mw) {
 
 fn test_jwt_auth() {
     Console.WriteLine("== jwt auth ==");
-    let secret = "unit-test-secret";
+    let secret = "unit-test-secret-0123456789abcdef";
     let jwt    = new Jwt();
     let now    = Time.Now();
 
@@ -287,8 +299,18 @@ fn test_jwt_auth() {
     checkEq(app._dispatch(authReq(future)).status, 401, "not-yet-valid (nbf) token rejected");
 
     // Forgeries.
-    let wrongKey = jwt.EncodeHS256({ sub: "mallory" }, "other-secret", { exp: now + 3600 });
+    let wrongKey = jwt.EncodeHS256({ sub: "mallory" }, "other-secret-0123456789abcdef0123", { exp: now + 3600 });
     checkEq(app._dispatch(authReq(wrongKey)).status, 401, "token signed with another key rejected");
+
+    // aud, iss and typ: a token minted for another service with the same secret stays out.
+    let scoped = authApp(new JwtMiddleware(secret, [], { aud: "orders", iss: "me", typ: "at+jwt" }));
+    let mint = fn(aud, typ) { return jwt.EncodeHS256({ sub: "a", aud: aud, iss: "me" }, secret, { exp: now + 60, typ: typ }); };
+    checkEq(scoped._dispatch(authReq(mint("orders", "at+jwt"))).status, 200, "aud/iss/typ: the right token is accepted");
+    checkEq(scoped._dispatch(authReq(mint("billing", "at+jwt"))).status, 401, "aud: a token for another service is refused");
+    checkEq(scoped._dispatch(authReq(mint("orders", "JWT"))).status, 401, "typ: another token type is refused");
+    var threw = false;
+    try { let _mw = new JwtMiddleware("a-short-secret", []); } catch (_e) { threw = true; }
+    check(threw, "a secret under 32 bytes throws when the middleware is made");
 
     let tampered = good + "x";
     checkEq(app._dispatch(authReq(tampered)).status, 401, "tampered signature rejected");
@@ -463,14 +485,14 @@ fn test_rate_limit() {
     let mwM = new RateLimitMiddleware(100, 1, { clock: clockMs, maxKeys: 50 });
     gClock = 3000000;
     let i:int = 0;
-    while (i < 500) { hit(mwM, mkPeerReq("10.9." + str(i / 250) + "." + str(i % 250) + ":1")); i += 1; }
+    while (i < 500) { hit(mwM, mkPeerReq("10.9." + str(i / 250) + "." + str(i % 250) + ":1")); i++; }
     check(mwM.TrackedKeys() <= 50, "tracked keys stay under the cap (" + str(mwM.TrackedKeys()) + ")");
 
     // Idle buckets are reclaimed rather than pinned forever.
     let mwR = new RateLimitMiddleware(100, 1, { clock: clockMs, maxKeys: 10 });
     gClock = 4000000;
     let j:int = 0;
-    while (j < 10) { hit(mwR, mkPeerReq("10.8.0." + str(j) + ":1")); j += 1; }
+    while (j < 10) { hit(mwR, mkPeerReq("10.8.0." + str(j) + ":1")); j++; }
     checkEq(mwR.TrackedKeys(), 10, "cap reached");
     gClock = gClock + 5000;                        // every window long expired
     hit(mwR, mkPeerReq("10.8.9.9:1"));
@@ -547,36 +569,31 @@ fn test_security_headers() {
     app.Get("/x", fn(_r) { return Response.Html("<p>hi</p>", nil); });
 
     let plain = app._dispatch(originReq(nil, "GET"));
-    checkEq(hdr(plain, "X-Content-Type-Options"), "nosniff", "nosniff by default");
+    checkEq(hdr(plain, "Content-Type"), "text/html; charset=utf-8", "Response.Html names its charset");
     checkEq(hdr(plain, "X-Frame-Options"), "DENY", "framing denied by default");
     checkEq(hdr(plain, "Referrer-Policy"), "no-referrer", "referrer policy by default");
-    // HSTS is off unless asked for: a browser remembers it, so a misconfigured
-    // deployment would lock its own users out.
-    checkEq(hdr(plain, "Strict-Transport-Security"), nil, "HSTS off by default");
-    // And CSP cannot be guessed for an arbitrary app.
+    checkEq(hdr(plain, "Cross-Origin-Resource-Policy"), "same-origin", "other sites cannot embed responses by default");
+    checkEq(hdr(plain, "Cross-Origin-Opener-Policy"), "same-origin", "a window another site opens cannot reach it by default");
+    // CSP and COEP cannot be guessed for an arbitrary app.
     checkEq(hdr(plain, "Content-Security-Policy"), nil, "no CSP guessed by default");
+    checkEq(hdr(plain, "Cross-Origin-Embedder-Policy"), nil, "no COEP guessed by default");
 
-    // HSTS, when enabled, only goes out over TLS.
     let app2 = new Router();
-    let mw2  = new SecurityHeadersMiddleware({ hsts: true, csp: "default-src 'self'" });
+    let mw2  = new SecurityHeadersMiddleware({ csp: "default-src 'self'", crossOriginResource: nil,
+                                               crossOriginEmbedder: "require-corp", crossOriginOpener: nil });
     app2.Use(fn(r, next) { return mw2.Handle(r, next); });
     app2.Get("/x", fn(_r) { return Response.Text("hi", nil); });
-
     let overHttp = app2._dispatch(originReq(nil, "GET"));
-    checkEq(hdr(overHttp, "Strict-Transport-Security"), nil, "HSTS withheld on a plaintext request");
+    checkEq(hdr(overHttp, "Content-Type"), "text/plain; charset=utf-8", "Response.Text names its charset");
     checkEq(hdr(overHttp, "Content-Security-Policy"), "default-src 'self'", "CSP emitted when configured");
+    checkEq(hdr(overHttp, "Cross-Origin-Resource-Policy"), nil, "crossOriginResource: nil omits CORP");
+    checkEq(hdr(overHttp, "Cross-Origin-Embedder-Policy"), "require-corp", "COEP emitted when configured");
+    checkEq(hdr(overHttp, "Cross-Origin-Opener-Policy"), nil, "crossOriginOpener: nil omits COOP");
 
-    let secure = originReq(nil, "GET"); secure.secure = true;
-    checkEq(hdr(app2._dispatch(secure), "Strict-Transport-Security"), "max-age=31536000",
-            "HSTS emitted over TLS");
-
-    let mw3 = new SecurityHeadersMiddleware({ hsts: { maxAge: 60, includeSubDomains: true, preload: true } });
-    let app3 = new Router();
-    app3.Use(fn(r, next) { return mw3.Handle(r, next); });
-    app3.Get("/x", fn(_r) { return Response.Text("hi", nil); });
-    let s3 = originReq(nil, "GET"); s3.secure = true;
-    checkEq(hdr(app3._dispatch(s3), "Strict-Transport-Security"),
-            "max-age=60; includeSubDomains; preload", "HSTS options rendered");
+    // HSTS is HttpServer's option, so it reaches the server's own errors: asking the middleware is refused.
+    var refused = false;
+    try { new SecurityHeadersMiddleware({ hsts: true }); } catch (_e) { refused = true; }
+    check(refused, "hsts on the middleware is refused, pointing at HttpServer");
 
     // A handler that set its own value keeps it.
     let app4 = new Router();
@@ -749,9 +766,13 @@ fn test_route_mark() {
 
 // One request to a served router; the raw response, lowercased.
 fn served(port:int, path:string): string {
+    return servedRaw(port, "GET " + path + " HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+}
+
+fn servedRaw(port:int, raw:string): string {
     let c = Stream.Connect("tcp", "127.0.0.1", port, 2000);
     if (c == nil) { return ""; }
-    Stream.WriteString(c, "GET " + path + " HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    Stream.WriteString(c, raw);
     Stream.WaitReadable(c, 4000);
     let all = Stream.ReadAll(c, nil, 2);
     Stream.Close(c);
@@ -767,6 +788,7 @@ fn test_served_headers() {
         return { status: 201, body: "x", headers: { "Content-Type": "text/csv", "X-Extra": "1" } };
     });
     app.Get("/none", fn(_req) { return { status: 200, body: "n" }; });
+    app.Get("/boom", fn(_req) { throw(1, "db password hunter2 at /srv/app.fls"); });
     app.Get("/blob", fn(_req) {
         return { status: 200, body: Buffer.FromString("bin"), headers: { "Content-Type": "image/x-test" } };
     });
@@ -774,7 +796,7 @@ fn test_served_headers() {
     while (app._server == nil || !app._server.IsRunning()) { Fiber.Sleep(1); }
     let port = app.Port();
 
-    check(String.Contains(served(port, "/text"), "content-type: text/plain\r\n"),
+    check(String.Contains(served(port, "/text"), "content-type: text/plain; charset=utf-8\r\n"),
           "Response.Text sends its own content type");
     let csv = served(port, "/csv");
     check(String.Contains(csv, "content-type: text/csv\r\n"), "a lone Content-Type is sent");
@@ -788,6 +810,11 @@ fn test_served_headers() {
     let blob = served(port, "/blob");
     check(String.Contains(blob, "content-type: image/x-test\r\n") && String.EndsWith(blob, "\r\n\r\nbin"),
           "a block body with a lone Content-Type");
+    let boom = served(port, "/boom");
+    check(String.StartsWith(boom, "http/1.1 500") && !String.Contains(boom, "hunter2") && !String.Contains(boom, ".fls"),
+          "a throwing handler is a 500 whose body names neither the exception nor the code");
+    let trace = servedRaw(port, "TRACE /text HTTP/1.1\r\nHost: t\r\nX-Trace-Secret: s3cr3t\r\nConnection: close\r\n\r\n");
+    check(!String.StartsWith(trace, "http/1.1 2") && !String.Contains(trace, "s3cr3t"), "TRACE echoes nothing");
     app.Stop(500);
     return 0;
 }

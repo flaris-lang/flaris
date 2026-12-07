@@ -2,19 +2,30 @@
 //
 // Each decoder starts from valid inputs its own library (or Python, for the
 // fixtures) produced, then gets them back with bits flipped, cut short, with
-// huge length fields written in, bytes overwritten, slices duplicated and runs
-// zeroed. A decoder passes when every call returns - nil, a partial result or
-// an error result, whatever its header documents - or raises only the error it
-// documents, and no call takes longer than BUDGET_MS. A VM error (index out of
-// range, stack overflow, out of memory) from library code is a failure.
+// huge length fields written in, bytes overwritten, slices duplicated, runs
+// zeroed, and tokens that open or end a structure inserted - sometimes two
+// thousand times, so a recursive parser meets deep nesting. A decoder passes
+// when every call returns - nil, a partial result or an error result, whatever
+// its header documents - or raises only the error it documents, and no call
+// takes longer than BUDGET_MS. A VM error (index out of range, stack overflow,
+// out of memory) from library code is a failure. Where the library also writes
+// the format, whatever a damaged input decodes to must survive being written
+// and read back unchanged, and each decoder prints a digest of every result, so
+// the interpreter and the JIT must agree value for value.
 //
 // The network decoders are fed over real sockets from the side that would be
-// hostile: a client for the servers (HttpServer, the WebSocket server side,
-// Modbus TCP and RTU), a fake server for the clients (Http, MQTT, SSH up to
-// authentication). The sender half-closes after the damaged bytes, so a cut-
-// short input ends at once instead of waiting out a read timeout. A VM error
-// in a server's own fiber ends the whole process - that is how one hostile
-// peer would take a real deployment down - so it fails this test by exit code.
+// hostile: a client for the servers (HttpServer and the request helpers its
+// handlers call, a Router with its middleware in front of a web root, OpenApi's
+// request validation, a Connect RPC server, the WebSocket server side, Modbus
+// TCP and RTU), a fake server for the clients (Http, MQTT, SSH up to
+// authentication, SMTP, PostgreSQL, S3, the WebSocket client, OAuth). No reply
+// from the Router may carry a file from outside its web root, a dotfile or a
+// file behind a symlink; no request that breaks its schema may get past the
+// validator; and no Connect reply may say "internal": its handler never throws.
+// The sender half-closes after the damaged bytes, so a cut-short input ends at
+// once instead of waiting out a read timeout. A VM error in a server's own
+// fiber ends the whole process - that is how one hostile peer would take a real
+// deployment down - so it fails this test by exit code.
 //
 // The mutations come from a fixed seed, so a failing case is reproducible:
 // HOSTILE_VERBOSE=1 prints each case before it runs.
@@ -22,8 +33,8 @@
 // Run: ./flarisvm --libs=./libs tests/test_hostile.fls
 
 import { HttpServer } from library("HttpServer", "1.0");
-import { Ws } from library("WebSocket", "1.0");
-import { ModbusServer, Modbus } from library("Modbus", "1.0");
+import { Ws, WebSocket } from library("WebSocket", "1.0");
+import { ModbusServer, ModbusClient, ModbusError, Modbus } from library("Modbus", "1.0");
 import { Mqtt, MqttClient } from library("Mqtt", "1.0");
 import { SshClient } from library("Ssh", "1.0");
 import { GPS, Gps } from library("GPS", "1.0");
@@ -40,9 +51,30 @@ import { Jpeg } from library("Jpeg", "1.0");
 import { Archive } from library("Zip", "1.0");
 import { Tar } from library("Tar", "1.0");
 import { Inflate, Deflate } from library("Deflate", "1.0");
-import { BinaryWriter, BinaryReader, BinaryFileReader } from library("BinaryIO", "1.0");
+import { BinaryWriter, BinaryReader, BinaryStreamReader } from library("BinaryIO", "1.0");
 import { Jwt } from library("Jwt", "1.0");
 import { HttpUtil } from library("HttpUtil", "1.0");
+import { X509, PublicKey, Pem } from library("X509", "1.0");
+import { Modem } from library("Modem", "1.0");
+import { Ntp } from library("Ntp", "1.0");
+import { Audio } from library("Audio", "1.0");
+import { Envelope, Password } from library("CryptoKit", "1.0");
+import { DateTime, Duration } from library("Datetime", "1.0");
+import { Decimal } from library("Decimal", "1.0");
+import { BigInt } from library("BigInt", "1.0");
+import { Template } from library("Template", "1.0");
+import { McpServer } from library("Mcp", "1.0");
+import { OpenApi } from library("OpenApi", "1.0");
+import { SmtpClient } from library("Smtp", "1.0");
+import { PgWire, PgError } from library("PgWire", "1.0");
+import { ArgumentParser } from library("Argparse", "1.0");
+import { S3 } from library("S3", "1.0");
+import { PdfWriter } from library("Pdf", "1.0");
+import { Lexer } from library("Lexer", "1.0");
+import { OAuth } from library("OAuth", "1.0");
+import { Connect } from library("Connect", "1.0");
+import { Router, Response, CorsMiddleware, SecurityHeadersMiddleware, RateLimitMiddleware, SessionMiddleware,
+         CsrfMiddleware, JwtMiddleware, JwtSign } from library("Router", "1.0");
 
 const CASES = 200;
 const BUDGET_MS = 2000;
@@ -51,11 +83,12 @@ const T0 = 1700000000;           // fixed timestamps: the same seeds, so the sam
 global testsRun = 0;
 global testsFailed = 0;
 global VERBOSE = false;
+global x509Parsed = 0;
 global _rs = 2463534242;
 
 fn check(cond, msg) {
-    testsRun += 1;
-    if (!cond) { testsFailed += 1; Console.WriteLine("FAIL: " + msg); }
+    testsRun++;
+    if (!cond) { testsFailed++; Console.WriteLine("FAIL: " + msg); }
 }
 
 // 32-bit xorshift: the same sequence on every run.
@@ -68,11 +101,26 @@ fn rnd(n: int): int {
 
 fn bytesOf(s: string): block { return Buffer.FromString(s); }
 
+// Tokens that end or open a structure in some format, inserted by kind 6.
+global _TOKENS = ["{", "}", "[", "]", "<", ">", "\"", "'", "\\", "%", "&", ";", ":", ",", "=", "{{", "}}", "{{#if a}}",
+                  "<!--", "]]>", "<![CDATA[", "--", "\r\n", "\n  ", "$", "#", "-1", "9999999999999999999999", "1e309",
+                  "\u{FEFF}", "/*", "*/", "%zz", "&#x110000;", "NUL", "FF"];
+
 // A damaged copy of `src`; the kind of damage cycles with k.
 fn mutate(src: block, k: int): block {
     let n = len(src);
     if (n == 0) { return Buffer.Create(1, 1); }
-    let kind = k % 6;
+    let kind = k % 7;
+    if (kind == 6) {                                                  // a token inserted, sometimes 2000 times
+        let t: string = _TOKENS[rnd(len(_TOKENS))];
+        let tok = (t == "NUL") ? byte1(0) : ((t == "FF") ? byte1(0xFF) : bytesOf(t));
+        let reps = (rnd(4) == 0) ? 1 + rnd(2000) : 1 + rnd(3);
+        let p = rnd(n + 1);
+        let out = Buffer.Slice(src, 0, p);
+        iter (i from 0 to reps) { Buffer.Append(out, tok); }
+        Buffer.Append(out, Buffer.Slice(src, p, n - p));
+        return out;
+    }
     if (kind == 1) { return Buffer.Slice(src, 0, rnd(n)); }          // cut short
     if (kind == 4) {                                                  // a slice repeated elsewhere
         let a = rnd(n);
@@ -117,6 +165,20 @@ fn hexHead(b: block): string {
     return String.Join(parts, "") + (len(b) > 48 ? "... (" + str(len(b)) + " bytes)" : "");
 }
 
+// A value's print for the digest both modes must agree on: a block by its hash, anything else as JSON.
+fn _fp(v): string {
+    if (Type.Of(v) == Type.Block) { return "b" + Hash.Sha256(v); }
+    return capture(Json.Stringify(v), "?" + str(Type.Of(v)));
+}
+
+// Raise when a value written out and read back is not what was written.
+fn same(name: string, a, b) {
+    let eq = (Type.Of(a) == Type.Block && Type.Of(b) == Type.Block) ? Buffer.Equals(a, b) : a == b;
+    if (!eq) {
+        throw(Exception.RuntimeError, name + " round trip differs: " + String.Left(_fp(a), 80) + " / " + String.Left(_fp(b), 80));
+    }
+}
+
 fn allowed(msg: string, prefixes): bool {
     if (prefixes == nil) { return false; }
     foreach (p in prefixes) { if (String.StartsWith(msg, p)) { return true; } }
@@ -136,16 +198,18 @@ fn fuzz(name: string, seeds: array, call, prefixes) {
     var maxMs = 0;
     var worst = -1;
     var decoded = 0;     // damaged inputs that still gave a result: the damage reached past the first check
+    var digest = "";     // every result folded in, so the two modes can be compared value for value
     iter (k from 0 to CASES) {
         let input = mutate(seeds[k % len(seeds)], k);
         if (VERBOSE) { Console.WriteLine("  " + name + " case " + str(k) + ": " + hexHead(input)); }
         let t0 = Time.Millis();
         try {
-            if (call(input) != nil) { decoded += 1; }
+            let got = call(input);
+            if (got != nil) { decoded++; digest = Hash.Sha256(digest + _fp(got)); }
         } catch (e) {
             let msg = str(e.Error);
             if (!allowed(msg, prefixes)) {
-                bad += 1;
+                bad++;
                 if (bad <= 3) {
                     Console.WriteLine("  " + name + " case " + str(k) + " raised (code " + str(e.Code) + "): " + msg);
                     Console.WriteLine("    input: " + hexHead(input));
@@ -157,7 +221,8 @@ fn fuzz(name: string, seeds: array, call, prefixes) {
     }
     check(bad == 0, name + ": " + str(bad) + " of " + str(CASES) + " damaged inputs raised an undocumented error");
     check(maxMs < BUDGET_MS, name + ": the slowest case took " + str(maxMs) + " ms (case " + str(worst) + ")");
-    Console.WriteLine("  " + name + ": " + str(CASES) + " cases, " + str(decoded) + " still gave a result, slowest "
+    Console.WriteLine("  " + name + ": " + str(CASES) + " cases, " + str(decoded) + " still gave a result, digest "
+                      + String.Left(digest, 12) + ", slowest "
                       + str(maxMs) + " ms");
 }
 
@@ -217,6 +282,25 @@ fn exchange(port: int, raw: block) {
     return len(got) > 0 ? got : nil;
 }
 
+// Responses without the header lines that depend on the clock or a file's
+// time, so a digest of them does not.
+fn noDate(b) {
+    if (b == nil) { return nil; }
+    var out = b;
+    foreach (h in ["\r\nDate: ", "\r\nLast-Modified: ", "\r\nETag: "]) {
+        var i = Buffer.IndexOf(out, h, 0);
+        while (i >= 0) {
+            let j = Buffer.IndexOf(out, "\r\n", i + 2);
+            if (j < 0) { break; }
+            let cut = Buffer.Slice(out, 0, i);
+            Buffer.Append(cut, Buffer.Slice(out, j, len(out) - j));
+            out = cut;
+            i = Buffer.IndexOf(out, h, 0);
+        }
+    }
+    return out;
+}
+
 // Park until f() reaches `want`; false when BUDGET_MS passes first.
 fn waitFor(f, want: int): bool {
     let end = Time.Millis() + BUDGET_MS;
@@ -257,7 +341,7 @@ fn testHttp(fport: int) {
             bytesOf("POST /echo HTTP/1.1\r\nHost: t\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world"),
             bytesOf("POST /echo HTTP/1.1\r\nHost: t\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;x=y\r\n world\r\n0\r\nT: 1\r\n\r\n"),
             bytesOf("POST /echo HTTP/1.1\r\nHost: t\r\nExpect: 100-continue\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc")],
-         fn(b) { return exchange(port, b); }, nil);
+         fn(b) { return noDate(exchange(port, b)); }, nil);
     let after = exchange(port, bytesOf("GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"));
     check(after != nil && String.StartsWith(Buffer.ToString(after), "HTTP/1.1 200"), "HttpServer still serves after the damaged requests");
     srv.Stop(1000);
@@ -339,7 +423,7 @@ fn testWebSocket() {
             } catch (e) { _wsErr = str(e.Error); }
         }
         if (Stream.IsOpen(sock)) { Stream.Close(sock); }
-        _wsDone += 1;
+        _wsDone++;
     });
     let port = srv.ListenAsync();
     let close1000 = cat([u16be(1000), "bye"]);
@@ -377,7 +461,7 @@ fn mbapReplies(back: block): int {
     while (off < len(back)) {
         if (off + 8 > len(back) || Buffer.ReadU16At(back, off + 2, true) != 0) { throw(Exception.RuntimeError, "malformed MBAP reply"); }
         off += 6 + Buffer.ReadU16At(back, off + 4, true);
-        n += 1;
+        n++;
     }
     if (off != len(back)) { throw(Exception.RuntimeError, "MBAP reply cut short"); }
     return n;
@@ -392,7 +476,7 @@ fn testModbus() {
     let port = srv.ListenTcp(0, "127.0.0.1");
     let pipelined = Buffer.Create(0, 1);
     var tid = 1;
-    foreach (p in MB_REQUESTS) { Buffer.Append(pipelined, mbap(tid, 1, p)); tid += 1; }
+    foreach (p in MB_REQUESTS) { Buffer.Append(pipelined, mbap(tid, 1, p)); tid++; }
     fuzz("Modbus TCP server", [pipelined, mbap(77, 9, "03" + "0000" + "0001")],
          fn(b) {
              let back = exchange(port, b);
@@ -602,6 +686,502 @@ fn targeted() {
     check(Time.Millis() - t0 < BUDGET_MS, "the oversize length field returns quickly");
 }
 
+
+// ---------------------------------------------------------------- SMTP, PostgreSQL and WebSocket clients
+
+global _wsResp = nil;        // the frames the WebSocket fake sends after its handshake
+
+// A WebSocket server for the client under test: answers the upgrade with the
+// Sec-WebSocket-Accept the client's key needs, so the damage reaches the
+// frames rather than the handshake, then sends _wsResp and half-closes.
+fn wsFakeServer(ls) {
+    while (_fakeOn) {
+        if (Stream.WaitReadable(ls, 100) == nil) { continue; }
+        let c = Stream.Accept(ls);
+        if (c == nil) { continue; }
+        Stream.SetTimeout(c, 1000);
+        var key = "";
+        var line = Stream.ReadLine(c);
+        while (line != nil && String.Trim(line) != "") {
+            if (String.StartsWith(String.ToLower(line), "sec-websocket-key:")) { key = String.Trim(String.Substr(line, 18)); }
+            line = Stream.ReadLine(c);
+        }
+        sendLast(c, cat(["HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                         + "Sec-WebSocket-Accept: " + Ws.MakeAccept(key) + "\r\n\r\n", _wsResp]));
+        drain(c);
+    }
+    Stream.Close(ls);
+    return 0;
+}
+
+global _rtuResp = nil;       // the frame the RTU fake answers a request with
+
+// An RTU device for the client under test: reads the 8-byte request first - the
+// client drops whatever arrived before it asked - then answers _rtuResp and
+// half-closes.
+fn rtuFakeServer(ls) {
+    while (_fakeOn) {
+        if (Stream.WaitReadable(ls, 100) == nil) { continue; }
+        let c = Stream.Accept(ls);
+        if (c == nil) { continue; }
+        Stream.SetTimeout(c, 1000);
+        let req = Stream.ReadBytes(c, 8);
+        if (req != nil) { sendLast(c, _rtuResp); }
+        drain(c);
+    }
+    Stream.Close(ls);
+    return 0;
+}
+
+fn wsClientCase(port: int) {
+    let ws = WebSocket.Connect("127.0.0.1", port, "/", nil);
+    var got = nil;
+    var n = 0;
+    while (ws.IsOpen() && n < 20) {
+        let m = ws.ReceiveWhenReady(300);
+        if (m != nil) { got = m; }
+        n++;
+    }
+    ws.Close();
+    return got;
+}
+
+// One backend message: a type byte, then a length that counts itself.
+fn pgMsg(t: string, body: block): block { return cat([t, u32be(4 + len(body)), body]); }
+
+fn testClients(fport: int) {
+    let smtpOk = bytesOf("220 hostile ESMTP\r\n250-hostile\r\n250-SIZE 1000000\r\n250-8BITMIME\r\n250 SMTPUTF8\r\n"
+                       + "250 2.1.0 ok\r\n250 2.1.5 ok\r\n354 go ahead\r\n250 2.0.0 queued as 42\r\n221 2.0.0 bye\r\n");
+    fuzz("Smtp client", [smtpOk],
+         fn(b) {
+             _fakeResp = b;
+             let r = SmtpClient.SendOne("127.0.0.1", fport, { tls: "none", timeoutMs: 500 },
+                                        { from: "a@x.test", to: ["b@x.test"], subject: "s", text: "body" });
+             return (r != nil && r.ok) ? r : nil;
+         }, nil);
+
+    let z = byte1(0);
+    let pgOk = cat([pgMsg("R", u32be(0)),
+                    pgMsg("S", cat(["server_version", z, "16.0", z])),
+                    pgMsg("S", cat(["client_encoding", z, "UTF8", z])),
+                    pgMsg("K", cat([u32be(4242), u32be(77)])),
+                    pgMsg("Z", bytesOf("I")),
+                    pgMsg("T", cat([u16be(2), "n", z, u32be(0), u16be(0), u32be(23), u16be(4), u32be(0xFFFFFFFF), u16be(0),
+                                               "s", z, u32be(0), u16be(0), u32be(25), u16be(0xFFFF), u32be(0xFFFFFFFF), u16be(0)])),
+                    pgMsg("D", cat([u16be(2), u32be(1), "1", u32be(3), "abc"])),
+                    pgMsg("D", cat([u16be(2), u32be(2), "-7", u32be(0xFFFFFFFF)])),
+                    pgMsg("C", cat(["SELECT 2", z])),
+                    pgMsg("Z", bytesOf("I"))]);
+    fuzz("PgWire client", [pgOk],
+         fn(b) {
+             _fakeResp = b;
+             try {
+                 let db = PgWire.Connect({ host: "127.0.0.1", port: fport, user: "u", password: "p", database: "d",
+                                           sslmode: "disable", timeoutMs: 500, connectTimeoutMs: 1000 });
+                 let rows = db.Query("SELECT n, s FROM t");
+                 db.Close();
+                 return rows;
+             } catch (e) {
+                 if (e is PgError) { return nil; }
+                 throw e;
+             }
+         }, nil);
+
+    let wl = listenLocal();
+    Fiber.Run(fn() { wsFakeServer(wl[0]); });
+    let wport: int = wl[1];
+    fuzz("WebSocket client", [Util.HexToBin("810568656c6c6f" + "8203010203" + "8900" + "0103616263" + "80026465" + "880203e8")],
+         fn(b) { _wsResp = b; return wsClientCase(wport); }, nil);
+
+    // S3: the XML of a list page or an error, inside a well-formed HTTP response.
+    let s3 = new S3({ endpoint: "http://127.0.0.1:" + str(fport), accessKeyId: "AK", secretAccessKey: "SK" });
+    fuzz("S3 List", [bytesOf("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+                             + "<Name>b</Name><Prefix>a/</Prefix><KeyCount>2</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>true</IsTruncated>"
+                             + "<NextContinuationToken>tok==</NextContinuationToken><Contents><Key>a/1.txt</Key>"
+                             + "<LastModified>2026-12-05T10:00:00.000Z</LastModified><ETag>&quot;abc&quot;</ETag><Size>12</Size></Contents>"
+                             + "<Contents><Key>a/2 &amp; x.bin</Key><LastModified>2026-12-05T11:00:00.000Z</LastModified><ETag>\"def\"</ETag>"
+                             + "<Size>4096</Size></Contents><CommonPrefixes><Prefix>a/sub/</Prefix></CommonPrefixes></ListBucketResult>"),
+                     bytesOf("<?xml version=\"1.0\"?><Error><Code>NoSuchBucket</Code><Message>The bucket does not exist</Message></Error>")],
+         fn(b) {
+             let status = String.Contains(Buffer.ToString(b), "<Error") ? "404 Not Found" : "200 OK";
+             _fakeResp = cat(["HTTP/1.1 " + status + "\r\nContent-Type: application/xml\r\nContent-Length: " + str(len(b))
+                              + "\r\nConnection: close\r\n\r\n", b]);
+             let r = s3.List("b", { prefix: "a/" });
+             return (r != nil && r.ok) ? r : nil;
+         }, nil);
+
+    // A Modbus TCP client reading a device's answers to its first request (transaction 1, unit 1):
+    // two holding registers, eight coils, an exception.
+    fuzz("Modbus TCP client", [Util.HexToBin("00010000000701030400" + "0A0014"), Util.HexToBin("000100000004010101A5"),
+                               Util.HexToBin("000100000003018302")],
+         fn(b) {
+             _fakeResp = b;
+             let plc = ModbusClient.Tcp("127.0.0.1", fport, { unit: 1, timeoutMs: 300 });
+             try {
+                 return (len(b) > 7 && ((u8)b[7] & 127) == 1) ? plc.ReadCoils(0, 8) : plc.ReadHoldingRegisters(0, 2);
+             } catch (e) {
+                 if (e is ModbusError) { return nil; }
+                 throw e;
+             } finally {
+                 plc.Close();
+             }
+         }, nil);
+
+    // The same client over RTU framing: a socket stands in for the serial line.
+    let rl = listenLocal();
+    Fiber.Run(fn() { rtuFakeServer(rl[0]); });
+    let rport: int = rl[1];
+    fuzz("Modbus RTU client", [rtuFrame(1, "0304000A0014"), rtuFrame(1, "0101A5"), rtuFrame(1, "8302")],
+         fn(b) {
+             _rtuResp = b;
+             let line = Stream.Connect("tcp", "127.0.0.1", rport);
+             if (line == nil) { return nil; }
+             let rtu = ModbusClient.Rtu(line, { unit: 1, timeoutMs: 300, interFrameMs: 0 });
+             try {
+                 return (len(b) > 1 && ((u8)b[1] & 127) == 1) ? rtu.ReadCoils(0, 8) : rtu.ReadHoldingRegisters(0, 2);
+             } catch (e) {
+                 if (e is ModbusError) { return nil; }
+                 throw e;
+             } finally {
+                 rtu.Close();
+                 Stream.Close(line);
+             }
+         }, nil);
+}
+
+// ---------------------------------------------------------------- HttpServer request helpers
+
+global handlerErrors = 0;    // request helpers that raised inside a handler
+
+// A request with a body: the head lines, then Content-Type and Content-Length.
+fn httpReq(head: string, ctype: string, body: string): block {
+    return bytesOf(head + "Content-Type: " + ctype + "\r\nContent-Length: " + str(String.Length(body))
+                   + "\r\nConnection: close\r\n\r\n" + body);
+}
+
+// The helpers a handler calls on a request - path, query, cookies, form, JSON,
+// multipart - fed damaged requests. HttpServer turns a handler's exception into
+// a 500, so the handler counts them itself.
+fn testHttpHandlers() {
+    let mpDir = Os.TempDir() + "/flaris_hostile_mp";
+    Directory.Ensure(mpDir);
+    let srv = new HttpServer({ port: 0, host: "127.0.0.1", readTimeoutMs: 200, idleTimeoutMs: 100 });
+    srv.Post("/form/:id", fn(req, res) {
+        try {
+            req.Param("id"); req.Query("q"); req.Query("r", "d"); req.Cookies(); req.Cookie("sid", "");
+            let ct = String.ToLower(req.headers["content-type"] ?? "");
+            var out = nil;
+            if (String.Contains(ct, "multipart")) { out = req.Multipart({ dir: mpDir }); }
+            else if (String.Contains(ct, "json")) { out = req.Json(); }
+            else { out = req.Form(); req.FormValue("a", ""); }
+            res.Text(str(out != nil));
+        } catch (e) {
+            handlerErrors++;
+            if (handlerErrors <= 3) { Console.WriteLine("  handler raised (code " + str(e.Code) + "): " + str(e.Error)); }
+            res.Text("raised", 500);
+        }
+    });
+    let port = srv.ListenAsync();
+    let head = "POST /form/7?q=a%20b&r=%E2%9C%93&&x HTTP/1.1\r\nHost: t\r\nCookie: sid=abc; theme=\"dark\"; =x; y\r\n";
+    let mpBody = "--XyZ\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\nalice\r\n"
+               + "--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello file\r\n"
+               + "--XyZ--\r\n";
+    fuzz("HttpServer handlers", [httpReq(head, "application/x-www-form-urlencoded", "a=1&b=two+words&c=%C3%A5&d=&=e&f"),
+                                 httpReq(head, "application/json", "{\"a\":[1,2,{\"b\":\"c\"}],\"d\":null,\"e\":1.5e3}"),
+                                 httpReq(head, "multipart/form-data; boundary=XyZ", mpBody)],
+         fn(b) { return noDate(exchange(port, b)); }, nil);
+    check(handlerErrors == 0, "HttpServer handlers: " + str(handlerErrors) + " requests made a request helper raise");
+    srv.Stop();
+    Directory.DeleteAll(mpDir);
+}
+
+// ---------------------------------------------------------------- Router
+
+// What a request handler saw, as text: the router's parsing reaches the reply.
+fn routeView(req) {
+    return Response.Json({ m: req.method, p: req.path, params: req.params, q: req.query, c: req.cookies,
+                           f: req.form, s: req.session, j: Object.TryGet(req, "jwt", nil), n: len(req.body ?? "") }, 200);
+}
+
+// A Router with every middleware in front of fixed, captured, catch-all,
+// host-bound and static routes, fed damaged requests. The web root sits next
+// to files it must never serve - one outside it, a dotfile in it, one behind
+// a symlink - and no reply may carry their text.
+fn testRouter() {
+    let base = Os.TempDir() + "/flaris_hostile_router";
+    Directory.DeleteAll(base);
+    let www = base + "/www";
+    Directory.Ensure(www + "/a");
+    File.WriteText(www + "/index.html", "<p>index</p>");
+    File.WriteText(www + "/a/b.txt", "bee");
+    File.WriteText(www + "/a/x.env", "not a dotfile");
+    File.WriteText(www + "/.env", "SECRET_DOTFILE");
+    File.WriteText(base + "/outside.txt", "SECRET_OUTSIDE");
+    Directory.Ensure(base + "/www-secret");
+    File.WriteText(base + "/www-secret/s.txt", "SECRET_SIBLING");
+    File.CreateSymlink(base + "/outside.txt", www + "/link.txt");
+    File.CreateSymlink(base + "/www-secret", www + "/linkdir");
+
+    let secret = "hostile-router-secret-0123456789abcdef";
+    let app = new Router();
+    let cors = new CorsMiddleware("https://ok.example", { credentials: true });
+    let sec = new SecurityHeadersMiddleware();
+    let rl = new RateLimitMiddleware(1000000, 60, { clock: fn() { return 0; } });
+    let sess = new SessionMiddleware(secret, { clock: fn() { return 1000; } });
+    let csrf = new CsrfMiddleware({ trustedOrigins: ["https://ok.example"] });
+    let jwt = new JwtMiddleware(secret, ["/", "/static", "/files"], nil);
+    app.Use(fn(req, next) { return cors.Handle(req, next); });
+    app.Use(fn(req, next) { return sec.Handle(req, next); });
+    app.Use(fn(req, next) { return rl.Handle(req, next); });
+    app.Use(fn(req, next) { return sess.Handle(req, next); });
+    app.Use(fn(req, next) { return csrf.Handle(req, next); });
+    app.Get("/", fn(req) { return routeView(req); });
+    app.Get("/u/:id", fn(req) { return routeView(req); });
+    app.Post("/u/:id/posts/:pid", fn(req) { return routeView(req); });
+    app.Get("/files/*", fn(req) { return routeView(req); });
+    let api = app.Group("/api");
+    api.Use(fn(req, next) { return jwt.Handle(req, next); });
+    api.Get("/me", fn(req) { return routeView(req); });
+    app.Host("api.example").Get("/v/:x", fn(req) { return routeView(req); });
+    app.Static("/static", www, nil);
+
+    Fiber.Run(fn() { app.Listen(0, { host: "127.0.0.1", readTimeoutMs: 200, idleTimeoutMs: 100 }); });
+    let t0 = Time.Millis();
+    while (app.Port() == 0 && Time.Millis() - t0 < 5000) { Fiber.Sleep(5); }
+    let port = app.Port();
+
+    let token = JwtSign({ sub: "alice", role: "admin" }, secret, nil);
+    let leaks = [0];
+    // Known ways out of a web root: encoded and overlong dots, backslashes,
+    // NUL, ";", and other spellings of a symlink's or a dotfile's name.
+    let escapes = [];
+    foreach (t in ["%2e%2e/outside.txt", "..%2foutside.txt", "..%5coutside.txt", ".%2e/.%2e/outside.txt", "a/..%2f..%2foutside.txt",
+                   "%c0%ae%c0%ae/outside.txt", "..\\outside.txt", "a/..;/../outside.txt", "LINK.TXT", "Link.txt", "LINKDIR/s.txt",
+                   "linkdir%2fs.txt", ".ENV", ".env%00.txt", "a/../.env", "%2eenv", "../www-secret/s.txt", "a/b.txt/..%2f..%2f.env",
+                   "linkdir", "a//..//..//outside.txt"]) {
+        Array.Append(escapes, bytesOf("GET /static/" + t + " HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"));
+    }
+    fuzz("Router", escapes + [
+            bytesOf("GET /static/a/b.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"),
+            bytesOf("GET /static/a/x.env?v=1 HTTP/1.1\r\nHost: t\r\nIf-None-Match: \"x\"\r\nRange: bytes=0-1\r\nConnection: close\r\n\r\n"),
+            bytesOf("GET /static/a/%2e%2e/b.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"),
+            bytesOf("GET /static/link.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"),
+            bytesOf("GET /static/linkdir/s.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"),
+            bytesOf("GET /static//a/./b.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"),
+            bytesOf("GET /u/%C3%A5?q=a%20b&q=c&&x HTTP/1.1\r\nHost: t\r\nCookie: session=AAAA; a=b; =x\r\nConnection: close\r\n\r\n"),
+            bytesOf("POST /u/7/posts/9 HTTP/1.1\r\nHost: t\r\nOrigin: https://ok.example\r\nSec-Fetch-Site: same-origin\r\n"
+                    + "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\nConnection: close\r\n\r\na=1&b=%41"),
+            bytesOf("OPTIONS /u/7 HTTP/1.1\r\nHost: t\r\nOrigin: https://ok.example\r\nAccess-Control-Request-Method: PUT\r\n"
+                    + "Access-Control-Request-Headers: x-a\r\nConnection: close\r\n\r\n"),
+            bytesOf("GET /api/me HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer " + token + "\r\nConnection: close\r\n\r\n"),
+            bytesOf("GET /v/1 HTTP/1.1\r\nHost: api.example:80\r\nConnection: close\r\n\r\n"),
+            bytesOf("DELETE /files/a/b HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")],
+         fn(b) {
+             let got = noDate(exchange(port, b));
+             if (got != nil) {
+                 let s = Buffer.ToString(got);
+                 if (String.Contains(s, "SECRET_")) {
+                     leaks[0]++;
+                     if (leaks[0] <= 3) { Console.WriteLine("  Router served a file it must not: " + hexHead(b)); }
+                 }
+             }
+             return got;
+         }, nil);
+    check(leaks[0] == 0, "Router: " + str(leaks[0]) + " replies carried a file from outside the web root, a dotfile or a symlink");
+    let after = exchange(port, bytesOf("GET /static/a/b.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"));
+    check(after != nil && String.Contains(Buffer.ToString(after), "bee"), "Router still serves after the damaged requests");
+    app.Stop(1000);
+    Directory.DeleteAll(base);
+}
+
+// ---------------------------------------------------------------- OAuth
+
+// An HTTP response around a JSON body.
+fn jsonResp(status: string, body: string): block {
+    return bytesOf("HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " + str(String.Length(body))
+                   + "\r\nConnection: close\r\n\r\n" + body);
+}
+
+// OAuth results always carry ok; the header says nothing but a bad
+// configuration raises.
+fn oauthResult(r) {
+    if (!Type.IsObject(r) || !Type.IsBool(Object.TryGet(r, "ok", nil))) {
+        throw(Exception.RuntimeError, "OAuth returned something without ok: " + String.Left(_fp(r), 80));
+    }
+    return r;
+}
+
+// The provider's answers - discovery, the token endpoint, the key set,
+// UserInfo - damaged, and the redirect's query damaged. The fake provider's
+// port changes from run to run, so no digest may depend on it.
+fn testOAuth(fport: int) {
+    let base = "http://127.0.0.1:" + str(fport);
+    let clock = fn() { return 1700000000; };
+    let idp = "https://idp.example";
+    let disc = Json.Stringify({ issuer: base, authorization_endpoint: idp + "/auth", token_endpoint: idp + "/token",
+                                jwks_uri: idp + "/certs", userinfo_endpoint: idp + "/me",
+                                id_token_signing_alg_values_supported: ["RS256", "ES256"],
+                                authorization_response_iss_parameter_supported: true });
+    fuzz("OAuth discovery", [jsonResp("200 OK", disc)],
+         fn(b) {
+             _fakeResp = b;
+             let c = new OAuth({ issuer: base, clientId: "c", redirectUri: "http://127.0.0.1/cb", timeoutMs: 500, clock: clock });
+             let r = oauthResult(c.Metadata());
+             if (r.ok) { oauthResult(c.Authorize(nil)); }
+             return { ok: r.ok, error: Object.TryGet(r, "error", nil), keys: r.ok ? len(Object.Keys(r.metadata)) : 0 };
+         }, nil);
+
+    // One body answers the token request and the key-set request that follows it.
+    let idt = Util.Base64UrlEncode("{\"alg\":\"RS256\",\"kid\":\"k1\",\"typ\":\"JWT\"}") + "."
+            + Util.Base64UrlEncode("{\"iss\":\"" + idp + "\",\"sub\":\"u\",\"aud\":\"c\",\"exp\":1700000600,\"iat\":1700000000}") + ".c2ln";
+    let tok = "{\"access_token\":\"at\",\"token_type\":\"Bearer\",\"expires_in\":\"3600\",\"refresh_token\":\"rt\",\"scope\":\"openid\","
+            + "\"id_token\":\"" + idt + "\",\"keys\":[{\"kty\":\"RSA\",\"kid\":\"k1\",\"alg\":\"RS256\",\"n\":\"" 
+            + Util.Base64UrlEncode(Util.HexToBin("c5" + String.Repeat("a3", 255))) + "\",\"e\":\"AQAB\"},"
+            + "{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"k2\",\"x\":\"" + Util.Base64UrlEncode(Util.HexToBin(String.Repeat("11", 32)))
+            + "\",\"y\":\"" + Util.Base64UrlEncode(Util.HexToBin(String.Repeat("22", 32))) + "\"}]}";
+    let cfg = { issuer: idp, clientId: "c", clientSecret: "s", tokenEndpoint: base + "/token", jwksUri: base + "/certs",
+                userinfoEndpoint: base + "/me", authorizationEndpoint: base + "/auth", redirectUri: "http://127.0.0.1/cb",
+                timeoutMs: 500, clock: clock };
+    fuzz("OAuth token", [jsonResp("200 OK", tok), jsonResp("400 Bad Request", "{\"error\":\"invalid_grant\",\"error_description\":\"expired\"}"),
+                         jsonResp("200 OK", "{\"sub\":\"u\",\"email\":\"u@x.test\",\"groups\":[\"a\",\"b\"]}")],
+         fn(b) {
+             _fakeResp = b;
+             let c = new OAuth(cfg);
+             let r = oauthResult(c.Refresh("rt", nil));
+             oauthResult(c.Token(nil));
+             oauthResult(c.UserInfo("at"));
+             return String.Replace(_fp(r), base, "");
+         }, nil);
+
+    // The redirect back from the provider arrives as a query anyone can type.
+    _fakeResp = jsonResp("200 OK", "{\"access_token\":\"at\",\"token_type\":\"Bearer\",\"expires_in\":60}");
+    let start = { state: "st1", nonce: nil, verifier: "v" };
+    let cb = new OAuth(cfg);
+    fuzz("OAuth callback", [bytesOf("https://app.example/cb?code=abc&state=st1&iss=" + HttpUtil.UrlEncode(idp) + "#frag"),
+                            bytesOf("code=x%20y&state=st1&error=access_denied&error_description=no+way")],
+         fn(b) { return String.Replace(_fp(oauthResult(cb.Callback(Buffer.ToString(b), start))), base, ""); }, nil);
+}
+
+// ---------------------------------------------------------------- Connect server
+
+global _CPROTO = "syntax = \"proto3\";\npackage greet.v1;\nmessage HelloRequest { string name = 1; int32 times = 2; }\n"
+  + "message Kitchen {\n  double d = 1; float f = 2; int64 i64 = 3; uint64 u64 = 4; int32 i32 = 5;\n"
+  + "  fixed64 fx64 = 6; fixed32 fx32 = 7; bool b = 8; string s = 9;\n  bytes raw = 10; uint32 u32 = 11; sfixed32 sfx32 = 12; sfixed64 sfx64 = 13;\n"
+  + "  sint32 si32 = 14; sint64 si64 = 15; repeated int32 packed = 16;\n  map<string, int32> tags = 17; HelloRequest nested = 18;\n"
+  + "  oneof pick { string one = 19; int32 two = 20; }\n}\nservice Greeter { rpc Echo (Kitchen) returns (Kitchen); }\n";
+
+// A Connect server fed damaged unary calls in both codecs. The handler never
+// throws, so a reply with code "internal" is the library's own failure.
+fn testConnectServer() {
+    let api = Pb.LoadProto(_CPROTO, "greet.proto");
+    let g = api["Greeter"];
+    let srv = new HttpServer({ port: 0, host: "127.0.0.1", readTimeoutMs: 200, idleTimeoutMs: 100 });
+    Connect.Serve(srv, g, { Echo: fn(msg, call) { return msg; } });
+    let port = srv.ListenAsync();
+    let k = Class.New(g.methods.Echo.input);
+    k.d = 1.5; k.f = 2.25; k.i64 = -9000000000; k.u64 = 18000000000; k.i32 = -7; k.fx64 = 99; k.fx32 = 7; k.b = true;
+    k.s = "hé"; k.raw = Buffer.FromString("\u0001\u0002"); k.u32 = 4000000000; k.sfx32 = -3; k.sfx64 = -4; k.si32 = -5; k.si64 = -6;
+    k.packed = [1, 2, 300]; k.tags = { a: 1, b: 2 }; k.one = "x";
+    let bin = Pb.Encode(k);
+    let json = Pb.ToJson(k, nil);
+    let req = fn(ct: string, body) {
+        let b = Type.IsString(body) ? bytesOf(body) : body;
+        return cat(["POST /greet.v1.Greeter/Echo HTTP/1.1\r\nHost: t\r\nContent-Type: " + ct + "\r\nConnect-Protocol-Version: 1\r\n"
+                    + "Content-Length: " + str(len(b)) + "\r\nConnection: close\r\n\r\n", b]);
+    };
+    let internals = [0];
+    fuzz("Connect server", [req("application/proto", bin), req("application/json", json),
+                            req("application/json", "{\"i64\":\"-9000000000\",\"packed\":[1,2],\"tags\":{\"a\":1},\"nested\":{\"name\":\"n\"},\"two\":5}")],
+         fn(b) {
+             let got = noDate(exchange(port, b));
+             if (got != nil && Buffer.IndexOf(got, "\"internal\"", 0) >= 0) {
+                 internals[0]++;
+                 if (internals[0] <= 3) { Console.WriteLine("  Connect server answered internal to: " + hexHead(b)); }
+             }
+             return got;
+         }, nil);
+    check(internals[0] == 0, "Connect server: " + str(internals[0]) + " damaged calls failed inside the library (code internal)");
+    let after = exchange(port, req("application/proto", bin));
+    check(after != nil && String.StartsWith(Buffer.ToString(after), "HTTP/1.1 200"), "Connect server still serves after the damaged calls");
+    srv.Stop(500);
+}
+
+// ---------------------------------------------------------------- OpenApi request validation
+
+// The body the schema below describes, checked by hand: what Validate lets through must pass.
+fn bodyOk(b): bool {
+    if (!Type.IsObject(b)) { return false; }
+    foreach (v, k in b) { if (!Array.Contains(["name", "qty", "tags", "when", "kind", "sub"], k)) { return false; } }
+    let name = Object.TryGet(b, "name", nil);
+    if (!Type.IsString(name) || String.Length(name) < 1 || String.Length(name) > 20 || Regex.Match(name, "^[a-z]+$") == nil) { return false; }
+    let qty = Object.TryGet(b, "qty", nil);
+    if (!Type.IsInt(qty) || qty < 1 || qty > 100) { return false; }
+    let tags = Object.TryGet(b, "tags", nil);
+    if (tags != nil) {
+        if (!Type.IsArray(tags) || len(tags) > 3) { return false; }
+        let seen = {};
+        foreach (t in tags) { if (!Type.IsString(t) || !Array.Contains(["a", "b", "c"], t) || seen[t] != nil) { return false; } seen[t] = true; }
+    }
+    let when = Object.TryGet(b, "when", nil);
+    if (when != nil && (!Type.IsString(when) || Regex.Match(when, "^[0-9]{4}-[0-9]{2}-[0-9]{2}$") == nil)) { return false; }
+    let kind = Object.TryGet(b, "kind", nil);
+    if (kind != nil && !Type.IsInt(kind) && !(Type.IsString(kind) && String.Length(kind) <= 3)) { return false; }
+    let sub = Object.TryGet(b, "sub", nil);
+    if (sub != nil) {
+        if (!Type.IsObject(sub)) { return false; }
+        let x = Object.TryGet(sub, "x", nil);
+        if (!(Type.IsInt(x) || Type.IsFloat(x)) || x <= 0) { return false; }
+    }
+    return true;
+}
+
+// Damaged requests through OpenApi's Validate middleware: a 500 means the
+// validator threw, and a request it lets through must satisfy the schema.
+fn testOpenApiValidate() {
+    let app = new Router();
+    let api = OpenApi.For(app, { title: "hostile", version: "1" });
+    api.Schema("Sub", { type: "object", required: ["x"], properties: { x: { type: "number", exclusiveMinimum: 0 } } });
+    app.Use(api.Validate(nil));
+    api.Post("/items/:id", {
+        params: { id: "int" },
+        query: { limit: { schema: { type: "integer", minimum: 1, maximum: 50 }, required: false } },
+        body: { schema: { type: "object", required: ["name", "qty"], additionalProperties: false, properties: {
+            name: { type: "string", minLength: 1, maxLength: 20, pattern: "^[a-z]+$" },
+            qty:  { type: "integer", minimum: 1, maximum: 100 },
+            tags: { type: "array", items: { type: "string", enum: ["a", "b", "c"] }, uniqueItems: true, maxItems: 3 },
+            when: { type: "string", format: "date" },
+            kind: { oneOf: [{ type: "integer" }, { type: "string", maxLength: 3 }] },
+            sub:  "Sub" } } }
+    }, fn(req) {
+        let b = Json.Parse(req.body ?? "");
+        return Response.Json({ ok: bodyOk(b), typed: req.validated != nil }, 200);
+    });
+    Fiber.Run(fn() { app.Listen(0, { host: "127.0.0.1", readTimeoutMs: 200, idleTimeoutMs: 100 }); });
+    let t0 = Time.Millis();
+    while (app.Port() == 0 && Time.Millis() - t0 < 5000) { Fiber.Sleep(5); }
+    let port = app.Port();
+    let post = fn(target: string, body: string) {
+        return bytesOf("POST " + target + " HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: "
+                       + str(String.Length(body)) + "\r\nConnection: close\r\n\r\n" + body);
+    };
+    let bad = { through: 0, crashed: 0 };
+    fuzz("OpenApi validate", [post("/items/7?limit=5", "{\"name\":\"abc\",\"qty\":3,\"tags\":[\"a\",\"c\"],\"when\":\"2026-12-05\",\"kind\":\"xy\",\"sub\":{\"x\":0.5}}"),
+                              post("/items/12", "{\"name\":\"z\",\"qty\":100,\"kind\":42}"),
+                              post("/items/x?limit=99", "{\"name\":\"ABC\",\"qty\":0,\"tags\":[\"a\",\"a\",\"d\"],\"extra\":1}")],
+         fn(b) {
+             let got = noDate(exchange(port, b));
+             if (got != nil) {
+                 let t = Buffer.ToString(got);
+                 if (String.StartsWith(t, "HTTP/1.1 500")) { bad.crashed++; if (bad.crashed <= 3) { Console.WriteLine("  OpenApi validate: 500 for " + hexHead(b)); } }
+                 if (String.Contains(t, "\"ok\":false")) { bad.through++; if (bad.through <= 3) { Console.WriteLine("  OpenApi validate let through: " + hexHead(b)); } }
+             }
+             return got;
+         }, nil);
+    check(bad.crashed == 0, "OpenApi validate: " + str(bad.crashed) + " requests made the validator fail (500)");
+    check(bad.through == 0, "OpenApi validate: " + str(bad.through) + " requests that break the schema reached the handler");
+    app.Stop(500);
+}
+
 fn Main() {
     VERBOSE = Os.GetEnv("HOSTILE_VERBOSE") != nil;
     Console.WriteLine("=== Hostile input ===");
@@ -612,43 +1192,93 @@ fn Main() {
                        + "<p>mixed <b>bold</b> tail</p><e/></root>")],
          fn(b) {
              let n = XML.Parse(Buffer.ToString(b));
-             if (n != nil) { XML.Text(n); XML.Build(n); XML.Pretty(n, " "); XML.FindAll(n, "item"); }
+             if (n != nil) {
+                 XML.Text(n); XML.Pretty(n, " "); XML.FindAll(n, "item");
+                 // A CDATA root (allowed, and tested) builds as bare text, which is no document.
+                 // Build writes CDATA as text, and an element holding only text parses back
+                 // trimmed, so the fixed point is checked from the second generation on
+                 // (Build(nil) is "", which parses to nil: markup that does not parse fails).
+                 if (n.tag != "") {
+                     let out = XML.Build(XML.Parse(XML.Build(n)));
+                     let again = XML.Parse(out);
+                     same("XML", out, again == nil ? nil : XML.Build(again));
+                 }
+             }
              return n;
          }, nil);
 
     fuzz("CSV", [bytesOf("name,age,note\nAlice,30,\"a, \"\"quoted\"\"\nnote\"\nBob,25,plain\r\n,,\n\"x\",1.5e3,true\n")],
          fn(b) {
              let s = Buffer.ToString(b);
-             CSV.Parse(s);
+             let rows = CSV.Parse(s);
+             let out = CSV.Stringify(rows);
+             same("CSV", Json.Stringify(rows), Json.Stringify(CSV.Parse(out)));
              return CSV.Parse(s, { headers: true, types: true, trim: true });
          }, nil);
 
     fuzz("Config TOML", [bytesOf("title = \"x\"\n[db]\nport = 5432\nhosts = [\"a\", \"b\"]\n"
                                + "inline = { k = 1, n = { m = [1, [2, 3]] } }\n[[items]]\nname = 'lit'\n"
                                + "text = \"\"\"\nmulti\\u00e5\nline\"\"\"\nhex = 0xff\nwhen = 1979-05-27T07:32:00Z\n")],
-         fn(b) { new Config().Load(Buffer.ToString(b)); }, nil);
+         fn(b) {
+             let c = new Config(); c.Load(Buffer.ToString(b));
+             let out = c.ToString();
+             let back = new Config(); back.Load(out);
+             same("Config TOML", out, back.ToString());
+             return out;
+         }, nil);
     fuzz("Config YAML", [bytesOf("app:\n  name: \"x\\ty\"\n  list:\n    - a\n    - b: 1\n  flow: {k: [1, 2, {z: 3}]}\n"
                                + "text: |\n  line1\n  line2\nfolded: >-\n  a\n  b\n# comment\nurl: http://x/#frag\n")],
-         fn(b) { new Config().LoadYaml(Buffer.ToString(b)); }, nil);
+         fn(b) {
+             let c = new Config(); c.LoadYaml(Buffer.ToString(b));
+             let out = c.ToString();
+             let back = new Config(); back.Load(out);
+             same("Config YAML", out, back.ToString());
+             return out;
+         }, nil);
     fuzz("Config dotenv", [bytesOf("A=1\nexport B=\"two ${A}\\n\"\nC='lit $A'\n# c\nD=${B}x\n")],
-         fn(b) { new Config().LoadEnv(Buffer.ToString(b), true); }, nil);
+         fn(b) {
+             let c = new Config(); c.LoadEnv(Buffer.ToString(b), true);
+             let out = c.ToString();
+             let back = new Config(); back.Load(out);
+             same("Config dotenv", out, back.ToString());
+             return out;
+         }, nil);
 
     let t = protoSchema();
     let all = Pb.FromJson("{\"i32\":-5,\"i64\":\"9000000000\",\"u32\":7,\"s32\":-3,\"s64\":\"-4\",\"f32\":9,"
                         + "\"f64\":\"10\",\"fl\":1.5,\"db\":-2.25,\"b\":true,\"str\":\"héllo\",\"by\":\"AAEC\","
                         + "\"inner\":{\"a\":1,\"s\":\"in\"},\"packed\":[1,300,-1],\"names\":[\"x\",\"y\"],"
                         + "\"m\":{\"k\":{\"a\":2}},\"kids\":[{\"a\":3},{}],\"os\":\"one\",\"self\":{\"i32\":1}}", t["All"]);
-    fuzz("Protobuf", [Pb.Encode(all)], fn(b) { return Pb.Decode(b, t["All"]); }, ["Pb.", "Protobuf"]);
+    fuzz("Protobuf", [Pb.Encode(all)],
+         fn(b) {
+             let m = Pb.Decode(b, t["All"]);
+             if (m != nil) {
+                 let out = Pb.Encode(m);
+                 same("Protobuf", out, Pb.Encode(Pb.Decode(out, t["All"])));
+                 let viaJson = Pb.FromJson(Pb.ToJson(m), t["All"]);
+                 same("Protobuf JSON", out, viaJson == nil ? nil : Pb.Encode(viaJson));
+             }
+             return m;
+         }, ["Pb.", "Protobuf"]);
 
     fuzz("Png", [Png.Encode(pixels(9, 7), 9, 7), File.ReadAllBytes("./tests/png/pal4.png"),
                  File.ReadAllBytes("./tests/png/gray16.png"), File.ReadAllBytes("./tests/png/rgb8_trns.png")],
-         fn(b) { return Png.Decode(b); }, nil);
+         fn(b) {
+             let img = Png.Decode(b);
+             if (img != nil) { same("Png", img.Pixels, Png.Decode(Png.Encode(img.Pixels, img.Width, img.Height)).Pixels); }
+             return img;
+         }, nil);
 
     fuzz("Tiff", [Tiff.Encode(pixels(9, 7), 9, 7, { compression: Tiff.COMPRESSION_LZW }),
                   Tiff.Encode(pixels(9, 7), 9, 7, { compression: Tiff.COMPRESSION_PACKBITS }),
                   Tiff.Encode(pixels(9, 7), 9, 7, { compression: Tiff.COMPRESSION_DEFLATE }),
                   File.ReadAllBytes("./tests/tiff/gray2_none.tif")],
-         fn(b) { Tiff.Info(b); Tiff.PageCount(b); return Tiff.Decode(b); }, nil);
+         fn(b) {
+             Tiff.Info(b); Tiff.PageCount(b);
+             let img = Tiff.Decode(b);
+             if (img != nil) { same("Tiff", img.Pixels, Tiff.Decode(Tiff.Encode(img.Pixels, img.Width, img.Height)).Pixels); }
+             return img;
+         }, nil);
 
     fuzz("Jpeg", [File.ReadAllBytes("./tests/jpeg/q75_420.jpg"), File.ReadAllBytes("./tests/jpeg/progressive_420.jpg"),
                   File.ReadAllBytes("./tests/jpeg/restart_progressive.jpg"), File.ReadAllBytes("./tests/jpeg/cmyk.jpg"),
@@ -679,7 +1309,17 @@ fn Main() {
 
     let text = bytesOf(String.Repeat("the quick brown fox jumps over the lazy dog ", 30));
     fuzz("Deflate", [Deflate.Raw(text), Deflate.Zlib(text), Deflate.Gzip(text)],
-         fn(b) { Inflate.Raw(b); Inflate.Zlib(b); Inflate.Gzip(b); return Inflate.Auto(b); }, nil);
+         fn(b) {
+             Inflate.Raw(b); Inflate.Zlib(b); Inflate.Gzip(b);
+             let d = Inflate.Auto(b);
+             if (d != nil && len(d) > 0) {
+                 same("Deflate raw", d, Inflate.Raw(Deflate.Raw(d)));
+                 same("Deflate zlib", d, Inflate.Zlib(Deflate.Zlib(d)));
+                 same("Deflate gzip", d, Inflate.Gzip(Deflate.Gzip(d)));
+                 same("Base64", d, Util.Base64DecodeBlock(Util.Base64Encode(d)));
+             }
+             return d;
+         }, nil);
 
     let bw = new BinaryWriter();
     bw.WriteVarUInt(300);
@@ -691,7 +1331,6 @@ fn Main() {
     bw.WriteBytes(bytesOf("abc"));
     bw.WriteVarInt(-77);
     bw.WriteCString("c-str");
-    let binPath = Os.TempDir() + "/flaris_test_hostile.bin";
     fuzz("BinaryIO", [bw.ToBuffer()],
          fn(b) {
              let r = new BinaryReader(b);
@@ -699,10 +1338,10 @@ fn Main() {
              while (!r.IsEOF() && rounds < 1000) {
                  r.ReadVarUInt(); r.ReadString(); r.ReadU32(); r.ReadStringVar(); r.ReadString32();
                  r.ReadBytes(r.ReadU16()); r.ReadVarInt(); r.ReadCString(); r.ReadBits(5);
-                 rounds += 1;
+                 rounds++;
              }
-             File.WriteAllBytes(binPath, b);
-             let f = new BinaryFileReader(binPath);
+             // The stream reader over the bytes themselves: a file would time the disk too.
+             let f = new BinaryStreamReader(Stream.Open(b, "r"));
              var more = true;
              while (more) {
                  more = f.ReadU8() != nil && f.ReadString() != nil && f.ReadStringFixed(f.ReadU16() ?? 0) != nil
@@ -711,9 +1350,8 @@ fn Main() {
              f.Close();
              return rounds > 0 ? rounds : nil;
          }, nil);
-    File.Delete(binPath);
 
-    let secret = "hostile-secret";
+    let secret = "hostile-secret-0123456789abcdef0";
     let tok = Jwt.EncodeHS256({ sub: "u1", exp: 4102444800, nbf: 0, roles: ["a", "b"] }, secret);
     fuzz("Jwt", [bytesOf(tok)],
          fn(b) {
@@ -732,12 +1370,210 @@ fn Main() {
          fn(b) {
              let s = Buffer.ToString(b);
              let u = HttpUtil.ParseUrl(s);
-             HttpUtil.ParseQuery(s);
              HttpUtil.UrlDecode(s);
+             same("UrlEncode", s, HttpUtil.UrlDecode(HttpUtil.UrlEncode(s)));
+             let q = HttpUtil.ParseQuery(s);
+             same("EncodeQuery", Json.Stringify(q), Json.Stringify(HttpUtil.ParseQuery(HttpUtil.EncodeQuery(q))));
              HttpUtil.ResolveUrl("http://base.example/x/y", s);
              return u;
          }, nil);
 
+
+    // X509: certificates as DER, PEM text with several blocks, public keys as DER. One parsed
+    // certificate in 16 also goes through Verify, which checks signatures in script.
+    let x5 = fn(name: string): string { return File.ReadText("./tests/x509/" + name); };
+    let x5root = X509.Parse(x5("root-rsa.pem"));
+    let x5inter = X509.Parse(x5("inter-ec.pem"));
+    fuzz("X509 DER", [x5root.der, x5inter.der, X509.Parse(x5("leaf-ec.pem")).der, X509.Parse(x5("leaf-ed.pem")).der],
+         fn(b) {
+             let c = X509.Parse(b);
+             if (c != nil) {
+                 X509.MatchesHost(c, "www.example.com");
+                 x509Parsed++;
+                 if (x509Parsed % 16 == 0) { X509.Verify(c, { roots: [x5root], intermediates: [x5inter], time: 1767225600 }); }
+             }
+             return c;
+         }, nil);
+    fuzz("X509 PEM", [bytesOf(x5("leaf-ec.pem") + x5("inter-ec.pem")), bytesOf(x5("leaf-ec.pub.pem"))],
+         fn(b) {
+             let s = Buffer.ToString(b);
+             Pem.Decode(s);
+             PublicKey.FromPem(s);
+             let certs = X509.ParseAll(s);
+             return len(certs) > 0 ? certs : nil;
+         }, nil);
+    fuzz("X509 key", [Pem.Decode(x5("leaf-ec.pub.pem"))[0].der, Pem.Decode(x5("root-rsa.pub.pem"))[0].der,
+                      Pem.Decode(x5("leaf-ed.pub.pem"))[0].der],
+         fn(b) { return PublicKey.FromDer(b); }, nil);
+
+    // An SMS-DELIVER PDU arrives from the network: 7-bit, a concatenated part, UCS-2.
+    fuzz("Modem SMS PDU", [Util.HexToBin("07911326040000F0040B911346610089F60000208062917314080CC8F71D14969741F977FD07"),
+                           Util.HexToBin("07911326040000F0440B911346610089F60000208062917314080F0500030302016232BB0E0A83E6E5"),
+                           Util.HexToBin("07911326040000F0040B911346610089F60008208062917314080C0048006F0077002000E5003F"),
+                           Util.HexToBin("0791947106004034040C9194710600403400003150801214210004D4F29C0E")],
+         fn(b) { let m = Modem.DecodeMessage(Util.BinToHex(b)); return (m != nil && m.ok) ? m : nil; }, nil);
+
+    let ntp = Buffer.Create(48, 1);
+    ntp[0] = 0x24; ntp[1] = 2; ntp[2] = 6; ntp[3] = 0xEC;
+    Ntp._w32(ntp, 4, 0x00010000);
+    Ntp._w32(ntp, 8, 0x00008000);
+    ntp[12] = 71; ntp[13] = 80; ntp[14] = 83;
+    Ntp._setTs(ntp, 16, 764426000.0);
+    Ntp._setTs(ntp, 24, 1000.00);
+    Ntp._setTs(ntp, 32, 1002.05);
+    Ntp._setTs(ntp, 40, 1002.06);
+    fuzz("Ntp reply", [ntp], fn(b) { return Ntp.ParseResponse(b, 1000.0, 1000.10); }, nil);
+
+    let wavPath = Os.TempDir() + "/flaris_test_hostile.wav";
+    let au = new Audio();
+    fuzz("Audio WAV", [File.ReadAllBytes("./tests/wav/mono8.wav"), File.ReadAllBytes("./tests/wav/stereo16.wav"),
+                       File.ReadAllBytes("./tests/wav/mono24.wav"), File.ReadAllBytes("./tests/wav/stereo32.wav")],
+         fn(b) { File.WriteAllBytes(wavPath, b); return au.ReadWav(wavPath); }, nil);
+    File.Delete(wavPath);
+
+    // CryptoKit: fixed sealed blobs and a PHC string, so both modes see the same seeds. A PHC
+    // string is verified only at a small cost: a damaged one may ask for up to 1 GiB.
+    let ckKey = Buffer.Create(32, 1);
+    iter (i from 0 to 32) { ckKey[i] = (i * 7 + 3) & 255; }
+    fuzz("CryptoKit Envelope", [Util.HexToBin("01f615b757ad1c0f4f47343d9894ef1989d516910ca3aa9e9723a73b1591083c6ccf03929c901436c9af239f2614508ba087bee7adfc4617d1f91fd8cf7b933de3838f4de09447ff0d976946656a7da6")],
+         fn(b) { return Envelope.Open(b, ckKey); }, nil);
+    fuzz("CryptoKit password envelope", [Util.HexToBin("02000000080116c2820981b69a96a4b91f95960e1227478ab8d2adb1b8d5cf19542f0ee5b3c2448df80db6ce1b41dd91ec44f6f6af8d44dbe5b044cb1546d19634d6d533e36b84a79d20240efc537d81a0c6")],
+         fn(b) { return Envelope.OpenWithPassword(b, "pw", { maxMemKiB: 64, maxIterations: 2 }); }, nil);
+    fuzz("CryptoKit PHC", [bytesOf("$argon2id$v=19$m=8,t=1,p=1$zEK/hjClYsdzaV8IC3B+yg$VI4nwEPZBR988GvrajUVH/pMtWgd4dOs+qEkWJYH42s")],
+         fn(b) {
+             let s = Buffer.ToString(b);
+             let p = Password.Parse(s);
+             if (p != nil && p.memKiB <= 64 && p.iterations <= 4) { Password.Verify("pw", s); }
+             return p;
+         }, nil);
+
+    // Text that applications parse from users and peers: dates, durations, numbers.
+    fuzz("Datetime", [bytesOf("2026-12-05T12:34:56.789+01:00"), bytesOf("2024-02-29"), bytesOf("2026-12-05 23:59:58")],
+         fn(b) {
+             let s = Buffer.ToString(b);
+             let f = DateTime.ParseFmt(s, "%Y-%m-%d %H:%M:%S");
+             if (f != nil) { f.ToString(); }
+             let d = DateTime.Parse(s);
+             if (d != nil) {
+                 d.DayOfYear(); d.WeekOfYear();
+                 let back = DateTime.Parse(d.ToISO());
+                 same("Datetime", d.ToISO(), back == nil ? nil : back.ToISO());
+             }
+             return d;
+         }, nil);
+    fuzz("Duration", [bytesOf("2d4h30m15s"), bytesOf("90s")],
+         fn(b) { let d = Duration.Parse(Buffer.ToString(b)); if (d != nil) { d.ToString(); } return d; }, nil);
+    fuzz("Decimal", [bytesOf("-12345.678900"), bytesOf("123456789012345678901234567890.000000001")],
+         fn(b) {
+             let d = Decimal.Parse(Buffer.ToString(b));
+             if (d != nil) {
+                 let out = Decimal.ToString(d);
+                 let back = Decimal.Parse(out);
+                 same("Decimal", out, back == nil ? nil : Decimal.ToString(back));
+             }
+             return d;
+         }, nil);
+    fuzz("BigInt", [bytesOf("-123456789012345678901234567890"), bytesOf("ff00ff00ff00ff00ff00ff00ff")],
+         fn(b) {
+             let s = Buffer.ToString(b);
+             // Bytes and bases other than 10 cost time quadratic in the length (documented): bounded here.
+             if (len(b) > 0 && len(b) <= 4096) {
+                 var lead = 0;
+                 while (lead < len(b) - 1 && (u8)b[lead] == 0) { lead++; }
+                 let want = [];
+                 iter (i from lead to len(b)) { Array.Append(want, (u8)b[i]); }
+                 same("BigInt bytes", Json.Stringify(want), Json.Stringify(BigInt.ToBytes(BigInt.FromBytes(b))));
+             }
+             let h = (len(s) <= 4096) ? BigInt.Parse(s, 16) : nil;
+             if (h != nil) { same("BigInt base 36", BigInt.ToString(h), BigInt.ToString(BigInt.Parse(BigInt.ToString(h, 36), 36))); }
+             let n = BigInt.Parse(s);
+             if (n != nil) { same("BigInt", BigInt.ToString(n), BigInt.ToString(BigInt.Parse(BigInt.ToString(n)))); }
+             return n;
+         }, nil);
+
+    // A template is usually the application's own text; a damaged one raises only TemplateError.
+    fuzz("Template", [bytesOf("Hi {{name}}! {{#if admin}}[admin]{{#else}}user{{/if}} {{#each items}}<{{.}}>{{/each}}"
+                              + "{{#unless off}}on{{/unless}} {{! note }}{{{raw}}} {{a.b.c}}")],
+         fn(b) {
+             let tpl = Template.Parse(Buffer.ToString(b));
+             return tpl.Render({ name: "x", admin: true, items: [1, "two", nil], raw: "<b>", a: { b: { c: 3 } } });
+         }, ["Template: "]);
+
+    // An MCP server reads JSON-RPC lines from its client: a damaged line gets an error response.
+    let mcp = new McpServer("hostile", "1.0");
+    mcp.AddTool("echo", "Echo the text back", { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+                fn(args) { return args.text; });
+    fuzz("Mcp", [bytesOf("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2026-07-28\","
+                         + "\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}}"),
+                 bytesOf("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"}}}"),
+                 bytesOf("{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"tools/list\",\"params\":{\"cursor\":null}}")],
+         fn(b) { return mcp.Handle(Buffer.ToString(b)); }, nil);
+
+    fuzz("OpenApi", [bytesOf("{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"t\",\"version\":\"1\"},\"paths\":{\"/items/{id}\":{\"get\":"
+                             + "{\"parameters\":[{\"name\":\"id\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"integer\"}}],"
+                             + "\"responses\":{\"200\":{\"description\":\"ok\",\"content\":{\"application/json\":{\"schema\":"
+                             + "{\"$ref\":\"#/components/schemas/Item\"}}}}}}}},\"components\":{\"schemas\":{\"Item\":{\"type\":"
+                             + "\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}},\"required\":[\"id\"]}}}}")],
+         fn(b) { let o = OpenApi.Load(Buffer.ToString(b)); if (o != nil) { o.ToJson(true); } return o; }, ["OpenApi.Load: "]);
+
+    // A JWK set comes from an identity provider's jwks_uri.
+    let b64n = fn(x, n: int) {
+        let raw = BigInt.ToBytes(x);
+        let out = Buffer.Create(n, 1);
+        iter (i from 0 to len(raw)) { out[n - len(raw) + i] = raw[i]; }
+        return Util.Base64UrlEncode(out);
+    };
+    let ecKey = x5inter.publicKey;
+    let edKey = X509.Parse(x5("leaf-ed.pem")).publicKey;
+    let jwkEc = { kty: "EC", crv: "P-384", x: b64n(ecKey.x, 48), y: b64n(ecKey.y, 48), alg: "ES384", use: "sig", kid: "a" };
+    let jwkRsa = { kty: "RSA", n: b64n(x5root.publicKey.n, 512), e: "AQAB", alg: "RS256", kid: "b" };
+    let jwkEd = { kty: "OKP", crv: "Ed25519", x: Util.Base64UrlEncode(Util.HexToBin(edKey.pub)), key_ops: ["verify"] };
+    fuzz("X509 JWK", [bytesOf(Json.Stringify(jwkEc)), bytesOf(Json.Stringify(jwkRsa)), bytesOf(Json.Stringify(jwkEd))],
+         fn(b) { return PublicKey.FromJwk(Buffer.ToString(b)); }, nil);
+
+    // The key set an identity provider publishes, and EdDSA tokens checked against it. Ed25519
+    // signatures are deterministic, so a fixed secret key gives the same token every run.
+    let edPub = "01d9eb9a96b17085441c27670fbbb48394ea00b6e769f962cc4a819c1894661c";
+    let edTok = Jwt.EncodeEdDSA({ sub: "u1", exp: 4102444800, nbf: 0, roles: ["a", "b"] },
+                                "5f890076a441365702ab6728413009f3c35eba428247b771354c1de1cef93960" + edPub);
+    let edSet = Jwt.KeySet({ keys: [{ kty: "OKP", crv: "Ed25519", x: Util.Base64UrlEncode(Util.HexToBin(edPub)), kid: "ed", use: "sig" }] });
+    fuzz("Jwt JWKS", [bytesOf(Json.Stringify({ keys: [jwkEc, jwkRsa, jwkEd] }))],
+         fn(b) { let ks = Jwt.KeySet(Buffer.ToString(b)); return len(ks) > 0 ? ks : nil; }, nil);
+    fuzz("Jwt EdDSA", [bytesOf(edTok)],
+         fn(b) {
+             let s = Buffer.ToString(b);
+             Jwt.VerifyEdDSA(s, edPub);
+             Jwt.VerifyEdDSAWithClaims(s, edPub, { leeway: 5 });
+             Jwt.VerifyWithJwks(s, edSet);
+             return Jwt.Decode(s);
+         }, nil);
+
+    let ap = new ArgumentParser({ prog: "hostile", exitOnError: false, addHelp: false });
+    ap.AddArgument(["-v", "--verbose"], { action: "store_true" });
+    ap.AddArgument("--count", { type: "int", defaultValue: 1 });
+    ap.AddArgument("--mode", { choices: ["fast", "slow"], defaultValue: "fast" });
+    ap.AddArgument("--ratio", { type: "float" });
+    ap.AddArgument("src", { nargs: "+" });
+    fuzz("Argparse", [bytesOf("-v --count 3 --mode=slow --ratio=0.5 a.txt b.txt"), bytesOf("--count=-2 -v -- --not-a-flag x")],
+         fn(b) { return ap.ParseArgs(String.Split(Buffer.ToString(b), " ")); }, ["hostile: error: "]);
+
+    // Pdf reads a JPEG's and a plain PNG's headers itself, to embed them as they are.
+    fuzz("Pdf image", [File.ReadAllBytes("./tests/jpeg/q75_420.jpg"), File.ReadAllBytes("./tests/jpeg/progressive_420.jpg"),
+                       File.ReadAllBytes("./tests/jpeg/cmyk.jpg"), File.ReadAllBytes("./tests/png/pal4.png"),
+                       File.ReadAllBytes("./tests/png/gray16.png"), File.ReadAllBytes("./tests/png/rgb8_trns.png")],
+         fn(b) {
+             let pdf = new PdfWriter({ size: "A4", unit: "mm" });
+             let id = pdf.LoadImage(b);
+             if (id != nil) { pdf.ImageSize(id); pdf.DrawImage(id, 10, 10, 40); pdf.ToBlock(); }
+             return id;
+         }, nil);
+
+    // Lexer: source text a user typed - an expression, a small language.
+    let lex = new Lexer();
+    lex.Word("a-zA-Z_", "a-zA-Z0-9_").Number().Quote("\"", "string").LineComment("//").BlockComment("/*", "*/")
+       .Operators("+-*/=<>!(){}[];,.").Keywords(["if", "else", "fn", "let", "return"], "keyword").Skip(" \t\n\r");
+    fuzz("Lexer", [bytesOf("fn f(x) { let y = 0x1F + 1.5e-3 * x - 0b101 + 0o17; // note\n /* block\n */ if (y >= 2.) { return \"s\\\"q\"; } else { return 0..10; } }")],
+         fn(b) { return lex.Tokenize(Buffer.ToString(b)); }, nil);
     let lp = listenLocal();
     let fakeLs = lp[0];
     Fiber.Run(fn() { fakeServer(fakeLs); });
@@ -747,6 +1583,12 @@ fn Main() {
     testModbus();
     testMqtt(fport);
     testSsh(fport);
+    testClients(fport);
+    testOAuth(fport);
+    testHttpHandlers();
+    testRouter();
+    testConnectServer();
+    testOpenApiValidate();
     _fakeOn = false;
     testNmeaAndResp();
     targeted();

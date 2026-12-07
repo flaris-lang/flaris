@@ -1,5 +1,12 @@
-// Modem.fls - AT-command transport and cellular modem control for Flaris.
+// Modem.fls - AT-command transport and cellular modem control over a serial port. Two layers: `AT` owns
+//   line framing, prompts, OK/ERROR/+CME terminators, per-command timeouts and unsolicited result codes, so
+//   it drives anything that speaks AT; `Modem` owns 3GPP semantics - SIM and PIN state, signal, registration,
+//   operator, SMS and data contexts. Nothing raises: every call returns a result object with `ok`, and on
+//   failure an `error` plus an `errorKind` ("timeout", "port", "modem", "usage"), so a timeout is reported as
+//   a timeout rather than as a failure.
 // Version: 1.0
+// Category: web
+// Keywords: gsm
 //
 // Two layers, deliberately separate:
 //
@@ -222,7 +229,7 @@ fn _gsmFromSeptets(septets: array): string {
             i = i + 2;
         } else {
             Array.Append(parts, "" + Char.FromInt(_GSM_BASIC[v & 127]));
-            i = i + 1;
+            i++;
         }
     }
     return String.Join(parts, "");
@@ -342,7 +349,7 @@ fn _encodeAddress(number: string): string {
         let c = String.Substr(number, i, 1);
         if (c == "+" && i == 0) { intl = true; }
         else if (String.IndexOf("0123456789", c) >= 0) { digits = digits + c; }
-        i = i + 1;
+        i++;
     }
     if (len(digits) == 0) return nil;
 
@@ -412,8 +419,8 @@ fn _buildSubmit(number: string, text: string, ref: int, opts): array {
             if (i + t < len(septets)) {
                 var esc = 0;
                 var k = i;
-                while (k < i + t) { if (septets[k] == 27) { k = k + 2; esc = k; } else { k = k + 1; } }
-                if (esc > i + t) { t = t - 1; }
+                while (k < i + t) { if (septets[k] == 27) { k = k + 2; esc = k; } else { k++; } }
+                if (esc > i + t) { t--; }
             }
             Array.Append(chunks, Array.Subset(septets, i, t));
             i = i + t;
@@ -487,11 +494,11 @@ fn _parseDeliver(hex: string): object {
     var p = 0;
 
     // Service-centre address: a length in octets, then that many.
-    let scaLen = Buffer.ReadU8At(raw, p); p = p + 1;
+    let scaLen = Buffer.ReadU8At(raw, p); p++;
     p = p + scaLen;
     if (p + 1 > n) { return { ok: false, error: "truncated at SCA" }; }
 
-    let first = Buffer.ReadU8At(raw, p); p = p + 1;
+    let first = Buffer.ReadU8At(raw, p); p++;
     // TP-MTI 0 is SMS-DELIVER. Storage also holds the messages this modem
     // sent or has yet to send (SMS-SUBMIT, MTI 1), which have a different
     // layout and decode as garbage if taken for received ones.
@@ -500,9 +507,9 @@ fn _parseDeliver(hex: string): object {
 
     // Originating address: length is in *digits*, so the octet count rounds up.
     if (p >= n) { return { ok: false, error: "truncated at OA" }; }
-    let oaDigits = Buffer.ReadU8At(raw, p); p = p + 1;
+    let oaDigits = Buffer.ReadU8At(raw, p); p++;
     if (p >= n) { return { ok: false, error: "truncated at OA type" }; }
-    let oaType = Buffer.ReadU8At(raw, p); p = p + 1;
+    let oaType = Buffer.ReadU8At(raw, p); p++;
     let oaOct  = (oaDigits + 1) / 2;
     if (p + oaOct > n) { return { ok: false, error: "truncated in OA" }; }
     let oaRaw  = Buffer.Slice(raw, p, oaOct);
@@ -515,8 +522,8 @@ fn _parseDeliver(hex: string): object {
         : _decodeAddress(oaHex, oaType, oaDigits);
 
     if (p + 2 > n) { return { ok: false, error: "truncated at PID/DCS" }; }
-    p = p + 1;                                   // TP-PID
-    let dcs = Buffer.ReadU8At(raw, p); p = p + 1;
+    p++;                                   // TP-PID
+    let dcs = Buffer.ReadU8At(raw, p); p++;
 
     // TP-SCTS: seven semi-octet fields, the last being a signed quarter-hour
     // timezone offset.
@@ -525,7 +532,7 @@ fn _parseDeliver(hex: string): object {
     let when = _decodeTimestamp(ts);
 
     if (p >= n) { return { ok: false, error: "truncated at UDL" }; }
-    let udl = Buffer.ReadU8At(raw, p); p = p + 1;
+    let udl = Buffer.ReadU8At(raw, p); p++;
     let udOct = n - p;
     if (udOct < 0) { return { ok: false, error: "truncated at UD" }; }
     let ud = Buffer.Slice(raw, p, udOct);
@@ -536,7 +543,8 @@ fn _parseDeliver(hex: string): object {
 
     var udhLen = 0;
     var concat = nil;
-    if (udhi && udOct > 0) {
+    if (udhi) {
+        if (udOct == 0 || Buffer.ReadU8At(ud, 0) + 1 > udOct) { return { ok: false, error: "truncated in UDH" }; }
         udhLen = Buffer.ReadU8At(ud, 0);
         concat = _parseUdhConcat(ud, udhLen);
     }
@@ -564,11 +572,11 @@ fn _parseDeliver(hex: string): object {
 }
 
 // The 8-bit concatenation header, in either of its two forms: IEI 0x00 with a
-// one-octet reference, or IEI 0x08 with two.
+// one-octet reference, or IEI 0x08 with two. The caller has checked that the
+// header's udhLen + 1 octets are all in `ud`.
 fn _parseUdhConcat(ud: block, udhLen: int): object {
     var i = 1;
     let stop = udhLen + 1;
-    if (stop > len(ud)) { return nil; }
     while (i + 1 < stop) {
         let iei = Buffer.ReadU8At(ud, i);
         let ielen = Buffer.ReadU8At(ud, i + 1);
@@ -750,7 +758,7 @@ fn _portRelease(port: string, tok): int {
     var i = 0;
     while (i < len(q)) {
         if (q[i] == tok) { Array.RemoveAt(q, i); return 0; }
-        i = i + 1;
+        i++;
     }
     return 0;
 }
@@ -1099,7 +1107,7 @@ class AT {
                 continue;
             }
             // Outside the port: a handler may issue commands of its own.
-            if (this._dispatchUrc(line)) { n = n + 1; }
+            if (this._dispatchUrc(line)) { n++; }
         }
         return n;
     }
@@ -1113,7 +1121,7 @@ class AT {
     // there, every later command would wait behind a fiber that is gone.
     fn _acquire(): int {
         let me = Fiber.Id();
-        if (this._holder == me) { this._depth = this._depth + 1; return 0; }
+        if (this._holder == me) { this._depth++; return 0; }
         Array.Append(this._queue, me);
         var got = false;
         try {
@@ -1131,7 +1139,7 @@ class AT {
     }
 
     fn _release(): int {
-        if (this._depth > 1) { this._depth = this._depth - 1; return 0; }
+        if (this._depth > 1) { this._depth--; return 0; }
         this._holder = nil;
         this._depth = 0;
         if (len(this._queue) > 0) { Array.RemoveAt(this._queue, 0); }
@@ -1501,7 +1509,7 @@ fn _splitArgs(s: string): array {
         if (c == "\"") { q = !q; }
         else if (c == "," && !q) { Array.Append(out, String.Trim(cur)); cur = ""; }
         else { cur = cur + c; }
-        i = i + 1;
+        i++;
     }
     Array.Append(out, String.Trim(cur));
     return out;
@@ -1589,7 +1597,7 @@ fn _joinConcat(msgs: array): array {
         let ix = m.concat.part - 1;
         if (ix >= 0 && ix < g.total && g.slots[ix] == nil) {
             g.slots[ix] = m.text;
-            g.seen = g.seen + 1;
+            g.seen++;
         }
     }
 
@@ -1652,7 +1660,7 @@ fn _looksHex(s: string): bool {
     var i = 0;
     while (i < len(s)) {
         if (String.IndexOf("0123456789abcdefABCDEF", String.Substr(s, i, 1)) < 0) return false;
-        i = i + 1;
+        i++;
     }
     return true;
 }
@@ -1693,7 +1701,7 @@ fn _dialable(s: string): bool {
     var i = 0;
     while (i < len(s)) {
         if (String.IndexOf("0123456789*#+ABCDabcdPpWw,", String.Substr(s, i, 1)) < 0) return false;
-        i = i + 1;
+        i++;
     }
     return true;
 }
@@ -1703,7 +1711,7 @@ fn _allDigits(s: string): bool {
     var i = 0;
     while (i < len(s)) {
         if (String.IndexOf("0123456789", String.Substr(s, i, 1)) < 0) return false;
-        i = i + 1;
+        i++;
     }
     return true;
 }
@@ -1973,7 +1981,7 @@ class Modem {
                 return { ok: false, state: "unknown", retriesLeft: nil,
                          error: "a SIM PIN is digits only", errorKind: "usage" };
             }
-            i = i + 1;
+            i++;
         }
 
         let st = this.SimStatus();
@@ -2406,7 +2414,7 @@ class Modem {
                 if (len(a) < 2 || !Array.Contains(stats, _toInt(a[1]))) { continue; }
                 let d = at.Send("AT+CMGD=" + str(_toInt(a[0])), 25000);
                 if (!d.ok) { return { ok: false, deleted: deleted, error: d.cme ?? d.error, errorKind: d.errorKind }; }
-                deleted += 1;
+                deleted++;
             }
             return { ok: true, deleted: deleted, error: nil };
         });
@@ -2434,7 +2442,7 @@ class Modem {
         // Parts are 1-based and can arrive out of order.
         if (slot.text[c.part - 1] == nil) {
             slot.text[c.part - 1] = m.text;
-            slot.seen = slot.seen + 1;
+            slot.seen++;
         }
         if (slot.seen < slot.total) return 0;
 
@@ -2455,7 +2463,7 @@ class Modem {
             if (now - started > _PARTS_TTL_MS) {
                 Object.Delete(this._parts, k);
             } else {
-                n = n + 1;
+                n++;
                 if (oldest == nil || started < oldestAt) { oldest = k; oldestAt = started; }
             }
         }
@@ -2506,7 +2514,7 @@ class Modem {
             }
             let mr = _firstPayload(r.lines, "+CMGS");
             if (mr != nil) { lastRef = _toInt(_splitArgs(mr)[0]); }
-            sent = sent + 1;
+            sent++;
         }
         return { ok: true, reference: lastRef, parts: sent, error: nil };
     }

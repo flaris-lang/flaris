@@ -13,7 +13,7 @@ global passed = 0;
 global failed = 0;
 
 fn check(cond, label: string) {
-    if (cond) { passed += 1; } else { failed += 1; Console.WriteLine("FAIL: " + label); }
+    if (cond) { passed++; } else { failed++; Console.WriteLine("FAIL: " + label); }
 }
 
 fn read(name: string) { return File.ReadText("tests/x509/" + name); }
@@ -28,6 +28,70 @@ fn sameList(a, b): bool {
     if (len(a) != len(b)) return false;
     iter (i from 0 to len(a)) { if (a[i] != b[i]) return false; }
     return true;
+}
+
+// ---- DER by hand: certificates with one part changed ---------------------------------------------------
+
+// The DER items in b[at, end): [{ tag, at (header), start, stop (content) }].
+fn derItems(b, at: int, end: int): array {
+    let out = [];
+    var p = at;
+    while (p < end) {
+        var l = b[p + 1];
+        var s = p + 2;
+        if (l >= 0x80) {
+            let k = l & 0x7f;
+            l = 0;
+            iter (i from 0 to k) { l = (l << 8) | b[s + i]; }
+            s += k;
+        }
+        Array.Append(out, { tag: b[p], at: p, start: s, stop: s + l });
+        p = s + l;
+    }
+    return out;
+}
+
+// The items of a certificate's tbsCertificate: version, serial, sigalg, issuer, validity, subject, spki, extensions.
+fn tbsItems(der): array {
+    let top = derItems(der, 0, len(der))[0];
+    let tbs = derItems(der, top.start, top.stop)[0];
+    return derItems(der, tbs.start, tbs.stop);
+}
+
+// The extnValue item of extension oidHex (the OID's content bytes) in a certificate's DER.
+fn extValue(der, oidHex: string) {
+    let t = tbsItems(der);
+    let exts = derItems(der, t[7].start, t[7].stop)[0];
+    foreach (e in derItems(der, exts.start, exts.stop)) {
+        let xs = derItems(der, e.start, e.stop);
+        if (Util.BinToHex(Buffer.Slice(der, xs[0].start, xs[0].stop - xs[0].start)) == oidHex) { return xs[len(xs) - 1]; }
+    }
+    return nil;
+}
+
+// A copy of der with the bytes of s (a string of bytes or a byte) written at at.
+fn patched(der, at: int, s) {
+    let m = Buffer.Slice(der, 0, len(der));
+    if (Type.IsInt(s)) { m[at] = s; return m; }
+    iter (i from 0 to len(s)) { m[at + i] = (u8)s[i]; }
+    return m;
+}
+
+fn cat(parts: array): block {
+    var out = Buffer.Create(0, 1);
+    foreach (p in parts) { out = Buffer.Concat(out, p); }
+    return out;
+}
+
+// tag, minimal DER length, body.
+fn tlv(tag: int, body: block): block {
+    let n = len(body);
+    let k = (n < 0x80) ? 0 : ((n < 0x100) ? 1 : 2);
+    let h = Buffer.Create(2 + k, 1);
+    h[0] = tag;
+    h[1] = (k == 0) ? n : 0x80 | k;
+    iter (i from 0 to k) { h[2 + i] = (n >> (8 * (k - 1 - i))) & 255; }
+    return Buffer.Concat(h, body);
 }
 
 fn testFields(ex) {
@@ -63,10 +127,6 @@ fn testChains(ex) {
     foreach (c in ex.chains) {
         let r = X509.Verify(cert(c.leaf), { intermediates: certs(c.intermediates), roots: certs(c.roots),
                                             time: ex.time, hostname: c.hostname, purpose: c.purpose });
-        if (c.name == "name constraints") {
-            check(!r.ok && String.Contains(r.error, "name constraints"), "name constraints: refused, not supported (OpenSSL accepts)");
-            continue;
-        }
         check(r.ok == c.openssl, c.name + ": ok=" + str(r.ok) + " like OpenSSL" + (r.ok ? "" : " (" + str(r.error) + ")"));
     }
     let v = fn(leaf, inter, roots, extra) {
@@ -88,6 +148,21 @@ fn testChains(ex) {
     check(why(v("leaf-ec.pem", ["inter-ec.pem"], ["root-evil.pem"], nil), "no trusted issuer"), "a root with the right name and the wrong key is no issuer");
     check(why(v("leaf-ec.pem", ["inter-ec.pem"], [], nil), "no roots"), "no roots is refused");
     check(why(v("leaf-ec.pem", ["inter-ec.pem"], ["root-rsa.pem"], { time: cert("root-rsa.pem").notAfter + 1 }), "expired"), "an expired root fails the chain");
+    // A root is held to the rules of an intermediate: each CA of the fixtures as the trust anchor.
+    check(v("leaf-ec.pem", [], ["inter-ec.pem"], nil).ok, "an intermediate as the trust anchor");
+    check(why(v("leaf-sub.pem", ["sub-ca.pem"], ["inter-ec.pem"], nil), "path length exceeded at CN=Flaris Test ECC E1"), "a root's path length counts");
+    check(why(v("leaf-notca.pem", [], ["inter-notca.pem"], nil), "not a CA"), "a root that is not a CA issues nothing");
+    check(why(v("leaf-noks.pem", [], ["inter-noks.pem"], nil), "not for signing certificates"), "a root without keyCertSign issues nothing");
+    check(v("leaf-nc.pem", [], ["inter-nc.pem"], nil).ok, "a root's name constraints let the names under it through");
+    check(why(v("sub-ca.pem", [], ["inter-ec.pem"], { purpose: "codeSigning" }), "not for codeSigning: CN=Flaris Test ECC E1"), "a root's extended key usage counts");
+    // A version 1 root (no basicConstraints) is a CA when self-issued, as OpenSSL holds. root-ed rebuilt as
+    // version 1 keeps its key, so leaf-ed still verifies under it: a root's own signature is never checked.
+    let ed = cert("root-ed.pem").der;
+    let t = tbsItems(ed);
+    let part = fn(i: int) { return Buffer.Slice(ed, t[i].at, t[i].stop - t[i].at); };
+    let v1 = X509.Parse(tlv(0x30, cat([tlv(0x30, cat([part(1), part(2), part(3), part(4), part(5), part(6)])), part(2), tlv(0x03, Buffer.Create(65, 1))])));
+    check(v1 != nil && v1.version == 1 && !v1.isCA, "root-ed as version 1");
+    check(X509.Verify(cert("leaf-ed.pem"), { roots: [v1], time: ex.time }).ok, "a version 1 root issues");
     // A forged signature: the leaf with one signature byte changed.
     let leaf = cert("leaf-ec.pem");
     let bad = Buffer.Slice(leaf.der, 0, len(leaf.der));
@@ -179,7 +254,7 @@ fn testHostile(ex) {
     var raised = 0;
     var parsed = 0;
     iter (cut from 0 to n) {
-        try { if (X509.Parse(Buffer.Slice(der, 0, cut)) != nil) { parsed += 1; } } catch (_e) { raised += 1; }
+        try { if (X509.Parse(Buffer.Slice(der, 0, cut)) != nil) { parsed++; } } catch (_e) { raised++; }
     }
     check(raised == 0 && parsed == 0, "no truncation parses or raises (" + str(raised) + " raised)");
     var verified = 0;
@@ -194,24 +269,193 @@ fn testHostile(ex) {
         if (Buffer.Equals(m, der)) { continue; }      // a change that wrote the same byte back
         try {
             let c = X509.Parse(m);
-            if (c != nil && (i % 10 == 0) && X509.Verify(c, { intermediates: inter, roots: roots, time: ex.time }).ok) { verified += 1; }
+            if (c != nil && (i % 10 == 0) && X509.Verify(c, { intermediates: inter, roots: roots, time: ex.time }).ok) { verified++; }
             X509.MatchesHost(c, "www.example.test");
         } catch (e) {
-            raised += 1;
+            raised++;
             if (raised < 4) { Console.WriteLine("raised on mutation " + str(i) + ": " + str(e)); }
         }
     }
     check(raised == 0, "3000 mutations: nothing raises");
+
+    // A modulus longer than any RSA key taken is refused before its bytes become a number:
+    // turning 33,000 bytes into a BigInt alone takes about a second.
+    let huge = Buffer.Create(33001, 1);
+    huge[1] = 0x80;
+    let t0 = Time.Millis();
+    let fromJwk = PublicKey.FromJwk({ kty: "RSA", n: Util.Base64UrlEncode(Buffer.Slice(huge, 1, 33000)), e: "AQAB" });
+    check(fromJwk == nil && Time.Millis() - t0 < 300, "a 33,000-byte JWK modulus is refused at once");
+    let tl = fn(tag: int, body: block): block {
+        let h = Buffer.Create(4, 1);
+        h[0] = tag; h[1] = 0x82; h[2] = (len(body) >> 8) & 255; h[3] = len(body) & 255;
+        return Buffer.Concat(h, body);
+    };
+    let pkcs1 = tl(0x30, Buffer.Concat(tl(0x02, huge), Util.HexToBin("0203010001")));
+    t0 = Time.Millis();
+    check(PublicKey.FromDer(pkcs1) == nil && Time.Millis() - t0 < 300, "a 33,000-byte DER modulus is refused at once");
     check(verified == 0, "no mutated certificate verifies");
+}
+
+// What X509 reads must be well-formed DER; an extension it does not read may hold anything.
+fn testStrictDer() {
+    let der = cert("leaf-ec256.pem").der;
+    let t = tbsItems(der);
+    check(X509.Parse(der) != nil, "leaf-ec256 parses");
+    check(X509.Parse(patched(der, t[1].start, 0)) == nil, "a serial with a redundant leading 00 is malformed");
+    let neg = X509.Parse(patched(der, t[1].start, 0xff));
+    check(neg != nil && neg.serial == "ff02", "a negative serial parses");
+    let times = derItems(der, t[4].start, t[4].stop);
+    check(X509.Parse(patched(der, times[0].start + 2, "1131")) == nil, "31 November is no date");
+    check(X509.Parse(patched(der, times[0].start, "250229")) == nil, "29 February 2025 is no date");
+    let leap = X509.Parse(patched(der, times[1].start, "280229"));
+    check(leap != nil && leap.notAfter == 1835395200, "29 February 2028 is");
+    let ku = extValue(der, "551d0f");
+    check(X509.Parse(patched(der, ku.start + 2, 8)) == nil, "a keyUsage with 8 unused bits is malformed");
+    check(X509.Parse(patched(der, t[7].at, 0x81)) == nil, "the extensions tagged as an issuerUniqueID are malformed");
+    let spki = derItems(der, t[6].start, t[6].stop);
+    check(X509.Parse(patched(der, spki[1].start, 1)) == nil, "a public key with unused bits is malformed");
+
+    // A value that is not one DER item, in an extension X509 does not read: the certificate parses.
+    let crit = cert("leaf-crit.pem").der;
+    let odd = X509.Parse(patched(crit, extValue(crit, "2b0601040183b20301").start + 1, 4));
+    check(odd != nil && len(odd.extensions) == len(X509.Parse(crit).extensions), "an unread extension may hold anything");
+
+    // RSA parameters: NULL, or absent as some write them; a NULL with content is malformed.
+    let pub = Pem.Decode(read("leaf-pss.pub.pem"))[0].der;
+    let p = derItems(pub, 0, len(pub))[0];
+    let parts = derItems(pub, p.start, p.stop);
+    let alg = derItems(pub, parts[0].start, parts[0].stop);
+    let oid = Buffer.Slice(pub, alg[0].at, alg[0].stop - alg[0].at);
+    let bits = Buffer.Slice(pub, parts[1].at, parts[1].stop - parts[1].at);
+    let withParams = fn(params: block) { return PublicKey.FromDer(tlv(0x30, Buffer.Concat(tlv(0x30, Buffer.Concat(oid, params)), bits))); };
+    check(withParams(Util.HexToBin("0500")) != nil && withParams(Buffer.Create(0, 1)) != nil, "RSA parameters NULL or absent");
+    check(withParams(Util.HexToBin("050100")) == nil && withParams(Util.HexToBin("010100")) == nil, "RSA parameters of content or another type are refused");
+}
+
+// A CA fixture as the trust anchor, with nameConstraints value nc (DER) in place of its own: a root's own
+// signature is never checked, so what it issued still verifies under it. nil when it does not parse.
+fn withNc(name: string, nc: block) {
+    let der = cert(name).der;
+    let top = derItems(der, 0, len(der))[0];
+    let outer = derItems(der, top.start, top.stop);
+    let t = tbsItems(der);
+    let raw = fn(x) { return Buffer.Slice(der, x.at, x.stop - x.at); };
+    let seq = derItems(der, t[7].start, t[7].stop)[0];
+    let exts = [];
+    foreach (e in derItems(der, seq.start, seq.stop)) {
+        if (Util.BinToHex(raw(derItems(der, e.start, e.stop)[0])) != "0603551d1e") { Array.Append(exts, raw(e)); }
+    }
+    Array.Append(exts, tlv(0x30, cat([Util.HexToBin("0603551d1e0101ff"), tlv(0x04, nc)])));
+    let tbs = [];
+    iter (i from 0 to 7) { Array.Append(tbs, raw(t[i])); }
+    Array.Append(tbs, tlv(0xa3, tlv(0x30, cat(exts))));
+    return X509.Parse(tlv(0x30, cat([tlv(0x30, cat(tbs)), raw(outer[1]), raw(outer[2])])));
+}
+
+fn testNameConstraints(ex) {
+    let trees = fn(tag: int, gs: array) {
+        let out = [];
+        foreach (g in gs) { Array.Append(out, tlv(0x30, g)); }
+        return tlv(tag, cat(out));
+    };
+    let nc = fn(permitted: array, excluded: array) {
+        let parts = [];
+        if (len(permitted) > 0) { Array.Append(parts, trees(0xa0, permitted)); }
+        if (len(excluded) > 0) { Array.Append(parts, trees(0xa1, excluded)); }
+        return tlv(0x30, cat(parts));
+    };
+    let dns = fn(x: string) { return tlv(0x82, Buffer.FromString(x)); };
+    let mail = fn(x: string) { return tlv(0x81, Buffer.FromString(x)); };
+    let uri = fn(x: string) { return tlv(0x86, Buffer.FromString(x)); };
+    let ip = fn(hex: string) { return tlv(0x87, Util.HexToBin(hex)); };
+    let rdn = fn(oidHex: string, x: string) { return tlv(0x31, tlv(0x30, Buffer.Concat(tlv(0x06, Util.HexToBin(oidHex)), tlv(0x0c, Buffer.FromString(x))))); };
+    let dir = fn(rdns: array) { return tlv(0xa4, tlv(0x30, cat(rdns))); };
+    // leaf-nc: CN=www.example.test; www.example.test, *.api.example.test, 192.0.2.7, 2001:db8::1,
+    // ops@example.test, https://example.test/id; under inter-nc as the root.
+    let under = fn(permitted: array, excluded: array) {
+        let root = withNc("inter-nc.pem", nc(permitted, excluded));
+        return (root == nil) ? { ok: false, error: "the root does not parse" } : X509.Verify(cert("leaf-nc.pem"), { roots: [root], time: ex.time });
+    };
+    let ok = fn(permitted: array, excluded: array, label: string) {
+        let r = under(permitted, excluded);
+        check(r.ok, label + " (" + str(r.error) + ")");
+    };
+    let no = fn(permitted: array, excluded: array, part: string, label: string) {
+        let r = under(permitted, excluded);
+        check(!r.ok && String.Contains(r.error, part), label + " (" + str(r.error) + ")");
+    };
+    let v6 = "20010db8000000000000000000000000ffffffff000000000000000000000000";
+    ok([dns("example.test")], [], "a DNS subtree holds its domain and the names under it");
+    no([dns("other.test")], [], "not permitted by the name constraints of CN=Flaris Test Name Constrained: CN=www.example.test", "a DNS name outside the permitted subtrees");
+    no([dns("www.example.test")], [], "not permitted", "a wildcard is held to every name it covers");
+    no([], [dns("x.api.example.test")], "excluded by", "an excluded name under a wildcard refuses it");
+    ok([], [dns(".x.api.example.test")], "a wildcard covers one label");
+    ok([], [dns("ample.test")], "a subtree ends at a label");
+    no([], [dns("EXAMPLE.TEST.")], "excluded by", "DNS names compared without case or final dot");
+    no([ip("c0000200ffffff00")], [], "not permitted", "an IPv6 address outside subtrees of IPv4 only");
+    ok([ip("c0000200ffffff80"), ip(v6)], [], "each address in a subtree of its family");
+    no([ip("c0000280ffffff80"), ip(v6)], [], "not permitted", "192.0.2.7 is outside 192.0.2.128/25");
+    no([], [ip("c0000200ffffff00")], "excluded by", "an excluded IP subtree");
+    ok([mail("example.test")], [], "a mail host holds its mailboxes");
+    no([mail(".example.test")], [], "not permitted", "a mail domain .example.test holds only the hosts under it");
+    ok([mail("ops@EXAMPLE.test")], [], "a mailbox: the host without case");
+    no([mail("OPS@example.test")], [], "not permitted", "a mailbox: the local part with case");
+    ok([uri("example.test")], [], "a URI's host in a subtree");
+    no([uri(".example.test")], [], "not permitted", "a URI host is not under .itself");
+    ok([dir([rdn("550403", "WWW.example.test")])], [], "directory names compared without case or string type");
+    no([dir([rdn("550406", "SE")])], [], "not permitted", "a subject outside the permitted directory subtree");
+    no([], [dir([rdn("550403", "www.example.test")])], "excluded by", "an excluded directory subtree");
+    ok([tlv(0x88, Util.HexToBin("2a03"))], [tlv(0x88, Util.HexToBin("2a04"))], "a registeredID subtree binds only a certificate with such a name");
+    no([cat([dns("example.test"), tlv(0x81, Util.HexToBin("01"))])], [], "unsupported name constraints", "a DNS subtree with a maximum refuses DNS names");
+    no([], [cat([dir([rdn("550406", "SE")]), tlv(0x80, Util.HexToBin("01"))])], "unsupported name constraints", "a directory subtree with a minimum refuses a named subject");
+    // A root's constraints bind every certificate under it, not only the one it signed.
+    let deep = fn(permitted: array, excluded: array) {
+        return X509.Verify(cert("leaf-ec.pem"), { intermediates: certs(["inter-ec.pem"]), roots: [withNc("root-rsa.pem", nc(permitted, excluded))], time: ex.time });
+    };
+    check(deep([dir([rdn("550406", "SE")])], []).ok, "C=SE holds the intermediate and the leaf");
+    let r = deep([dir([rdn("550406", "SE"), rdn("55040a", "Flaris Test")])], []);
+    check(!r.ok && String.EndsWith(r.error, cert("leaf-ec.pem").subject), "the root's directory subtree reaches the leaf: " + str(r.error));
+    check(!deep([], [dns("www.example.test")]).ok, "the root's excluded DNS name reaches the leaf");
+    check(withNc("inter-nc.pem", tlv(0x30, Buffer.Create(0, 1))) == nil, "an empty nameConstraints is malformed");
+    check(withNc("inter-nc.pem", nc([ip("c0000200ff")], [])) == nil, "an IP subtree of 5 bytes is malformed");
+    check(withNc("inter-nc.pem", tlv(0x30, cat([trees(0xa1, [dns("a.test")]), trees(0xa0, [dns("b.test")])]))) == nil, "excluded before permitted is malformed");
 }
 
 fn testSystemRoots() {
     let roots = X509.SystemRoots();
     if (len(roots) == 0) { Console.WriteLine("--- system roots: none on this machine"); return; }
     var keys = 0;
-    foreach (r in roots) { if (r.publicKey != nil) { keys += 1; } }
+    foreach (r in roots) { if (r.publicKey != nil) { keys++; } }
     check(len(roots) > 50 && keys * 10 >= len(roots) * 9, "SystemRoots: " + str(len(roots)) + " roots, " + str(keys) + " with a key it reads");
     check(X509.SystemRoots() == roots, "SystemRoots is read once");
+}
+
+global _sink = 0;
+
+fn bench(name: string, f: fn, n: int) {
+    f(); f(); f();
+    let t0: int = Time.Ticks();
+    iter (i from 0 to n) { f(); }
+    let dt: int = Time.Ticks() - t0;
+    Console.WriteLine(
+        String.PadRight(name, 48),
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToMs(dt)]), 9), " ms  ",
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToUs(dt) / float(n)]), 11), " µs/call"
+    );
+}
+
+fn benchmarks(ex) {
+    Console.WriteLine("");
+    Console.WriteLine("--- Benchmarks ---");
+    let leaf = cert("leaf-ec.pem");
+    let roots = certs(["root-rsa.pem"]);
+    let inter = certs(["inter-ec.pem"]);
+    let pem = read("leaf-ec.pub.pem");
+    bench("X509.Parse  DER, P-256 leaf", fn() { _sink = _sink + len(X509.Parse(leaf.der).subject); }, 2000);
+    bench("PublicKey.FromPem  P-256", fn() { _sink = _sink + len(PublicKey.FromPem(pem).kty); }, 2000);
+    bench("X509.Verify  P-256 leaf, P-384, RSA 4096 root", fn() {
+        _sink = _sink + len(X509.Verify(leaf, { roots: roots, intermediates: inter, time: ex.time }).chain);
+    }, 20);
 }
 
 fn Main(): int {
@@ -221,7 +465,10 @@ fn Main(): int {
     testHosts();
     testKeys(ex);
     testHostile(ex);
+    testStrictDer();
+    testNameConstraints(ex);
     testSystemRoots();
+    benchmarks(ex);
     Console.WriteLine("");
     Console.WriteLine("Tests run: " + str(passed + failed) + ", failed: " + str(failed));
     return (failed == 0) ? 0 : 1;

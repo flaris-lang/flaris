@@ -1,8 +1,5 @@
 # Flaris Language Guide
 
-Version: 1.0.0.9
-Spec Revision: 2026-07-25
-
 > **About this document**  
 > This is the *Guide* - meant to be read top-to-bottom. It teaches you how to write Flaris programs.  
 > For complete API tables, CLI flags, the type system specification, stdlib reference, and performance details, see the **Flaris Reference**.
@@ -253,7 +250,7 @@ flarisvm --require-signed --exec app.flx
 | `--unsafe` | Enable FFI / unsafe code |
 | `--small` | Enable strip of symbols |
 | `-g` / `--no-strip` | Keep debug info - line numbers in stack traces (off by default) |
-| `--strip` | No debug info - the default; overrides the `-g` that `--debug` implies |
+| `--strip` | No debug info - the default; overrides the `-g` that `--dap` implies |
 | `--no-opt` | Disable optimizations |
 | `--no-verify` | Disable FFI library SHA-256 checks (not `library()` pins) |
 | `--require-signed` | Refuse to load any `.flx` that is unsigned, tampered, or signed by an untrusted key |
@@ -899,6 +896,12 @@ a[-2] = 99;    // a is now [10, 99, 30]
 "abc"[-1];     // 'c'
 ```
 
+Assigning into a string (`s[i] = ch`) writes the byte in place, seen through every variable that
+holds the string. A string literal is read-only - also `"a" + "b"`, which the compiler joins into
+one literal: writing into one raises `Exception.ConstAssign`, wherever the literal went, and the
+compiler refuses a write into a local whose only value is a literal (error 1005). `Object.Clone(s)` is a writable copy, as is every `String`
+function's result, and `String.Create(n)` makes a buffer to fill.
+
 Null-safe: `nil[x]` returns `nil`.
 
 A block element reads back **unsigned** when the block's elements are 1, 2 or
@@ -1352,9 +1355,9 @@ the `.flx` file at compile time. Set the version during compilation with
 | `"<2.0"` | Any version < 2.0.0.0 |
 | `">=1.2 <2.0"` | Range: 1.2.0.0 ≤ v < 2.0.0.0 |
 
-The **major version always requires an exact match** regardless of operator -
-a module compiled as `2.x` will never satisfy a `"1.x"` requirement.
-This enforces ABI stability.
+A **bare version ties the major version**: a module compiled as `2.x` never
+satisfies `"1"` or `"1.2"`. The operators compare the whole version, so
+`">=1.2"` also accepts `2.0`; write `">=1.2 <2.0"` to stay within major 1.
 
 ### Optional fingerprint verification
 
@@ -2651,6 +2654,47 @@ by source position.
 - **Errors** stop compilation (after a limit).
 - **Warnings** allow compilation to continue.
 
+### In an editor
+
+`flarisls`, the Flaris language server, shows these diagnostics in the editor as
+you type, and answers hover, go to definition, find references, symbols,
+completion and formatting from the same analyzer. The installer puts it next to
+`flarisvm`. An editor starts it with the command `flarisls` (`flarisls.bat` on
+Windows) and talks to it over stdin and stdout. Flags for its checks follow the
+command - `flarisls --libs=./libs` when the project's libraries are not
+installed.
+
+**VS Code**: the Flaris extension starts it - search for *Flaris* in the
+Extensions pane.
+
+**Neovim 0.11+**, in `init.lua`:
+
+```lua
+vim.filetype.add({ extension = { fls = 'flaris' } })
+vim.lsp.config('flarisls', { cmd = { 'flarisls' }, filetypes = { 'flaris' }, root_markers = { '.git' } })
+vim.lsp.enable('flarisls')
+```
+
+**Helix**, in `~/.config/helix/languages.toml`:
+
+```toml
+[[language]]
+name = "flaris"
+scope = "source.flaris"
+file-types = ["fls"]
+comment-tokens = "//"
+language-servers = ["flarisls"]
+
+[language-server.flarisls]
+command = "flarisls"
+```
+
+**JetBrains IDEs**: install the LSP4IJ plugin and add a user-defined language
+server with the command `flarisls`, mapped to the file name pattern `*.fls`.
+
+Outside VS Code there is no Flaris syntax grammar yet: these editors get the
+diagnostics, navigation and completion, but not syntax colours.
+
 ### Common Errors and Fixes
 
 #### Undefined symbol / function
@@ -2755,7 +2799,7 @@ fn use(a: int|nil) {
 }
 ```
 
-`a == nil`, `a != nil` (either operand order), `is_nil(a)`, `!`, and `&&` / `||`
+`a == nil`, `a != nil` (either operand order), `!`, and `&&` / `||`
 combinations are all recognised. Narrowing applies to plain variables only, not
 to `a.b` or `a[i]`. If none of these fit, give a default, `let ok: int = a ?? 0;`, or cast,
 `let ok: int = (int)a;`: a cast to `int` turns `nil` into `0`, and to `float` into `0.0`.
@@ -2904,7 +2948,7 @@ or in a container.
 ### Debug Symbols
 
 Debug info maps VM instructions back to source lines. It is **off** by default;
-`-g` (alias `--no-strip`) turns it on, and `--debug` / `--dap` turn it on for you.
+`-g` (alias `--no-strip`) turns it on, and `--dap` (so also `flarisdbg`) turns it on for you.
 
 ```bash
 flarisvm script.fls            # no debug info (default)
@@ -2920,12 +2964,12 @@ hot loop costs one extra dispatch per iteration.
 
 ### Breakpoints
 
-Run with `--debug` and the program stops at the start of `Main`, where you can
-set breakpoints by function or line and step through from there - no source
-edits needed:
+Run the program under `flarisdbg`, the console debugger the installer puts next
+to the VM, and it stops at the start of `Main`, where you can set breakpoints by
+function or line and step through from there - no source edits needed:
 
 ```bash
-$ flarisvm --debug app.fls
+$ flarisdbg app.fls
 [Entry] Main (app.fls:40) [fiber 1]
 (fdb) b processData        # or: b 42, or b app.fls:42, or b Order.Describe
 breakpoint 1 at app.fls:12 (processData)
@@ -2937,7 +2981,7 @@ breakpoint 1 at app.fls:12 (processData)
 (fdb)                      # an empty line repeats the last step
 ```
 
-If an exception is never caught, `--debug` opens the prompt at the throw site
+If an exception is never caught, `flarisdbg` opens the prompt at the throw site
 with every frame still standing, so you can read the values that caused it:
 
 ```bash
@@ -2947,13 +2991,13 @@ with every frame still standing, so you can read the values that caused it:
   [1] doomed           = (int) 22
 ```
 
-Without `--debug` the same failure is reported with its own code and message and
+Without the debugger the same failure is reported with its own code and message and
 the process exits with that code. `fibers` lists every live fiber and what it is
 waiting on, which is usually what you need when a cooperative program stops
 making progress rather than crashing.
 
-You can also stop from the source itself. `breakpoint <code>;` pauses execution
-at that point:
+You can also stop from the source itself. Under the debugger, `breakpoint <code>;`
+pauses execution at that point:
 
 ```js
 fn processData(items) {
@@ -2985,15 +3029,16 @@ items[1] = (int) -7
 (fdb) c
 ```
 
-`bt` walks the stack, `up`/`down` pick a frame, `locals` and `p <path>` inspect
-it, `list` shows the surrounding source, `dis` shows the bytecode around the
-instruction the frame is stopped at, and `help` lists everything. Inspection never changes the program:
-the prompt allocates nothing and raises nothing.
+Ctrl-C pauses a running program at its next line. `bt` walks the stack,
+`up`/`down` pick a frame, `locals` and `p <path>` inspect it, `list` shows the
+surrounding source, `dis` shows the bytecode around the instruction the frame is
+stopped at, and `help` lists everything. Inspection never changes the program:
+the debugger allocates nothing and raises nothing.
 
-The prompt opens when stdin is a terminal, so a `breakpoint` left in committed
-code prints its location and continues under a pipe or in CI instead of hanging.
-Pass `--debug` to open it anyway. With `--verbose` the surrounding bytecode is
-shown as well. Use meaningful codes to track investigation stages.
+Without a debugger attached, a `breakpoint` prints its location and the program
+continues, so one left in committed code never stops a normal run or a CI job.
+With `--verbose` the surrounding bytecode is shown as well. Use meaningful codes
+to track investigation stages.
 
 **Conditional breakpoints:** no special syntax is needed - the condition is
 ordinary code, so any expression works:
@@ -3661,16 +3706,26 @@ flarispm init
 
 ---
 
-#### `flarispm add <url> [version] [--key <pubkey>]`
+#### `flarispm add <name|url> [version] [--key <pubkey>]`
 
 Clones the package, compiles all `.fls` files in its root, installs the resulting `.flx` files into `~/.flaris/libs`, records their SHA-256 pins, and registers the dependency in `flaris.json`. For a direct `.flx` URL it downloads instead of cloning, and additionally pins the publisher's Ed25519 key if the file is signed.
 
+A bare name is a library from the package index the site publishes (`flarispm search` lists it): `add` records its `.flx` URL and pins the SHA-256 the index gives for it, so a download with any other bytes is refused.
+
+`version` is a branch or tag, or a version requirement in the syntax `library()` takes (see *Version syntax*): `"1.2"`, `">=1.2"`, `">=1.2 <2.0"`. A requirement resolves to the highest of the repository's version tags (`v1.2.3` or `1.2.3`) that meets it; `flaris.json` keeps the requirement and the lock the commit.
+
 ```sh
+# A library from the package index
+flarispm add CSV
+
 # Default branch
 flarispm add https://github.com/user/mylib
 
 # Specific tag
 flarispm add https://github.com/user/mylib v2.0.0
+
+# The newest 1.x release from 1.2 on
+flarispm add https://github.com/user/mylib ">=1.2 <2.0"
 
 # Private / self-hosted git
 flarispm add https://git.mycompany.com/internal/utils
@@ -3732,7 +3787,25 @@ flarispm update                              # update everything
 flarispm update https://github.com/user/mylib  # update one package
 ```
 
-> **Note:** If the package is pinned to a tag (`"v1.2.0"`), `git pull` will have nothing new to fetch. To upgrade to a newer tag, use `flarispm remove` then `flarispm add` with the new version.
+A package added with a version requirement moves to the highest tag that meets it. One pinned to a tag (`"v1.2.0"`) has nothing new to fetch: `flarispm add` it again with the new tag, or with a requirement.
+
+---
+
+#### `flarispm outdated`
+
+Lists the dependencies that have something newer: for a git package its current tag, the highest one its requirement allows (*Wanted*, where `update` takes it) and the highest overall (*Latest*); for a library from the package index, a newer published file.
+
+```sh
+flarispm outdated
+# Package             Current     Wanted      Latest
+# mylib               v1.2.0      v1.2.7      v2.0.0
+```
+
+---
+
+#### `flarispm search [word]`
+
+Lists the libraries in the package index whose name, description or exports contain `word` (any case), with their version and description; without a word, all of them.
 
 ---
 

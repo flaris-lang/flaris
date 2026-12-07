@@ -1,0 +1,605 @@
+// ==============================================================================================================
+//
+//                                                   FLARISLS
+//                                              tools/flarisls.fls
+//
+// The Flaris language server: LSP over stdio, for any editor. Every fact about a program comes from the VM's own
+// analyzer: a check runs `flarisvm --check <copy> --diagnostics index` on a copy of the buffer, and the server
+// answers from that JSON until the next check. Builtin modules come from VM.GetModuleInfo, layout from flarisfmt.
+//
+// Usage: flarisls [--vm=<flarisvm>] [--fmt=<flarisfmt.flx>] [<flags for the check, e.g. --libs=./libs>]
+//
+// SECTIONS
+//   TRANSPORT   Content-Length framed JSON-RPC on stdin and stdout.
+//   DOCUMENTS   the files the server knows: open buffers and the workspace's .fls files, each with its last index.
+//   QUERIES     what an index says about a position: the declaration a name refers to, its uses, its members.
+//   FEATURES    one function per LSP request.
+//   SERVER      the message loop: open buffers are checked 150 ms after the last message, or when a request needs it.
+//
+// LSP lines and characters count from 0, the index's lines and columns from 1. A buffer that does not parse keeps
+// its last index, so positions below an edit can be off until it parses again.
+//
+// shortcut: characters are counted as bytes, which is right on ASCII lines only; count UTF-16 units when a
+// non-ASCII character ahead of a name on its line ever matters.
+//
+// ==============================================================================================================
+
+// ==============================================================================================================
+//
+//                                                   TRANSPORT
+//
+// ==============================================================================================================
+
+global _in = nil;
+global _out = nil;
+
+fn send(msg) {
+    // ascii keeps the body one byte per character, so len() is the Content-Length.
+    let body = Json.Stringify(msg, { ascii: true });
+    Stream.WriteString(_out, "Content-Length: " + len(body) + "\r\n\r\n" + body);
+}
+
+fn reply(id, result) {
+    send({ jsonrpc: "2.0", id: id, result: result });
+}
+
+fn notify(method: string, params) {
+    send({ jsonrpc: "2.0", method: method, params: params });
+}
+
+// One message; "idle" when none starts within waitMs (> 0); nil at the end of stdin.
+fn async receive(waitMs: int) {
+    let size = 0;
+    while (true) {
+        let line = await Stream.ReadLineAsync(_in, waitMs);
+        if (line == nil) return waitMs > 0 && Stream.LastError() == 1 ? "idle" : nil;
+        if (line == "") break;
+        if (String.StartsWith(line, "Content-Length:")) size = Convert.ParseInt(String.Substr(line, 15)) ?? 0;
+        waitMs = 0; // a message that has begun is read to its end
+    }
+    if (size <= 0) return {};
+    let b = await Stream.ReadAsync(_in, size);
+    if (b == nil || len(b) < size) return nil;
+    return Json.Parse(Buffer.ToString(b)) ?? {};
+}
+
+// ==============================================================================================================
+//
+//                                                   DOCUMENTS
+//
+// ==============================================================================================================
+
+global _vm = "flarisvm";
+global _fmt = nil;       // flarisfmt.flx, or nil: no formatting
+global _checkArgs = [];  // the flags each check passes to the VM
+global _root = "";       // the workspace folder: the checks' working directory, where imports resolve
+global _tmp = "";        // the copy of a buffer a check reads
+global _docs = {};       // normalized path -> Doc
+global _scanned = false; // the workspace's files have been read and checked
+
+class Doc {
+    let uri = "";
+    let path = "";
+    let text = "";
+    let lines = [];
+    let open = false;  // the editor holds it: the buffer is the truth, not the file
+    let dirty = true;  // changed since the last check
+    let index = nil;   // {diagnostics, decls, refs} of the last check that parsed
+    let stale = false; // the last check did not parse: the index is from an older text
+}
+
+// file:///a%20b/x.fls -> /a b/x.fls; file:///c%3A/x.fls -> c:/x.fls. The escapes are UTF-8 bytes.
+fn pathOf(uri: string): string {
+    let parts = String.Split(String.StartsWith(uri, "file://") ? String.Substr(uri, 7) : uri, "%");
+    let buf = Buffer.FromString(parts[0]);
+    iter (i from 1 to len(parts)) {
+        let one = Buffer.Create(1, 1);
+        one[0] = Convert.ParseInt("0x" + String.Substr(parts[i], 0, 2)) ?? 0;
+        Buffer.Append(buf, one);
+        Buffer.Append(buf, String.Substr(parts[i], 2));
+    }
+    let p = Path.Normalize(Buffer.ToString(buf));
+    return len(p) > 2 && p[0] == '/' && p[2] == ':' ? String.Substr(p, 1) : p;
+}
+
+fn uriOf(path: string): string {
+    let p = String.Replace(String.Replace(Path.Normalize(path), "%", "%25"), " ", "%20");
+    return "file://" + (String.StartsWith(p, "/") ? "" : "/") + p;
+}
+
+fn setText(doc, text: string) {
+    doc.text = text;
+    doc.lines = String.Split(text, "\n");
+    doc.dirty = true;
+}
+
+// The document at a URI, read from disk the first time it is named.
+fn docFor(uri: string) {
+    let path = pathOf(uri);
+    let doc = _docs[path];
+    if (doc == nil) {
+        doc = new Doc();
+        doc.uri = uri;
+        doc.path = path;
+        setText(doc, File.ReadText(path) ?? "");
+        _docs[path] = doc;
+    }
+    return doc;
+}
+
+fn lspRange(line: int, col: int, endLine: int, endCol: int) {
+    return { start: { line: line - 1, character: col - 1 }, end: { line: endLine - 1, character: endCol - 1 } };
+}
+
+// A syntax error on stderr: "<file>:<line>:<column>: <message>". nil for any other line.
+fn syntaxError(text: string) {
+    let at = String.IndexOf(text, _tmp + ":");
+    if (at < 0) return nil;
+    let rest = String.Substr(text, at + len(_tmp) + 1);
+    let c1 = String.IndexOf(rest, ":");
+    let c2 = c1 < 0 ? -1 : String.IndexOf(String.Substr(rest, c1 + 1), ":") + c1 + 1;
+    let line = c1 < 0 ? nil : Convert.ParseInt(String.Substr(rest, 0, c1));
+    let col = c2 <= c1 ? nil : Convert.ParseInt(String.Substr(rest, c1 + 1, c2 - c1 - 1));
+    if (line == nil || col == nil) return nil;
+    return { severity: 1, range: lspRange(line, col, line, col + 1), source: "flaris", message: String.Trim(String.Substr(rest, c2 + 1)) };
+}
+
+// Each declaration's enclosing class or function, as `parent` (nil at the top). Declarations come sorted by
+// position, so the open classes and functions form a stack; a parameter shares its function's start.
+fn nest(decls) {
+    let open = [];
+    foreach (d in decls) {
+        while (len(open) > 0) {
+            let p = open[len(open) - 1];
+            if (d.line < p.endLine || (d.line == p.endLine && d.column < p.endColumn)) break;
+            Array.RemoveAt(open, len(open) - 1);
+        }
+        d.parent = len(open) > 0 ? open[len(open) - 1] : nil;
+        if (d.kind == "class" || d.kind == "function") Array.Append(open, d);
+    }
+}
+
+// Runs the analyzer on the document's text and, while the editor has it open, publishes the diagnostics.
+fn check(doc) {
+    doc.dirty = false;
+    File.WriteText(_tmp, doc.text);
+    let argv = [];
+    foreach (a in _checkArgs) Array.Append(argv, a);
+    foreach (a in ["--check", _tmp, "--diagnostics", "index"]) Array.Append(argv, a);
+    let r = Os.RunEx(_vm, argv, { Cwd: _root, Stdin: "", Timeout: 10000 });
+    let diags = [];
+    let j = r != nil && String.StartsWith(r.Stdout, "{") ? Json.Parse(r.Stdout) : nil;
+    doc.stale = j == nil;
+    if (j != nil) {
+        nest(j.decls);
+        doc.index = j;
+        foreach (d in j.diagnostics) {
+            let endLine = d.endLine ?? d.line;
+            let endCol = d.endColumn ?? d.column + 1;
+            Array.Append(diags, { severity: d.severity == "error" ? 1 : 2, range: lspRange(d.line, d.column, endLine, endCol),
+                code: "" + d.code + " " + d.name, source: "flaris", message: d.message });
+        }
+    } else if (r != nil) {
+        foreach (line in String.Split(r.Stderr, "\n")) {
+            let e = syntaxError(line);
+            if (e != nil) Array.Append(diags, e);
+        }
+    }
+    if (doc.open) notify("textDocument/publishDiagnostics", { uri: doc.uri, diagnostics: diags });
+}
+
+fn fresh(doc) {
+    if (doc.dirty) check(doc);
+    return doc;
+}
+
+// shortcut: walks at most 8 levels, which also ends a symlink loop; follow real paths if a deeper tree needs it.
+fn scanDir(dir: string, depth: int) {
+    foreach (f in Directory.ListFiles(dir, "*.fls")) docFor(uriOf(Path.Combine(dir, f)));
+    if (depth >= 8) return;
+    foreach (sub in Directory.ListDirs(dir)) {
+        if (!String.StartsWith(sub, ".") && sub != "node_modules") scanDir(Path.Combine(dir, sub), depth + 1);
+    }
+}
+
+// Reads and checks every .fls file under the workspace folder, the first time a request needs them all.
+fn workspace() {
+    if (!_scanned) {
+        _scanned = true;
+        scanDir(_root, 0);
+    }
+    let all = [];
+    foreach (k in Object.Keys(_docs)) Array.Append(all, fresh(_docs[k]));
+    return all;
+}
+
+// ==============================================================================================================
+//
+//                                                    QUERIES
+//
+// ==============================================================================================================
+
+fn isIdent(c): bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+fn lineOf(doc, line: int): string {
+    return line >= 0 && line < len(doc.lines) ? doc.lines[line] : "";
+}
+
+// The identifier around an LSP position, with its 1-based line and column and the identifier before a '.'
+// that precedes it ("" when there is none).
+fn wordAt(doc, pos) {
+    let text = lineOf(doc, pos.line);
+    let s = Math.Min(pos.character, len(text));
+    let e = s;
+    while (s > 0 && isIdent(text[s - 1])) s--;
+    while (e < len(text) && isIdent(text[e])) e++;
+    let b = s - 1;
+    if (b >= 0 && text[b] == '.') {
+        while (b > 0 && isIdent(text[b - 1])) b--;
+    }
+    let receiver = s > 0 && text[s - 1] == '.' ? String.Substr(text, b, s - 1 - b) : "";
+    return { name: String.Substr(text, s, e - s), line: pos.line + 1, column: s + 1, end: e + 1, receiver: receiver };
+}
+
+// The 1-based column of `name` as a whole word on a line, from column `from`; 0 when it is not there.
+fn findWord(text: string, name: string, from: int): int {
+    let at = from - 1;
+    while (at < len(text)) {
+        let i = String.IndexOf(String.Substr(text, at), name);
+        if (i < 0) break;
+        let s = at + i;
+        let e = s + len(name);
+        if ((s == 0 || !isIdent(text[s - 1])) && (e >= len(text) || !isIdent(text[e]))) return s + 1;
+        at = e;
+    }
+    return 0;
+}
+
+// The declaration's name in the source, for the editor to select.
+fn nameRange(doc, d) {
+    let col = findWord(lineOf(doc, d.line - 1), d.name, d.column);
+    if (col == 0) col = d.column;
+    return lspRange(d.line, col, d.line, col + len(d.name));
+}
+
+fn declAt(decls, name: string, line: int, col: int) {
+    foreach (d in decls) {
+        if (d.name == name && d.line == line && d.column == col) return d;
+    }
+    return nil;
+}
+
+// The declaration a word refers to: through the use the index recorded there, or the declaration itself when
+// the word is its name on its first line. nil for a builtin or a name the analyzer did not resolve.
+fn resolve(doc, w) {
+    if (doc.index == nil || w.name == "") return nil;
+    foreach (r in doc.index.refs) {
+        if (r.line == w.line && r.column == w.column && r.name == w.name) return declAt(doc.index.decls, r.name, r.declLine, r.declColumn);
+    }
+    foreach (d in doc.index.decls) {
+        if (d.name == w.name && d.line == w.line) return d;
+    }
+    return nil;
+}
+
+fn usesIn(doc, d) {
+    let out = [];
+    foreach (r in doc.index.refs) {
+        if (r.name == d.name && r.declLine == d.line && r.declColumn == d.column) Array.Append(out, lspRange(r.line, r.column, r.line, r.column + len(r.name)));
+    }
+    return out;
+}
+
+// The import in `other` that brings top-level declaration d of doc in: the same name, from a library named after
+// doc's file. nil when there is none.
+fn importOf(other, doc, d) {
+    if (other == doc || other.index == nil) return nil;
+    let lib = Path.GetFileNameWithoutExtension(doc.path) + "\"";
+    foreach (i in other.index.decls) {
+        if (i.kind != "import" || i.name != d.name) continue;
+        iter (n from i.line to i.endLine + 1) {
+            if (String.Contains(lineOf(other, n - 1), lib)) return i;
+        }
+    }
+    return nil;
+}
+
+// The members of the class named `cls` in an index: its fields and methods.
+// shortcut: its own members only, as the index names no base class; add a "base" to class declarations in the
+// index when inherited members are missed.
+fn membersOf(doc, cls: string) {
+    let out = [];
+    foreach (d in doc.index.decls) {
+        if (d.parent != nil && d.parent.kind == "class" && d.parent.name == cls && (d.kind == "var" || d.kind == "function")) Array.Append(out, d);
+    }
+    return out;
+}
+
+// The class of a receiver before a '.': `this` is the class around the position; a name is its last declaration
+// at or above it, when the analyzer knew its class, or a class itself.
+// shortcut: takes the last declaration of the name above the cursor, whatever its scope; use the index's scope
+// ranges if same-named locals in sibling functions ever complete wrongly.
+fn receiverClass(doc, w): string {
+    let cls = "";
+    foreach (d in doc.index.decls) {
+        if (d.line > w.line) break;
+        if (w.receiver == "this" && d.kind == "class" && (d.endLine > w.line || d.endLine == w.line && d.endColumn > w.column)) cls = d.name;
+        if (w.receiver != "this" && d.name == w.receiver) cls = d.kind == "class" ? d.name : d.type;
+    }
+    return cls;
+}
+
+// ==============================================================================================================
+//
+//                                                   FEATURES
+//
+// ==============================================================================================================
+
+// Builtin modules: VM.GetModuleInfo reads any one by name, and Main keeps those this VM has.
+const MODULES = ["Array", "Buffer", "Char", "Class", "Collections", "Console", "Convert", "Crypto", "Debug", "Directory",
+    "Event", "Ffi", "Fiber", "File", "FileWatch", "Hash", "Json", "Math", "Memory", "Net", "Object", "Os", "Path",
+    "Random", "Regex", "Scheduler", "Stream", "String", "Time", "Timers", "Type", "VM", "Weak"];
+const KEYWORDS = ["as", "async", "await", "break", "capture", "case", "catch", "class", "const", "continue", "default",
+    "defer", "do", "else", "enum", "export", "false", "finally", "fn", "for", "foreach", "from", "global", "guard",
+    "if", "import", "iter", "let", "library", "match", "new", "nil", "return", "static", "super", "switch", "this",
+    "throw", "to", "true", "try", "var", "while", "yield"];
+global _modules = [];
+
+// What a declaration is to an editor. An import is what it brings in: a class, a function or a value.
+fn role(d): string {
+    let inClass = d.parent != nil && d.parent.kind == "class";
+    if (d.kind == "function") return inClass ? "method" : "function";
+    if (d.kind == "var") return inClass ? "field" : "variable";
+    if (d.kind == "import") return d.type == "class" || d.type == "function" ? d.type : "variable";
+    return d.kind == "loopvar" || d.kind == "catchvar" ? "variable" : d.kind; // class, enum, const, param
+}
+
+// Each role as LSP numbers it: SymbolKind, CompletionItemKind, and an index into TOKEN_TYPES.
+const SYMBOL_KIND = { "class": 5, "enum": 10, "method": 6, "function": 12, "field": 8, "const": 14, "variable": 13, "param": 13 };
+const COMPLETION_KIND = { "class": 7, "enum": 13, "method": 2, "function": 3, "field": 5, "const": 21, "variable": 6, "param": 6 };
+const TOKEN_TYPE = { "class": 0, "enum": 1, "function": 2, "method": 3, "field": 4, "param": 5, "const": 6, "variable": 6 };
+// The semantic token legend initialize sends; a token's modifiers are bits in TOKEN_MODIFIERS' order.
+const TOKEN_TYPES = ["class", "enum", "function", "method", "property", "parameter", "variable"];
+const TOKEN_MODIFIERS = ["declaration", "readonly"];
+
+// What documentSymbol and workspace/symbol list: classes, functions, enums, globals and fields; no locals.
+fn isOutlined(d): bool {
+    return (d.kind == "class" || d.kind == "function" || d.kind == "enum" || d.kind == "var" || d.kind == "const") &&
+        (d.parent == nil || d.parent.kind == "class");
+}
+
+// The `//` lines right above a line, as text.
+fn commentAbove(doc, line: int): string {
+    let out = [];
+    let n = line - 2;
+    while (n >= 0 && String.StartsWith(String.Trim(lineOf(doc, n)), "//")) {
+        Array.InsertAt(out, 0, String.Trim(String.Substr(String.Trim(lineOf(doc, n)), 2)));
+        n--;
+    }
+    return String.Join(out, "\n");
+}
+
+fn hover(doc, pos) {
+    let w = wordAt(doc, pos);
+    let d = resolve(doc, w);
+    let text = "";
+    if (d != nil) {
+        let head = d.kind == "function" ? "fn " + d.name : (d.kind == "class" ? "class " + d.name : d.kind + " " + d.name + ": " + d.type);
+        let where = "line " + d.line + (d.parent != nil ? ", in " + d.parent.name : "");
+        let note = commentAbove(doc, d.line);
+        text = "```flaris\n" + head + "\n```\n" + where + (note != "" ? "\n\n" + note : "");
+    } else {
+        let m = VM.GetModuleInfo(w.receiver != "" ? w.receiver : w.name);
+        if (m != nil && w.receiver == "") text = "module " + w.name + " (" + len(m.Members) + " functions)";
+        if (m != nil && w.receiver != "") {
+            foreach (f in m.Members) {
+                if (f.Name == w.name) text = "```flaris\n" + f.Signature + "\n```";
+            }
+            foreach (c in m.Constants) {
+                if (c.Name == w.name) text = "```flaris\nconst " + w.receiver + "." + c.Name + ": " + c.Type + " = " + c.Value + "\n```";
+            }
+        }
+    }
+    if (text == "") return nil;
+    return { contents: { kind: "markdown", value: text }, range: lspRange(w.line, w.column, w.line, w.end) };
+}
+
+fn definition(doc, pos) {
+    let d = resolve(doc, wordAt(doc, pos));
+    return d == nil ? nil : { uri: doc.uri, range: nameRange(doc, d) };
+}
+
+// Every use of the declaration under the cursor: in its file and, for a top-level one, through the imports of it
+// in the other workspace files.
+fn references(doc, pos, withDecl: bool) {
+    let d = resolve(doc, wordAt(doc, pos));
+    let out = [];
+    if (d == nil) return out;
+    if (withDecl) Array.Append(out, { uri: doc.uri, range: nameRange(doc, d) });
+    foreach (r in usesIn(doc, d)) Array.Append(out, { uri: doc.uri, range: r });
+    if (d.parent != nil || d.kind == "import" || d.kind == "param") return out;
+    foreach (other in workspace()) {
+        let i = importOf(other, doc, d);
+        if (i == nil) continue;
+        if (withDecl) Array.Append(out, { uri: other.uri, range: nameRange(other, i) });
+        foreach (r in usesIn(other, i)) Array.Append(out, { uri: other.uri, range: r });
+    }
+    return out;
+}
+
+fn documentSymbols(doc) {
+    let top = [];
+    if (doc.index == nil) return top;
+    foreach (d in doc.index.decls) {
+        if (!isOutlined(d)) continue;
+        let range = d.endLine > 0 ? lspRange(d.line, d.column, d.endLine, d.endColumn) : nameRange(doc, d);
+        d.symbol = { name: d.name, detail: d.type, kind: SYMBOL_KIND[role(d)], range: range, selectionRange: nameRange(doc, d), children: [] };
+        Array.Append(d.parent == nil ? top : d.parent.symbol.children, d.symbol);
+    }
+    return top;
+}
+
+fn workspaceSymbols(query: string) {
+    let q = String.ToLower(query);
+    let out = [];
+    foreach (doc in workspace()) {
+        if (doc.index == nil) continue;
+        foreach (d in doc.index.decls) {
+            if (isOutlined(d) && String.Contains(String.ToLower(d.name), q)) {
+                Array.Append(out, { name: d.name, kind: SYMBOL_KIND[role(d)], containerName: d.parent == nil ? "" : d.parent.name,
+                    location: { uri: doc.uri, range: nameRange(doc, d) } });
+            }
+        }
+    }
+    return out;
+}
+
+// After `X.`: a builtin module's members, or the members of a class the analyzer knows. Elsewhere: the file's
+// top-level names, the builtin modules and the keywords.
+fn completion(doc, pos) {
+    let w = wordAt(doc, pos);
+    let items = [];
+    if (w.receiver != "") {
+        let m = VM.GetModuleInfo(w.receiver);
+        if (m != nil) {
+            foreach (f in m.Members) Array.Append(items, { label: f.Name, kind: 3, detail: f.Signature });
+            foreach (c in m.Constants) Array.Append(items, { label: c.Name, kind: 21, detail: c.Type });
+        } else if (doc.index != nil) {
+            foreach (d in membersOf(doc, receiverClass(doc, w))) Array.Append(items, { label: d.name, kind: COMPLETION_KIND[role(d)], detail: d.type });
+        }
+        return items;
+    }
+    if (doc.index != nil) {
+        foreach (d in doc.index.decls) {
+            if (d.parent == nil && d.kind != "param") Array.Append(items, { label: d.name, kind: COMPLETION_KIND[role(d)], detail: d.type });
+        }
+    }
+    foreach (n in _modules) Array.Append(items, { label: n, kind: 9 });
+    foreach (k in KEYWORDS) Array.Append(items, { label: k, kind: 14 });
+    return items;
+}
+
+// Every declared name and every resolved use, coloured by what it is, in LSP's relative five-number form. None
+// while the index is from an older text: the grammar's colours then stand instead of colours on shifted lines.
+fn semanticTokens(doc) {
+    let toks = [];
+    if (doc.index == nil || doc.stale) return { data: toks };
+    foreach (d in doc.index.decls) {
+        let col = findWord(lineOf(doc, d.line - 1), d.name, d.column);
+        if (col > 0) Array.Append(toks, { line: d.line - 1, ch: col - 1, len: len(d.name), type: TOKEN_TYPE[role(d)], mods: d.kind == "const" ? 3 : 1 });
+    }
+    foreach (r in doc.index.refs) {
+        let d = declAt(doc.index.decls, r.name, r.declLine, r.declColumn);
+        if (d != nil) Array.Append(toks, { line: r.line - 1, ch: r.column - 1, len: len(r.name), type: TOKEN_TYPE[role(d)], mods: d.kind == "const" ? 2 : 0 });
+    }
+    Array.SortBy(toks, fn(t) { return t.line * 1000000 + t.ch; });
+    let data = [];
+    let line = 0;
+    let ch = 0;
+    let end = 0;
+    foreach (t in toks) {
+        if (t.line == line && t.ch < end) continue; // one token per place: `fn f(f)` finds its parameter on `f`
+        foreach (n in [t.line - line, t.line == line ? t.ch - ch : t.ch, t.len, t.type, t.mods]) Array.Append(data, n);
+        line = t.line;
+        ch = t.ch;
+        end = t.ch + t.len;
+    }
+    return { data: data };
+}
+
+// flarisfmt's output as one edit over the whole buffer; no edit when it refuses or changes nothing.
+fn formatting(doc, opts) {
+    if (_fmt == nil) return [];
+    let argv = ["--exec", _fmt, "--", "-", "--indent=" + (opts.tabSize ?? 4)];
+    if (opts.insertSpaces == false) Array.Append(argv, "--tabs");
+    let r = Os.RunEx(_vm, argv, { Stdin: doc.text, Timeout: 5000 });
+    if (r == nil || r.Exit != 0 || r.Stdout == doc.text) return [];
+    return [{ range: lspRange(1, 1, len(doc.lines) + 1, 1), newText: r.Stdout }];
+}
+
+// ==============================================================================================================
+//
+//                                                    SERVER
+//
+// ==============================================================================================================
+
+fn capabilities() {
+    return { textDocumentSync: { openClose: true, change: 1 }, hoverProvider: true, definitionProvider: true,
+        referencesProvider: true, documentSymbolProvider: true, workspaceSymbolProvider: true,
+        completionProvider: { triggerCharacters: ["."] }, documentFormattingProvider: _fmt != nil,
+        semanticTokensProvider: { legend: { tokenTypes: TOKEN_TYPES, tokenModifiers: TOKEN_MODIFIERS }, full: true } };
+}
+
+// The answer to a request, or to a notification nil.
+fn handle(m: string, p) {
+    if (m == "initialize") {
+        if (p.rootUri != nil) _root = pathOf(p.rootUri);
+        return { capabilities: capabilities(), serverInfo: { name: "flarisls" } };
+    }
+    if (m == "workspace/symbol") return workspaceSymbols(p.query ?? "");
+    if (p == nil || p.textDocument == nil) return nil;
+    let doc = docFor(p.textDocument.uri);
+    if (m == "textDocument/didOpen") {
+        doc.uri = p.textDocument.uri;
+        doc.open = true;
+        setText(doc, p.textDocument.text);
+    } else if (m == "textDocument/didChange") {
+        setText(doc, p.contentChanges[len(p.contentChanges) - 1].text);
+    } else if (m == "textDocument/didClose") {
+        doc.open = false;
+        notify("textDocument/publishDiagnostics", { uri: doc.uri, diagnostics: [] });
+    } else if (m == "textDocument/hover") return hover(fresh(doc), p.position);
+    else if (m == "textDocument/definition") return definition(fresh(doc), p.position);
+    else if (m == "textDocument/references") return references(fresh(doc), p.position, p.context == nil || p.context.includeDeclaration == true);
+    else if (m == "textDocument/documentSymbol") return documentSymbols(fresh(doc));
+    else if (m == "textDocument/completion") return completion(fresh(doc), p.position);
+    else if (m == "textDocument/semanticTokens/full") return semanticTokens(fresh(doc));
+    else if (m == "textDocument/formatting") return formatting(doc, p.options ?? {});
+    return nil;
+}
+
+fn usage() {
+    Stream.WriteString(Stream.Stderr(), "Usage: flarisls [--vm=<flarisvm>] [--fmt=<flarisfmt.flx>] [<flags for the check>]\n" +
+        "The Flaris language server: LSP over stdin and stdout, started by an editor.\n");
+}
+
+fn async Main(): int {
+    foreach (a in Os.Args()) {
+        if (a == "--") continue; // the separator the wrapper passes so flarisvm keeps out
+        else if (String.StartsWith(a, "--vm=")) _vm = String.Substr(a, 5);
+        else if (String.StartsWith(a, "--fmt=")) _fmt = String.Substr(a, 6);
+        else if (a == "-h" || a == "--help") {
+            usage();
+            return 0;
+        } else Array.Append(_checkArgs, a);
+    }
+    if (_fmt != nil && !File.Exists(_fmt)) _fmt = nil;
+    foreach (n in MODULES) {
+        if (VM.GetModuleInfo(n) != nil) Array.Append(_modules, n);
+    }
+    _in = Stream.Stdin();
+    _out = Stream.Stdout();
+    _root = Path.Normalize(Path.GetCurrentDir());
+    _tmp = Path.Combine(Os.TempDir(), "flarisls-" + Math.RandomInt(0, 999999999) + ".fls");
+    let stopping = false;
+    while (true) {
+        let waiting = false;
+        foreach (k in Object.Keys(_docs)) waiting = waiting || (_docs[k].open && _docs[k].dirty);
+        let msg = await receive(waiting ? 150 : 0);
+        if (msg == "idle") {
+            foreach (k in Object.Keys(_docs)) {
+                if (_docs[k].open && _docs[k].dirty) check(_docs[k]);
+            }
+            continue;
+        }
+        if (msg == nil || msg.method == "exit") break;
+        if (msg.method == nil) continue; // a response: the server sends no requests
+        stopping = stopping || msg.method == "shutdown";
+        let result = handle(msg.method, msg.params);
+        if (msg.id != nil) reply(msg.id, result); // null for a request the capabilities do not offer
+    }
+    File.Delete(_tmp);
+    return stopping ? 0 : 1;
+}

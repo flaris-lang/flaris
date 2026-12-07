@@ -1,6 +1,10 @@
 // =============================================================================
-// HttpServer.fls - HTTP/1.1 server for Flaris, written in Flaris on Stream.
+// HttpServer.fls - HTTP/1.1 server written in Flaris on the Stream API - fiber per connection, keep-alive,
+//   chunked request bodies and streamed responses, routing with path params, static files. No `--unsafe`
+//   required.
 // Version: 1.0
+// Category: web
+// Keywords: rest api web server endpoint
 //
 // The whole server is built on the Stream socket API, so
 // it runs in the default sandbox. It handles keep-alive, chunked request bodies
@@ -34,8 +38,9 @@
 //   Each handshake runs on its own connection fiber, so a slow client delays
 //   only itself. Handshake failures are routine on a public port (scanners,
 //   plain http:// sent to an https:// URL) and are dropped silently unless you
-//   register OnTlsError. A build that cannot terminate TLS fails at Listen()
-//   rather than quietly serving in the clear.
+//   register OnTlsError. A build that cannot terminate TLS, or a certificate
+//   or password it cannot load, fails at Listen() with the reason, rather
+//   than coming up and failing every handshake.
 //
 // Concurrency:
 //   Each accepted connection is served on its own fiber, and every socket wait
@@ -94,6 +99,16 @@
 //                            handshakeTimeoutMs (default 10000) bounds the
 //                            handshake and every later read/write;
 //                            requireClientCert demands a client certificate.
+//       tlsProxy             every client comes through a proxy  (default false)
+//                            that terminates TLS: req.secure is
+//                            true for every request, so cookies
+//                            default to Secure. Only when no
+//                            client can connect directly.
+//       hsts                 Strict-Transport-Security on every  (default nil)
+//                            response when clients use TLS (tls
+//                            or tlsProxy), the server's own
+//                            errors included: true for a year, or
+//                            { maxAge, includeSubDomains, preload }
 //   .Get / .Post / .Put / .Delete / .Patch / .Query / .Head / .Options(pattern, handler)
 //   .Route(method, pattern, handler)
 //   .OnRequest(handler)        - catch-all; runs when no route matches
@@ -137,7 +152,7 @@
 // Handler signature: fn(req, res), plain or `fn async`
 //
 // HttpRequest:
-//   .method .path .rawPath .version .headers .body .peer .secure
+//   .method .path .rawPath .version .headers .body .peer .secure (the client uses TLS)
 //   .Header(name, default?)  - case-insensitive lookup
 //   .Query(name, default?)   - decoded query-string parameter
 //   .Param(name)             - captured path parameter
@@ -219,8 +234,12 @@
 //   single 300 KB file would stall every other connection on this VM for ~30 ms.
 //
 // Responses:
-//   Every response carries Date (formatted once per second and reused) and
-//   Server. Header block and body go out in a single write when the body is at
+//   Every response carries Date (formatted once per second and reused), Server,
+//   X-Content-Type-Options: nosniff and, with the hsts option, Strict-Transport-
+//   Security - the server's own 400, 413, 431 and 500 included - unless the
+//   handler set its own. Static files and File() name
+//   their type from the extension, with a charset on every text and XML type.
+//   Header block and body go out in a single write when the body is at
 //   or below 16 KB, so the common small response costs one syscall and one
 //   packet; larger bodies take a second write rather than a second copy. Every
 //   write is retried to completion - a short write on a keep-alive connection
@@ -278,6 +297,7 @@
 //   srv.Get("/ws", fn(req, res) {
 //       let sock = res.Hijack();
 //       let ws   = Ws.Accept(sock, req.headers);   // writes the 101, or refuses
+//                                                  // (another site's page too)
 //       if (ws == nil) { Stream.Close(sock); return; }
 //       while (ws.IsOpen()) {
 //           let m = ws.ReceiveWhenReady(30000);    // parks this fiber only
@@ -371,7 +391,7 @@ fn _bytesExcept(keep:string): string {
     let out = Buffer.Create(256, 1);
     let n:int = 0;
     iter (i from 0 to 256) {
-        if (inKeep[i] == 0) { out[n] = i; n += 1; }
+        if (inKeep[i] == 0) { out[n] = i; n++; }
     }
     return Buffer.ToString(out, 0, n);
 }
@@ -385,15 +405,6 @@ fn _ctlBytes(): string {
     }
     return _CTL_BYTES;
 }
-
-// Strings held in variables: a literal argument is copied on every call.
-global _SPACE:string     = " ";
-global _SLASH_DOT:string = "/.";
-global _DOTDOT:string    = "..";
-global _QUERY_OR_ESCAPE:string = "?%+";
-global _H_INM:string     = "if-none-match";
-global _H_IMS:string     = "if-modified-since";
-global _H_IFR:string     = "if-range";
 
 // Control bytes and the space: none may appear in a Host value.
 global _HOST_BAD = nil;
@@ -453,9 +464,7 @@ fn _isValidHost(v:string): bool {
 //
 // Real requests carry ten or more headers, so this is the hot loop of the
 // whole parser: every check is one builtin scan of the line, never a byte
-// loop in script (that cost 2 ms per request on a 650 MHz router). Searches
-// take a char, not a one-character string: a string literal argument is
-// copied on every call.
+// loop in script (that cost 2 ms per request on a 650 MHz router).
 fn _validateHeaderLine(hl:string, nonToken:string): int {
     if (len(hl) == 0) { return -1; }
     let c0 = hl[0];
@@ -506,18 +515,20 @@ fn _httpDateRefresh() {
     return nil;
 }
 
-// "Server: <name>\r\nDate: <now>\r\n" - what a response that sets no headers
-// of its own starts with after the status line. Rebuilt when the second or the
-// server name changes.
+// "Server: <name>\r\nDate: <now>\r\nX-Content-Type-Options: nosniff\r\n" - what a
+// response that sets no headers of its own starts with after the status line.
+// Rebuilt when the second or the server name changes.
 global _sdName          = nil;
 global _sdSec:int       = -1;
 global _sdLines:string  = "";
+// On every response, the server's own errors included: a browser must not run a body as a type it was not sent as.
+const _NOSNIFF = "X-Content-Type-Options: nosniff\r\n";
 
-fn _serverDateLines(serverName:string): string {
+fn _defaultLines(serverName:string): string {
     let now:int = Time.Now();
     if (now != _sdSec || serverName != _sdName) {
         if (now != _dateSec) { _httpDateRefresh(); }
-        _sdLines = "Server: " + serverName + "\r\n" + _dateLine + "\r\n";
+        _sdLines = "Server: " + serverName + "\r\n" + _dateLine + "\r\n" + _NOSNIFF;
         _sdSec   = now;
         _sdName  = serverName;
     }
@@ -553,7 +564,7 @@ fn _httpDateOf(t:int): string {
     if (_mtimeMemoN >= 256) { _mtimeMemo = {}; _mtimeMemoN = 0; }
     let v = Time.Format(t, "%a, %d %b %Y %H:%M:%S GMT");
     _mtimeMemo[k] = v;
-    _mtimeMemoN = _mtimeMemoN + 1;
+    _mtimeMemoN++;
     return v;
 }
 
@@ -571,12 +582,13 @@ fn _etagFor(st, encoding): string {
 // Stream.SendFile hands back what the socket accepted and stops there - a
 // 330 KB file came back 11 KB short under test - so resume from the offset it
 // reached. The kernel moves the bytes, so nothing is copied into the VM heap
-// and a file larger than memory still streams.
-fn _sendFileAll(conn, path:string, offset:int, count:int): bool {
+// and a file larger than memory still streams. `file` is a stream, so every
+// chunk comes from the one file opened, whatever its name holds by then.
+fn _sendFileAll(conn, file, offset:int, count:int): bool {
     let off:int = offset;
     let end:int = offset + count;
     while (off < end) {
-        let n = Stream.SendFile(conn, path, off, end - off);
+        let n = Stream.SendFile(conn, file, off, end - off);
         if (n == nil || n <= 0) { return false; }
         off = off + n;
     }
@@ -604,7 +616,7 @@ fn _hasCtlBytes(s:string): bool {
 // standard exception - ACME challenges and security.txt live there.
 fn _hasDotSegment(rel:string): bool {
     // A segment can only start with "." at the start or after a "/".
-    if (String.CharAt(rel, 0) != '.' && !String.Contains(rel, _SLASH_DOT)) { return false; }
+    if (String.CharAt(rel, 0) != '.' && !String.Contains(rel, "/.")) { return false; }
     foreach (sg in String.Split(rel, "/")) {
         if (String.StartsWith(sg, ".") && sg != ".well-known") { return true; }
     }
@@ -629,7 +641,7 @@ fn _crossesSymlink(root:string, rel:string): bool {
     let i:int = 0;
     while (i < n - 1) {
         let sg = segs[i];
-        i += 1;
+        i++;
         if (String.Length(sg) == 0) { continue; }
         cur = cur + "/" + sg;
         let st = _fileStat(cur);
@@ -810,6 +822,23 @@ fn _writeBlock(conn, buf, count:int): bool {
 // HttpStatus - reason phrases and extension-to-MIME mapping.
 // =============================================================================
 
+// File extension (lowercase, no dot) -> Content-Type. Every text and XML type names its charset (RFC 6838 4.2.1):
+// without one a browser guesses the encoding. JSON has no charset parameter (RFC 8259 11).
+global _MIME = {
+    html: "text/html; charset=utf-8",       htm:  "text/html; charset=utf-8",
+    css:  "text/css; charset=utf-8",        js:   "text/javascript; charset=utf-8",
+    mjs:  "text/javascript; charset=utf-8", json: "application/json",
+    xml:  "application/xml; charset=utf-8", svg:  "image/svg+xml; charset=utf-8",
+    txt:  "text/plain; charset=utf-8",      md:   "text/markdown; charset=utf-8",
+    csv:  "text/csv; charset=utf-8",
+    png:  "image/png",   jpg:  "image/jpeg",  jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
+    ico:  "image/x-icon", bmp: "image/bmp",
+    woff: "font/woff",   woff2: "font/woff2", ttf: "font/ttf",    otf: "font/otf",
+    eot:  "application/vnd.ms-fontobject",
+    pdf:  "application/pdf", wasm: "application/wasm", zip: "application/zip", gz: "application/gzip",
+    mp4:  "video/mp4",   webm: "video/webm",  mp3: "audio/mpeg",  wav: "audio/wav", ogg: "audio/ogg"
+};
+
 class HttpStatus
 {
     fn static Reason(code:int): string {
@@ -886,25 +915,7 @@ class HttpStatus
 
     fn static MimeFor(path:string): string {
         let e = String.ToLower(Path.GetExtension(path));
-        if (e == ".html" || e == ".htm") return "text/html; charset=utf-8";
-        if (e == ".css")  return "text/css; charset=utf-8";
-        if (e == ".js" || e == ".mjs") return "text/javascript; charset=utf-8";
-        if (e == ".json") return "application/json";
-        if (e == ".txt" || e == ".md")  return "text/plain; charset=utf-8";
-        if (e == ".xml")  return "application/xml";
-        if (e == ".csv")  return "text/csv; charset=utf-8";
-        if (e == ".svg")  return "image/svg+xml";
-        if (e == ".png")  return "image/png";
-        if (e == ".jpg" || e == ".jpeg") return "image/jpeg";
-        if (e == ".gif")  return "image/gif";
-        if (e == ".webp") return "image/webp";
-        if (e == ".ico")  return "image/x-icon";
-        if (e == ".woff") return "font/woff";
-        if (e == ".woff2") return "font/woff2";
-        if (e == ".pdf")  return "application/pdf";
-        if (e == ".zip")  return "application/zip";
-        if (e == ".wasm") return "application/wasm";
-        return "application/octet-stream";
+        return (len(e) > 1) ? Object.TryGet(_MIME, String.Substr(e, 1), "application/octet-stream") : "application/octet-stream";
     }
 }
 
@@ -1156,7 +1167,7 @@ class _MultipartParser
     }
 
     fn _startPart(head:string): bool {
-        _nParts = _nParts + 1;
+        _nParts++;
         if (_nParts > _maxParts) { return this._fail("too many multipart parts"); }
 
         _pName     = "";
@@ -1262,7 +1273,7 @@ class HttpRequest
     let body             = nil;     // block, or nil when there is no body
     let peer:string     = nil;
     let keepAlive:bool  = true;
-    let secure:bool     = false;    // true when the connection terminated TLS
+    let secure:bool     = false;    // the client uses TLS: this server's own, or tlsProxy
 
     // Set only when the server was told to stream bodies: the body has not been
     // read yet and the handler decides what to do with it.
@@ -1468,6 +1479,7 @@ class HttpResponse
     // client would read what follows as part of this response.
     let _incomplete:bool = false;
     let _serverName:string = nil;
+    let _hsts:string     = "";     // the server's Strict-Transport-Security line, "" when none
     let _setCookies      = nil;    // one entry per Set-Cookie line, nil until the first
     let _hijacked:bool   = false;  // the caller took the socket
     let _bodyBytes:int   = 0;      // payload written, for the access log
@@ -1478,11 +1490,12 @@ class HttpResponse
     let _tmHead:int      = 0;      // when the response head was built
     let _files           = nil;    // the server's _FileCache, nil when it has none
 
-    fn Constructor(conn, headOnly:bool, keepAlive:bool, serverName:string, req?, files?) {
+    fn Constructor(conn, headOnly:bool, keepAlive:bool, serverName:string, hsts:string, req?, files?) {
         _conn       = conn;
         _headOnly   = headOnly;
         _keepAlive  = keepAlive;
         _serverName = serverName;
+        _hsts       = hsts;
         _req        = req ?? nil;
         _files      = files ?? nil;
     }
@@ -1655,12 +1668,14 @@ class HttpResponse
     fn _headBlock(bodyLen:int, ctype): string {
         var h:string = "";
         if (_headers == nil) {
-            h = _statusLine(_status) + _serverDateLines(_serverName);
+            h = _statusLine(_status) + _defaultLines(_serverName) + _hsts;
         } else {
             h = _statusLine(_status);
             if (!Object.HasKey(_headers, "Server")) { h = h + "Server: " + _serverName + "\r\n"; }
             // RFC 9110 requires Date on any response from a clock-bearing server.
             if (!Object.HasKey(_headers, "Date")) { h = h + _httpDateLine() + "\r\n"; }
+            if (!Object.HasKey(_headers, "X-Content-Type-Options")) { h = h + _NOSNIFF; }
+            if (!Object.HasKey(_headers, "Strict-Transport-Security")) { h = h + _hsts; }
             let hs = _headers;
             foreach (k in _order) { h = h + k + ": " + hs[k] + "\r\n"; }
         }
@@ -1840,10 +1855,13 @@ class HttpResponse
 
         // Large body: the kernel moves it straight from page cache to socket,
         // so the bytes never enter the VM heap and a file bigger than memory
-        // still streams.
+        // still streams. Opened before the head goes, like the read above.
+        let f = Stream.Open(path, "r");
+        if (f == nil) { return this.Error(404, "Not Found"); }
         Stream.WriteAll(_conn, this._headBlock(count, nil));
         _bodyBytes = count;
-        if (count > 0 && !_sendFileAll(_conn, path, start, count)) { _incomplete = true; }
+        if (count > 0 && !_sendFileAll(_conn, f, start, count)) { _incomplete = true; }
+        Stream.Close(f);
         _sent = true;
         return true;
     }
@@ -1854,7 +1872,7 @@ class HttpResponse
         if (_req == nil) return false;
         if (_req.method != "GET" && _req.method != "HEAD") return false;
 
-        let inm = _req.headers[_H_INM];
+        let inm = _req.headers["if-none-match"];
         if (inm != nil) {
             let v = String.Trim(inm);
             if (v == "*") return true;
@@ -1863,9 +1881,9 @@ class HttpResponse
             return String.Contains(v, etag);
         }
 
-        let ims = _req.headers[_H_IMS];
+        let ims = _req.headers["if-modified-since"];
         if (ims != nil) {
-            let t = Time.Parse(String.Trim(ims), "RFC");
+            let t = HttpUtil.ParseDate(ims);
             if (t != nil && modified <= t) return true;
         }
         return false;
@@ -1883,7 +1901,7 @@ class HttpResponse
         // If-Range guards the slice against a changed entity: when the validator
         // no longer matches, the client needs the whole thing, not a fragment of
         // something new.
-        let ifr = _req.headers[_H_IFR];
+        let ifr = _req.headers["if-range"];
         if (ifr != nil && !String.Contains(String.Trim(ifr), etag)) return nil;
 
         let v = String.Trim(h);
@@ -2038,6 +2056,17 @@ fn _splitPath(path:string): array {
 // HttpServer - binds a socket and serves HTTP/1.1 over it.
 // =============================================================================
 
+// The Strict-Transport-Security value the hsts option asks for, or nil: true is a year; an object names maxAge
+// (seconds), includeSubDomains and preload.
+fn _hstsValue(h) {
+    if (h == nil || h == false) { return nil; }
+    let o = (h == true) ? {} : h;
+    var v = "max-age=" + str(Object.TryGet(o, "maxAge", 31536000));
+    if (Object.TryGet(o, "includeSubDomains", false) == true) { v = v + "; includeSubDomains"; }
+    if (Object.TryGet(o, "preload", false) == true) { v = v + "; preload"; }
+    return v;
+}
+
 class HttpServer
 {
     let _port:int              = 8080;
@@ -2079,11 +2108,14 @@ class HttpServer
     let _statics:array         = [];   // { prefix, root, index, cacheControl }
     let _timing:bool           = false;
     let _files                  = nil;   // _FileCache for File() and Static(), nil when off
+    let _tlsProxy:bool          = false; // every client arrives over TLS a proxy terminates
+    let _hstsLine:string        = "";    // "Strict-Transport-Security: <v>\r\n" when clients use TLS, else ""
 
     fn Constructor(opts?) {
         _routes  = [];
         _statics = [];
         let cacheBytes:int = 4194304;
+        var hsts = nil;
         if (opts != nil) {
             _port               = Object.TryGet(opts, "port",               8080);
             _host               = Object.TryGet(opts, "host",               nil);
@@ -2101,9 +2133,13 @@ class HttpServer
             _serverName         = Object.TryGet(opts, "serverName",         "Flaris");
             _tls                = Object.TryGet(opts, "tls",                nil);
             _timing             = Object.TryGet(opts, "timing",             false);
+            _tlsProxy           = Object.TryGet(opts, "tlsProxy",           false);
+            hsts                = _hstsValue(Object.TryGet(opts, "hsts",    nil));
             cacheBytes          = Object.TryGet(opts, "fileCacheBytes",     4194304);
         }
         if (cacheBytes > 0) { _files = new _FileCache(cacheBytes, _COALESCE_MAX); }
+        // A browser honours HSTS only over TLS (RFC 6797 8.1), so it goes out only when clients use it.
+        if (hsts != nil && (_tls != nil || _tlsProxy)) { _hstsLine = "Strict-Transport-Security: " + hsts + "\r\n"; }
     }
 
     // -------------------------------------------------------------------------
@@ -2196,10 +2232,10 @@ class HttpServer
     fn _bind() {
         if (_sock != nil) return true;
         // Fail at bind, not at the first connection: a server that cannot do the
-        // TLS it was configured for must not come up listening in the clear.
-        if (_tls != nil && !Stream.TlsServerAvailable()) {
-            throw(1, "HttpServer: this build cannot terminate TLS "
-                     + "(no server-capable TLS backend for Stream.AcceptTls)");
+        // TLS it was configured for (no backend, or a certificate it cannot load)
+        // must not come up listening and then fail every handshake.
+        if (_tls != nil && !Stream.TlsServerAvailable(_tls)) {
+            throw(1, "HttpServer: cannot serve TLS: " + Stream.TlsLastError());
         }
         let s = Stream.Listen("tcp", _port, _backlog, _host);
         if (s == nil) {
@@ -2284,7 +2320,7 @@ class HttpServer
                         }
                         Stream.Close(conn);
                     } else {
-                        _activeConns = _activeConns + 1;
+                        _activeConns++;
                         Fiber.Run(fn() { self._serveConnection(conn); });
                     }
                 }
@@ -2328,10 +2364,10 @@ class HttpServer
                     try {
                         _settled(_onTlsError(peer, Stream.TlsLastError() ?? "handshake failed"));
                     } catch (_e) {
-                        _hookErrors = _hookErrors + 1;
+                        _hookErrors++;
                     }
                 }
-                _activeConns = _activeConns - 1;
+                _activeConns--;
                 return nil;
             }
             Stream.SetTimeout(c, _readTimeoutMs);
@@ -2351,13 +2387,13 @@ class HttpServer
                 idle = true;
             } else {
                 let handled = this._serveOne(c, peer, served);
-                served = served + 1;
+                served++;
                 if (handled == 2) {
                     // Handed off: the new owner closes it. It also stops
                     // counting against maxConnections, which bounds *HTTP*
                     // connections - a long-lived upgraded socket is the
                     // caller's to budget for.
-                    _activeConns = _activeConns - 1;
+                    _activeConns--;
                     return nil;
                 }
                 if (handled != 1) { alive = false; }
@@ -2367,7 +2403,7 @@ class HttpServer
         // Ended by this server mid-conversation: the peer may still be sending. A closing
         // connection serves no one, so it stops counting first. Not over TLS: a half-close
         // there would cut the socket under the session, before its close_notify.
-        _activeConns = _activeConns - 1;
+        _activeConns--;
         if (!idle && _running && served > 0 && _tls == nil) { _linger(c); }
         Stream.Close(c);
         return nil;
@@ -2382,7 +2418,7 @@ class HttpServer
 
         // A parse failure still gets a well-formed reply, then closes.
         if (!Type.IsInstance(req)) {
-            let res = new HttpResponse(conn, false, false, _serverName);
+            let res = new HttpResponse(conn, false, false, _serverName, _hstsLine);
             if (req.status > 0) { res.Error(req.status, req.message); }
             return 0;
         }
@@ -2392,14 +2428,14 @@ class HttpServer
         // client does not wait on a connection that is going away.
         let keep = _keepAlive && req.keepAlive && _running
                    && (served + 1) < _maxRequestsPerConn;
-        let res  = new HttpResponse(conn, req.method == "HEAD", keep, _serverName, req, _files);
+        let res  = new HttpResponse(conn, req.method == "HEAD", keep, _serverName, _hstsLine, req, _files);
         if (_timing) { res._timeFrom(tStart, Time.Ticks()); }
 
         // Only the access log reads the duration.
         let t0:int = (_onAccess != nil) ? Time.Millis() : 0;
-        _inFlight = _inFlight + 1;
+        _inFlight++;
         this._dispatch(req, res);
-        _inFlight = _inFlight - 1;
+        _inFlight--;
 
         if (_onAccess != nil) {
             // A logging bug must not take the connection fiber - and with it
@@ -2418,7 +2454,7 @@ class HttpServer
                     timing:     res.Timing()
                 }));
             } catch (_e) {
-                _hookErrors = _hookErrors + 1;
+                _hookErrors++;
             }
         }
 
@@ -2458,7 +2494,7 @@ class HttpServer
             let ri:int  = 0;
             while (!matched && ri < len(_routes)) {
                 let r = _routes[ri];
-                ri += 1;
+                ri++;
                 let m = r.method;
                 if ((m == method || (isHead && m == "GET")) && r.Matches(parts, req)) {
                     matched = true;
@@ -2515,7 +2551,7 @@ class HttpServer
                 try {
                     _settled(_onError(req, res, e));
                 } catch (_e2) {
-                    _hookErrors = _hookErrors + 1;
+                    _hookErrors++;
                 }
             }
             if (!res.Sent()) { res.Error(500, "internal server error"); }
@@ -2534,7 +2570,7 @@ class HttpServer
                 if (rel == "") { rel = m.index; }
 
                 // Reject traversal before touching the filesystem.
-                if (String.Contains(rel, _DOTDOT) || String.CharAt(rel, 0) == '/'
+                if (String.Contains(rel, "..") || String.CharAt(rel, 0) == '/'
                     || String.Contains(rel, '\\')) {
                     res.Error(403, "forbidden");
                     return true;
@@ -2590,15 +2626,18 @@ class HttpServer
                     var ei:int = 0;
                     while (ei < len(enc)) {
                         let name:string = enc[ei];
-                        ei += 1;
+                        ei++;
                         if (!String.Contains(ae, name)) { continue; }
                         let ext:string = (name == "br") ? ".br"
                                        : ((name == "zstd") ? ".zst" : ".gz");
                         let sPath:string = fileFull + ext;
                         let sSt = _fileStat(sPath);
                         // Older than the original means stale: serve the real
-                        // file rather than yesterday's bytes.
-                        if (sSt != nil && !sSt.IsDir && sSt.Modified >= st.Modified) {
+                        // file rather than yesterday's bytes. It shares the
+                        // original's checked directory, so only its own name
+                        // can be a symlink.
+                        if (sSt != nil && !sSt.IsDir && (m.followSymlinks || !sSt.IsSymlink)
+                            && sSt.Modified >= st.Modified) {
                             // Content-Type stays that of the real file.
                             res._sendFile(sPath, sSt, HttpStatus.MimeFor(fileFull), name);
                             return true;
@@ -2644,7 +2683,7 @@ class HttpServer
         // Exactly three fields. "GET /a b HTTP/1.1" otherwise parses as a
         // target of "/a" with a version of "b", which is a different request
         // from the one a proxy in front would have seen.
-        let parts = String.Split(line, _SPACE);
+        let parts = String.Split(line, " ");
         if (len(parts) != 3) {
             return { req: nil, status: 400, message: "malformed request line" };
         }
@@ -2660,12 +2699,12 @@ class HttpServer
         let ver:string = parts[2];
         req.version = (ver == "HTTP/1.1") ? ver : String.Trim(ver);
         req.peer    = peer;
-        req.secure  = (_tls != nil);
+        req.secure  = (_tls != nil) || _tlsProxy;
 
         // Split off the query string, then percent-decode the path. Most
         // targets have neither, and one scan says so.
         var target = req.rawPath;
-        if (String.IndexOfAnyFrom(target, _QUERY_OR_ESCAPE, 0) < 0) {
+        if (String.IndexOfAnyFrom(target, "?%+", 0) < 0) {
             req.path = target;
         } else {
             let q = String.IndexOf(target, '?');
@@ -2700,7 +2739,7 @@ class HttpServer
         let hl = Stream.ReadLine(conn);
         while (hl != nil && hl != "") {
             total = total + len(hl) + 2;
-            count = count + 1;
+            count++;
             if (count > _maxHeaders || total > _maxHeaderBytes) {
                 return { req: nil, status: 431, message: "header block too large" };
             }
@@ -2720,10 +2759,10 @@ class HttpServer
             }
 
             let lname:string = String.ToLower(String.Left(hl, ci));
-            let value:string = String.TrimLeft(String.Substr(hl, ci + 1));
+            let value:string = String.Trim(String.Substr(hl, ci + 1));
             hdrs[lname] = value;
             if (lname == "content-length") {
-                let v = _collapseCL(String.TrimRight(value));
+                let v = _collapseCL(value);
                 if (v == nil) {
                     return { req: nil, status: 400, message: "bad Content-Length" };
                 }
@@ -2732,19 +2771,19 @@ class HttpServer
                 if (clCount > 0 && v != clVal) {
                     return { req: nil, status: 400, message: "conflicting Content-Length" };
                 }
-                clCount = clCount + 1;
+                clCount++;
                 clVal   = v;
             } else if (lname == "transfer-encoding") {
                 // Only a lone "chunked" is decoded. Any other coding, a list or
                 // a repeat leaves the body length unknown, and RFC 9112 6.3 then
                 // requires a 400 and a closed connection.
-                if (teSeen || String.ToLower(String.TrimRight(value)) != "chunked") {
+                if (teSeen || String.ToLower(value) != "chunked") {
                     return { req: nil, status: 400, message: "unsupported Transfer-Encoding" };
                 }
                 teSeen = true;
             } else if (lname == "host") {
-                hostCount = hostCount + 1;
-                if (!_isValidHost(String.TrimRight(value))) {
+                hostCount++;
+                if (!_isValidHost(value)) {
                     return { req: nil, status: 400, message: "invalid Host" };
                 }
             }

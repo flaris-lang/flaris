@@ -1,0 +1,204 @@
+// test_mcp.fls
+// Tests for Mcp.fls - the MCP server: server/discover, the per-request _meta rules, tools, resources and
+// prompts, the JSON-RPC errors, and a whole session over the stdio of a child VM.
+
+import { McpServer } from library("libs/Mcp", "1.0");
+
+global passed = 0;
+global failed = 0;
+global _sink  = 0;
+
+fn bench(name: string, f: fn, n: int) {
+    f(); f(); f();
+    let t0: int = Time.Ticks();
+    iter (i from 0 to n) { f(); }
+    let dt: int = Time.Ticks() - t0;
+    let ms: float = Time.TicksToMs(dt);
+    let us: float = Time.TicksToUs(dt) / float(n);
+    Console.WriteLine(
+        String.PadRight(name, 48),
+        String.PadLeft(String.FormatArray("{0:.2f}", [ms]),   9), " ms  ",
+        String.PadLeft(String.FormatArray("{0:.4f}", [us]),  11), " µs/call"
+    );
+}
+
+fn benchSep() { Console.WriteLine(String.Repeat("-", 74)); }
+
+fn assert(name: string, cond: bool) {
+    if (cond) {
+        Console.WriteLine("[PASS] " + name);
+        passed++;
+    } else {
+        Console.WriteLine("[FAIL] " + name);
+        failed++;
+    }
+}
+
+const VERSION = "2026-07-28";
+
+// A request line as a 2026-07-28 client sends it: the version and the client's capabilities in params._meta.
+fn req(id, method: string, params) {
+    let p = params ?? {};
+    let meta = {};
+    meta["io.modelcontextprotocol/protocolVersion"] = VERSION;
+    meta["io.modelcontextprotocol/clientCapabilities"] = {};
+    p._meta = meta;
+    return Json.Stringify({ jsonrpc: "2.0", id: id, method: method, params: p });
+}
+
+fn call(s, id, method: string, params) {
+    return Json.Parse(s.Handle(req(id, method, params)));
+}
+
+fn text(r) {
+    return r.result.content[0].text;
+}
+
+fn async slowLength(args) {
+    Fiber.Sleep(1);
+    return len(args.s);
+}
+
+fn demo() {
+    let s = new McpServer("demo", "0.1");
+    s.Instructions("Use echo to repeat text.");
+    s.AddTool("echo", "Repeats text", { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+        fn(a) { return "you said " + a.text; });
+    s.AddTool("stats", "Counts", { type: "object" }, fn(_a) { return { words: 2, chars: 9 }; });
+    s.AddTool("fail", "Always fails", { type: "object" }, fn(_a) {
+        throw new Exception(Exception.InvalidArguments, "the city is unknown");
+    });
+    s.AddTool("length", "Async length", { type: "object" }, slowLength);
+    s.AddResource("file:///notes.txt", "notes", "text/plain", "The notes", fn(_uri) { return "line one\nline two"; });
+    s.AddResource("file:///gone.txt", "gone", "text/plain", "Deleted", fn(_uri) { return nil; });
+    s.AddPrompt("review", "Review code", [{ name: "code", description: "The code", required: true }],
+        fn(a) { return "Please review:\n" + a.code; });
+    s.AddPrompt("chat", "Two turns", [], fn(_a) {
+        return [{ role: "user", content: "hi" }, { role: "assistant", content: "hello" }];
+    });
+    return s;
+}
+
+fn Main() {
+    let s = demo();
+
+    // ============================================================
+    //  server/discover and the _meta rules
+    // ============================================================
+
+    let d = call(s, 1, "server/discover", nil);
+    assert("discover: the supported version", d.result.supportedVersions[0] == VERSION && len(d.result.supportedVersions) == 1);
+    assert("discover: tools, resources and prompts", d.result.capabilities.tools != nil &&
+        d.result.capabilities.resources != nil && d.result.capabilities.prompts != nil);
+    assert("discover: server info, instructions, complete, cacheable",
+        d.result._meta["io.modelcontextprotocol/serverInfo"].name == "demo" && d.result.instructions == "Use echo to repeat text." &&
+        d.result.resultType == "complete" && d.result.ttlMs > 0 && d.result.cacheScope == "public");
+    let bare = Json.Parse(s.Handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"));
+    assert("a request without _meta is invalid params", bare.error.code == -32602 && bare.id == 2);
+    let old = Json.Parse(s.Handle("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{\"_meta\":{" +
+        "\"io.modelcontextprotocol/protocolVersion\":\"2025-11-25\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"));
+    assert("another version is refused with the supported ones", old.error.code == -32022 &&
+        old.error.data.supported[0] == VERSION && old.error.data.requested == "2025-11-25");
+    let init = Json.Parse(s.Handle("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}"));
+    assert("a legacy initialize is refused with the supported versions", init.error.code == -32022 &&
+        init.error.data.supported[0] == VERSION && init.error.data.requested == "2025-06-18");
+    assert("a notification gets no answer", s.Handle("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{}}") == nil);
+    assert("not JSON is a parse error with a null id", Json.Parse(s.Handle("{oops")).error.code == -32700);
+    assert("JSON that is not a request is invalid", Json.Parse(s.Handle("[1,2]")).error.code == -32600);
+    assert("an unknown method", call(s, 5, "sampling/createMessage", nil).error.code == -32601);
+
+    // ============================================================
+    //  Tools
+    // ============================================================
+
+    let tl = call(s, 10, "tools/list", nil).result;
+    assert("tools/list: every tool with its schema, cacheable", len(tl.tools) == 4 && tl.tools[0].name == "echo" &&
+        tl.tools[0].inputSchema.required[0] == "text" && tl.ttlMs > 0 && tl.resultType == "complete");
+    let r = call(s, 11, "tools/call", { name: "echo", arguments: { text: "a\nb" } });
+    assert("tools/call: a string is one text block", text(r) == "you said a\nb" && r.result.isError == false);
+    assert("a response is one line, newlines escaped", !String.Contains(s.Handle(req(12, "tools/call", { name: "echo", arguments: { text: "a\nb" } })), "\n"));
+    r = call(s, 13, "tools/call", { name: "stats", arguments: {} });
+    assert("tools/call: a value is structuredContent and its JSON as text", r.result.structuredContent.words == 2 &&
+        Json.Parse(text(r)).chars == 9);
+    r = call(s, 14, "tools/call", { name: "fail", arguments: {} });
+    assert("tools/call: an exception is an isError result with its message", r.result.isError == true &&
+        String.Contains(text(r), "the city is unknown"));
+    r = call(s, 15, "tools/call", { name: "length", arguments: { s: "four" } });
+    assert("tools/call: an async handler is awaited", r.result.structuredContent == 4);
+    r = call(s, 16, "tools/call", { name: "nope", arguments: {} });
+    assert("tools/call: an unknown tool is invalid params", r.error.code == -32602 && String.Contains(r.error.message, "nope"));
+
+    // ============================================================
+    //  Resources and prompts
+    // ============================================================
+
+    let rl = call(s, 20, "resources/list", nil).result;
+    assert("resources/list: uri, name, mimeType", len(rl.resources) == 2 && rl.resources[0].uri == "file:///notes.txt" &&
+        rl.resources[0].mimeType == "text/plain");
+    let rr = call(s, 21, "resources/read", { uri: "file:///notes.txt" }).result;
+    assert("resources/read: the text, uri and mimeType", rr.contents[0].text == "line one\nline two" &&
+        rr.contents[0].uri == "file:///notes.txt" && rr.contents[0].mimeType == "text/plain" && rr.cacheScope != nil);
+    r = call(s, 22, "resources/read", { uri: "file:///none.txt" });
+    assert("resources/read: an unknown uri is not found", r.error.code == -32602 && r.error.data.uri == "file:///none.txt");
+    assert("resources/read: a handler's nil is not found", call(s, 23, "resources/read", { uri: "file:///gone.txt" }).error.code == -32602);
+    assert("resources/templates/list: none", len(call(s, 24, "resources/templates/list", nil).result.resourceTemplates) == 0);
+    let pl = call(s, 30, "prompts/list", nil).result;
+    assert("prompts/list: names and arguments", len(pl.prompts) == 2 && pl.prompts[0].arguments[0].name == "code" &&
+        pl.prompts[0].arguments[0].required == true);
+    let pg = call(s, 31, "prompts/get", { name: "review", arguments: { code: "x = 1" } }).result;
+    assert("prompts/get: a string is one user message", len(pg.messages) == 1 && pg.messages[0].role == "user" &&
+        pg.messages[0].content.text == "Please review:\nx = 1" && pg.description == "Review code");
+    pg = call(s, 32, "prompts/get", { name: "chat" }).result;
+    assert("prompts/get: an array keeps each role", len(pg.messages) == 2 && pg.messages[1].role == "assistant" &&
+        pg.messages[1].content.text == "hello");
+    r = call(s, 33, "prompts/get", { name: "review", arguments: {} });
+    assert("prompts/get: a missing required argument", r.error.code == -32602 && String.Contains(r.error.message, "code"));
+    assert("prompts/get: an unknown prompt", call(s, 34, "prompts/get", { name: "nope" }).error.code == -32602);
+    let bareServer = new McpServer("bare", "1");
+    assert("a server declares only what it has", Json.Stringify(call(bareServer, 35, "server/discover", nil).result.capabilities) == "{}");
+
+    // ============================================================
+    //  A session over stdio
+    // ============================================================
+
+    let dir = Directory.CreateTemp("flaris_mcp");
+    let prog = Path.Combine(dir, "server.fls");
+    File.WriteText(prog, "import { McpServer } from library(\"Mcp\", \"1.0\");\n\nfn Main() {\n" +
+        "    let s = new McpServer(\"stdio\", \"1.0\");\n" +
+        "    s.AddTool(\"add\", \"Adds\", { type: \"object\" }, fn(a) { return \"\" + (a.x + a.y); });\n" +
+        "    s.Serve();\n    return 0;\n}\n");
+    let vm = Os.GetEnv("FLARISVM") ?? "flarisvm";
+    let input = req(1, "server/discover", nil) + "\n\n" + req(2, "tools/call", { name: "add", arguments: { x: 2, y: 40 } }) + "\n";
+    let run = Os.RunEx(vm, ["--libs=" + Path.GetFullPath("libs"), prog], { Stdin: input, Timeout: 10000 });
+    let lines = run == nil ? [] : String.Split(String.Trim(run.Stdout), "\n");
+    assert("stdio: one response line per request, the blank line skipped", len(lines) == 2);
+    assert("stdio: discover, then the tool's answer", len(lines) == 2 && Json.Parse(lines[0]).result.supportedVersions[0] == VERSION &&
+        Json.Parse(lines[1]).result.content[0].text == "42");
+    assert("stdio: the server ends when stdin closes", run != nil && run.Exit == 0 && run.TimedOut != true);
+    Directory.DeleteAll(dir);
+
+    // ============================================================
+    //  Summary
+    // ============================================================
+
+    Console.WriteLine("");
+    Console.WriteLine("Results: " + str(passed) + " passed, " + str(failed) + " failed.");
+    if (failed > 0) {
+        Console.Error("Some MCP tests FAILED.");
+        return 1;
+    }
+    Console.Ok("All MCP tests passed!");
+
+    let bCall = req(1, "tools/call", { name: "echo", arguments: { text: "hello" } });
+    let bList = req(2, "tools/list", nil);
+    let bDisc = req(3, "server/discover", nil);
+    Console.WriteLine("\n\n=== MCP Benchmarks ===");
+    Console.WriteLine(String.PadRight("benchmark", 48), String.PadLeft("total", 9), "      ", String.PadLeft("µs/call", 11));
+    benchSep();
+    bench("Handle  tools/call (string result)", fn() { _sink = _sink + len(s.Handle(bCall)); }, 2000);
+    bench("Handle  tools/list (4 tools)", fn() { _sink = _sink + len(s.Handle(bList)); }, 2000);
+    bench("Handle  server/discover", fn() { _sink = _sink + len(s.Handle(bDisc)); }, 2000);
+    benchSep();
+    Console.WriteLine("_sink=" + str(_sink));
+    return 0;
+}
