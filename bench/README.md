@@ -64,6 +64,7 @@ Runtimes are discovered on `PATH` and can each be overridden:
 | `SWIFTC` | `swiftc` |
 | `JAVAC`, `JAVA` | brew openjdk, then `javac`, `java` |
 | `PYTHON` | the newest `python3.N`, then `python3`, `python` |
+| `PYPY` | `pypy3`, `pypy` |
 | `LUA` | `lua`, `lua5.4`, `lua5.3` |
 | `LUAJIT` | `luajit` |
 | `LUAU` | `luau` |
@@ -174,105 +175,120 @@ If no external `time(1)` is available the memory columns are simply omitted.
 ## Where Flaris lands
 
 Numbers below are from
-[results/2026-11-15-apple-m5-arm64.md](results/2026-11-15-apple-m5-arm64.md)
-(VM 1.1.0.0, Apple M5, CPython 3.14). The exact figures move between runs; the
+[results/2026-12-18-apple-m5-arm64.md](results/2026-12-18-apple-m5-arm64.md)
+(VM 1.3.0.0, Apple M5, CPython 3.15). The exact figures move between runs; the
 shape does not.
 
 **On integer kernels there are two very different answers.** With the JIT
-enabled Flaris averages 1.7× C across the three kernels, which puts it in the
-native-compiled tier: behind Go (1.4×), ahead of Swift and Nim (1.9×), Bun
-(2.2×) and LuaJIT (3.7×). The plain bytecode VM averages 8.2× C, ahead of Lua
-(13.1×), PHP (14.9×), Luau (16.1×), QuickJS (22.9×) and CPython (34.5×). The
-honest summary is that Flaris's interpreter leads the interpreters, its JIT
-reaches the compiled tier on code shaped like this, and you should know which
-one you are running.
+enabled Flaris averages 2.3× C across the three kernels, at the edge of the
+native-compiled tier: level with Bun (2.2×), behind Nim (2.0×) and Swift
+(1.9×), ahead of PyPy (3.3×), LuaJIT (4.5×) and Node/V8 (5.8×). The plain
+bytecode VM averages 8.3× C, level with PHP's tracing JIT (8.1×) and ahead of
+every interpreter in the table - Lua (14.8×), PHP (16.9×), Luau (18.4×),
+QuickJS (27.0×), CPython (39.9×), Ruby (41.7×) and the embeddable VMs - and of
+Luau's code generator (18.8×) and Ruby's YJIT (25.2×) as well. The honest
+summary is that Flaris's interpreter leads the interpreters, its JIT gets close
+to the compiled tier on code shaped like this, and you should know which one
+you are running.
 
 Three rows deserve care. **C# and Java are the closest architectural comparison
 in the table** - statically typed managed runtimes whose method JITs are
 expected to reach native speed, which is exactly what Flaris is attempting -
-and at 1.3× and 1.2× they beat Go (1.4×). That is the bar for this design, and
-Flaris's JIT is not at it yet. **Node/V8's 5.4× average is misleading on its
-own**: it is dominated by collatz, where JavaScript's doubles cost it 12×,
-while on fib and sieve V8 lands close to Flaris JIT (179 / 21 ms against
-124 / 22 ms). Bun runs the same sources on JavaScriptCore at 2.2×.
+and at 1.5× and 1.4× they are level with Go (1.5×). That is the bar for this
+design, and Flaris's JIT is not at it yet: fib is where it falls furthest
+short, at 3.6× C against 0.9-1.4× for those three. **Node/V8's 5.8× average is
+misleading on its own**: it is dominated by collatz, where JavaScript's doubles
+cost it 12×, while on fib and sieve V8 lands close to Flaris JIT (176 / 22 ms
+against 210 / 20 ms). Bun runs the same sources on JavaScriptCore at 2.2×.
 
 Read those ×C ratios loosely. They divide by a C baseline measured in the same
 run, and C's own numbers move a few percent between runs, which moves every
 ratio with them. The absolute millisecond columns are the stable figures.
 
 **On builtin-heavy work Flaris moves up a tier**, because that work happens in
-C rather than in the dispatch loop. Parsing 18 MB of JSON (212 ms) it is behind
-Bun, Node/V8 and Zig and ahead of Go's `encoding/json`, CPython, QuickJS, Nim's
-`std/json` and Swift's `Codable`. The naive `s += piece` loop runs linearly
-rather than quadratically, so it lands ahead of Node, Swift and Bun and behind
-only the four languages that use a dedicated builder (Zig, Java, Go and Nim).
-Scanning 9.8 MB for dates it is third (180 ms), behind the two JavaScript
-engines, whose patterns are JIT-compiled to native code, and ahead of Java,
-CPython, QuickJS, Nim, Go and Swift.
+C rather than in the dispatch loop, and its two lanes are level there. Parsing
+18 MB of JSON (195 ms) it is behind Bun, Node/V8 and Zig and ahead of PyPy,
+Go's `encoding/json`, CPython, QuickJS, Nim's `std/json` and Swift's `Codable`.
+The naive `s += piece` loop runs linearly rather than quadratically, so it
+lands ahead of Node, Swift and Bun and behind only the four languages that use
+a dedicated builder (Zig, Java, Go and Nim). Scanning 9.8 MB for dates it is
+third (173 ms), behind the two JavaScript engines, whose patterns are
+JIT-compiled to native code, and ahead of Java, PyPy, CPython, QuickJS, Nim, Go
+and Swift.
 
 **File I/O puts it in the middle of the field.** Reading 2 million lines takes
-72-74 ms: behind Go, Rust, C#, Node, C and PHP's JIT, ahead of Ruby, Nim,
-CPython and both Luas. Reading a whole 53 MB file is a tie across the field at
-about 5 ms. Writing a million formatted lines (74 ms) it is behind Rust and C#
-and level with Go and C.
+76 ms: behind Go, Rust, C#, Node, C, both PHP lanes and PyPy, ahead of Ruby,
+Nim, CPython and both Luas. Reading a whole 53 MB file is a tie across the
+field at about 5 ms. Writing a million formatted lines (70-72 ms) it is behind
+Rust, C# and PyPy and level with Go, C and Nim.
 
-**The scenarios are where Flaris is weakest, and its JIT does not help there.**
-Across the six program-shaped scenarios the JIT and interpreter lanes are within
-noise of each other: the JIT that reaches 1.7× C on the kernels covers very
-little of code shaped like this today. Against the other scripting runtimes it
-holds up; against the two JavaScript JITs it does not:
+**The scenarios are where the two lanes part.** The JIT is clearly faster on
+the three scenarios that loop over user code - allocation, matrix indexing and
+method calls - and level with the interpreter on the other three, whose time
+goes in the map, the string library and the sort that calls back into the
+comparator. Against the other scripting runtimes Flaris holds up; against the
+JavaScript engines and PyPy it does not always:
 
-- **Allocation churn is the weakest point.** Building and discarding 14.6 M
-  tree nodes takes Flaris 826 ms, level with QuickJS and ahead only of Lua
-  (1.3 s) and Rhai: CPython needs 0.69 s, Luau 0.62 s, LuaJIT 0.32 s and V8
-  0.09 s. The time goes on creating and reclaiming each small object, which the
-  JIT does not touch.
-- **String routines and a sort through a comparator lead the scripting
-  field**: 25 ms and 109 ms, against Luau's 81 and 230 and Lua's 113 and 280.
-  Only V8 and Bun are faster at the string routines, and only Bun at the sort.
-- **Chained indexing** (`b[k][j]` in a matrix multiply) takes 47 ms, ahead of
-  Lua (71) and Luau (70), behind Luau's code generator (34), the JavaScript
-  engines (15) and LuaJIT (9).
+- **Allocation churn is still the weakest point.** Building and discarding
+  14.6 M tree nodes takes Flaris JIT 297 ms, level with LuaJIT (312) and ahead
+  of Luau, CPython, QuickJS and Lua, but 3-4× behind PyPy (79) and the
+  JavaScript engines (93). The interpreter needs 509 ms, level with Luau's code
+  generator (501). The time goes on creating and reclaiming each small object.
+- **Chained indexing** (`b[k][j]` in a matrix multiply) takes the JIT 11 ms,
+  second only to LuaJIT (8) and ahead of Bun and V8 (14) and PyPy (17). The
+  interpreter's 46 ms is ahead of Lua (69) and Luau (68).
+- **Method calls** take the JIT 9 ms, behind only Bun and PyPy (5) and ahead of
+  V8 (22) and LuaJIT (30). The interpreter's 77 ms is ahead of Luau's code
+  generator (111), Lua and Luau (about 200).
+- **The sort through a comparator ties for first** with Bun at 103 ms, ahead
+  of V8 (138), QuickJS and the four Lua lanes (216-278), CPython (385) and PyPy
+  (1178). **String routines** (21-22 ms) are behind Bun, V8 and PyPy (7-12) and
+  ahead of everything else, CPython (39) included.
 
-Elsewhere Flaris is level with Lua and Luau on map lookups (16 ms against 14
-and 16) and ahead of both on method calls (103 ms against 201 and 202), behind
-LuaJIT and the JavaScript engines.
+Map lookups (16 ms) are level with Lua, Luau and Bun (14-16), behind LuaJIT (3)
+and ahead of V8 and PyPy (24-25).
 
-**The standard benchmarks give the least flattering picture, which is why
-they are there.** nbody is Flaris's worst result against the field: 334 ms,
-behind Lua (211 ms), QuickJS (290) and Luau (127), and 30× behind LuaJIT and
-Bun (11). Its step function works on the float fields of an array of objects,
-which the JIT does not compile, so the JIT lane is no faster. Where the JIT does
-compile the hot loop it reaches the top tier: fannkuch-redux takes 192 ms, ahead
-of LuaJIT (202) and behind only Bun and V8, and spectral-norm 24 ms, level with
-V8 and Bun and behind only LuaJIT (16). richards, the object-and-method-call
-benchmark, lands at 443 ms - level with Luau's code generator, ahead of Lua,
-Luau's interpreter, QuickJS and CPython, behind LuaJIT and the JavaScript
-engines. k-nucleotide, where most runtimes spend their time in map code written
-in C, puts Flaris at 558 ms, ahead of Lua (599), Node (635), CPython and
-QuickJS, behind Luau and LuaJIT.
+**The standard benchmarks are the ones nobody chose to suit Flaris**, and they
+split the same way: where the JIT compiles the hot loop it reaches the top
+tier, and where the time goes in objects and maps it does not. spectral-norm
+takes the JIT 23 ms, behind only LuaJIT (15) and level with V8 and Bun (24 and
+26). nbody, float arithmetic on the fields of five objects, takes 25 ms, behind
+Bun, V8 and LuaJIT (10 each) and ahead of Luau's code generator (39) and PyPy
+(74); without the JIT it needs 213 ms, level with Lua (216). fannkuch-redux
+takes 199 ms, level with LuaJIT (200) and behind Bun (118) and V8 (145).
+richards, the object-and-method-call benchmark, is the JIT's weakest standard
+result: 160 ms, behind Bun (28), V8 (30), PyPy (70) and LuaJIT (135), ahead of
+Luau's code generator (445), Luau, Lua, QuickJS and CPython - all five of which
+the interpreter (294 ms) is also ahead of. k-nucleotide, where most runtimes
+spend their time in map code written in C, puts both lanes at 537 ms, ahead of
+Lua (598), Node (643), CPython and QuickJS, behind LuaJIT, Bun, Luau and PyPy.
 
 **Against CPython specifically**, since it is the most common point of
-comparison: Flaris's interpreter is 3.7-4.7× ahead on the kernels, 1.7-2.5×
-on the builtins, 2.0-2.6× on reading and writing lines, 1.6-16× on five of the
-six scenarios and 1.3-4.5× on all five standard benchmarks. It ties on reading
-a whole file, and CPython is 1.2× ahead on allocation churn.
+comparison: Flaris's interpreter is 4.4-5.2× ahead on the kernels, 1.9-4.0× on
+the builtins, 2.1-2.6× on reading and writing lines, 1.4-16× on all six
+scenarios and 1.5-4.6× on all five standard benchmarks, and it ties on reading
+a whole file. PyPy, which runs the same Python sources on a tracing JIT, is the
+closer contest for Flaris JIT: PyPy wins on allocation churn, method calls,
+string routines, richards, k-nucleotide and writing lines; Flaris JIT wins on
+the kernels, the three builtins, matmul, map lookups, the sort, nbody,
+spectral-norm and fannkuch-redux.
 
 **Memory splits the same way, but along a different seam.** Where the workload
 is buffers or strings, Flaris sits far below the other managed runtimes: 16 MB
 for the 10 M-element sieve against Lua's 239 MB, and 20 MB for the string build
 against Node's 144 MB and Lua's 99 MB. The AOT-compiled lanes are lower still
-on the sieve, at 11-15 MB. On the JSON benchmark, which materialises 300k
-records as live objects, it peaks at 116 MB - behind Zig (38 MB), Go (105 MB)
-and Swift (107 MB), ahead of QuickJS (165 MB), Node (181 MB), Bun (200 MB),
-CPython (222 MB) and Nim (337 MB).
+on the sieve, at 11-14 MB. On the JSON benchmark, which materialises 300k
+records as live objects, it peaks at 115 MB - behind Zig (38 MB), Go (105 MB)
+and Swift (107 MB), ahead of QuickJS (165 MB), Node (179 MB), Bun (200 MB),
+CPython (222 MB), PyPy (306 MB) and Nim (337 MB).
 
-Baseline footprint is about 6.5 MB, above Lua (1.9 MB), QuickJS (2.3 MB) and
-Luau (3.3 MB) and below CPython (13.0 MB). That figure is mostly the
-pre-allocated SLAB pools, so it is a fixed floor rather than something that
-grows with the program. The JIT-backed managed runtimes start several times
-higher - Bun at 23.6 MB, Java at 39.4 MB, C# at 40.1 MB and Node at 42.0 MB on
-the same kernel - while Flaris's JIT tier runs in 6.7 MB.
+Baseline footprint is about 6.4 MB, above Lua (1.9 MB), QuickJS (2.3 MB), Luau
+(3.3 MB) and the other embeddable VMs (2.0-4.2 MB), and below CPython
+(13.0 MB). That figure is mostly the pre-allocated SLAB pools, so it is a fixed
+floor rather than something that grows with the program. The JIT-backed
+managed runtimes start several times higher - Bun at 23.6 MB, Java at 39.4 MB,
+C# at 40.1 MB, Node at 42.0 MB and PyPy at 45.0 MB on the same kernel - while
+Flaris's JIT tier runs in 6.6 MB.
 
 ## Reading these honestly
 
