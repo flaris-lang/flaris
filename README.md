@@ -1,6 +1,6 @@
 # Flaris standard libraries
 
-The standard libraries, examples, documentation and benchmarks for
+The standard libraries, developer tools, examples, documentation and benchmarks for
 **[Flaris](https://www.flaris-lang.org)** — an embeddable, fiber-based async
 scripting language that compiles to portable bytecode and runs on a compact C11 VM.
 
@@ -76,7 +76,7 @@ flarisvm ./tests/test_sqlite.fls --unsafe
 
 ## The libraries
 
-83 libraries, all pure Flaris unless noted:
+84 libraries, all pure Flaris unless noted:
 
 **Data & formats** — `CSV`, `XML`, `BinaryIO`, `BitConverter`, `Config`,
 `Template`, `Lexer`, `Protobuf` (proto3 wire codec and `.proto` reader), `Cbor`
@@ -137,7 +137,9 @@ and S-record firmware images, read and write)
 and progressive JPEG decoder, pixel-exact with libjpeg-turbo)
 
 **AI** — `AI` (Ollama client), `ML` (train and run neural networks; k-means, PCA,
-k-nearest neighbours), `Onnx` (run models trained in PyTorch or Keras)
+k-nearest neighbours), `Onnx` (run models trained in PyTorch or Keras), `Mcp`
+(Model Context Protocol server over stdio: expose tools, resources and prompts
+to an LLM client)
 
 Only `SQLite`, `Postgres` and `Redis` require `--unsafe`, because they bind
 their C client libraries through FFI. Every other library, `BinaryIO`,
@@ -176,29 +178,33 @@ SQLite project (GitHub mirror or sqlite.org amalgamation release) in
 there; every language other than Flaris itself is optional and simply omitted if
 it is not installed.
 
-Flaris runs every function in its bytecode interpreter. On integer kernels
-(fib, sieve, collatz), averaged against C on an Apple M5, VM 1.1.0.0
-([2026-11-15 snapshot](bench/results/2026-11-15-apple-m5-arm64.md)):
+Flaris starts every function in its bytecode interpreter and, on ARM64 and
+x86-64, compiles the ones that run hot to native code. The JIT is on by default;
+`--jit-disable` keeps everything in the interpreter. On integer kernels (fib,
+sieve, collatz), averaged against C on an Apple M5, VM 1.3.0.0
+([2026-12-18 snapshot](bench/results/2026-12-18-apple-m5-arm64.md), a subset
+of its runtimes):
 
 | Runtime | avg ×C |
 | ------- | -----: |
 | C (clang -O2) | 1.0x |
-| Rust (rustc -O) | 1.0x |
-| Zig (ReleaseFast) | 1.0x |
-| Java (HotSpot) | 1.2x |
-| C# (.NET, RyuJIT) | 1.3x |
-| Go | 1.4x |
+| Zig (ReleaseFast) | 1.1x |
+| Rust (rustc -O) | 1.1x |
+| Java (HotSpot) | 1.4x |
+| C# (.NET, RyuJIT) | 1.5x |
+| Go | 1.5x |
 | Swift (swiftc -O) | 1.9x |
-| Nim | 1.9x |
+| Nim | 2.0x |
 | Bun (JavaScriptCore) | 2.2x |
-| LuaJIT | 3.7x |
-| Node/V8 | 5.4x |
-| **Flaris** (bytecode VM) | **8.2x** |
-| Lua | 13.1x |
-| Luau | 16.1x |
-| QuickJS | 22.9x |
-| Python 3 | 34.5x |
-| Rhai | 279.3x |
+| **Flaris** (JIT, the default) | **2.3x** |
+| LuaJIT | 4.5x |
+| Node/V8 | 5.8x |
+| **Flaris** (interpreter, `--jit-disable`) | **8.3x** |
+| Lua | 14.8x |
+| Luau | 18.4x |
+| QuickJS | 27.0x |
+| Python 3 | 39.9x |
+| Rhai | 316.7x |
 
 Node/V8's average is dragged down almost entirely by collatz, where
 JavaScript's doubles cost it 12×. Rust, C and C# take part in the integer
@@ -212,8 +218,8 @@ ahead of Go, CPython, QuickJS, Nim and Swift; scanning 9.8 MB for dates with a
 regex it is third, behind the two JavaScript engines and ahead of Java, CPython,
 QuickJS, Nim, Go and Swift. Peak memory is measured too: 20 MB for the string
 build against Node's 144 MB, 16 MB for the 10 M-element sieve against Lua's
-239 MB, and 116 MB parsing that JSON document, against Go's 105 MB and Node's
-181 MB.
+239 MB, and 115 MB parsing that JSON document, against Go's 105 MB and Node's
+179 MB.
 
 Full numbers, methodology and the caveats that matter are in
 [bench/README.md](bench/README.md), with dated snapshots in
@@ -226,6 +232,25 @@ Full numbers, methodology and the caveats that matter are in
 - [Reference](doc/reference.md) — CLI flags, type system, builtins, stdlib API,
   VM limits
 - [FFI guide](doc/ffi.md) — calling C, writing native plugins
+- [Embedding guide](doc/embedding.md) — linking `libflaris` into a C
+  application as its scripting layer
+- [Bytecode specification](doc/bytecode.md) — the `.flx` container and the
+  instruction set
+
+`examples/` holds numbered example programs, from hello-world through fibers,
+FFI and an OpenAPI server to an ONNX predictive-maintenance model.
+
+## Tools
+
+The developer tools are Flaris programs too, in `tools/`:
+
+- `flarisfmt.fls` — the canonical formatter (`--write` in place, `--check` as a
+  CI gate)
+- `flarisdbg.fls` — the `(fdb)` console debugger, a client of the VM's Debug
+  Adapter Protocol
+- `flarisls.fls` — a language server (LSP over stdio) for any editor
+- `flarislibs.fls` — builds the package index and library pages from each
+  library's header comment
 
 ## Contributing
 

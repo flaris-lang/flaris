@@ -4,7 +4,7 @@ New features and fixed bugs in the libraries of this repository, newest release
 first. The language and the VM have their own
 [changelog](https://flaris-lang.org/changelog.md).
 
-## 1.3.0.0 - unreleased
+## 1.3.0.0 - 2026-12-18
 
 ### Added
 
