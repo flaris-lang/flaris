@@ -187,6 +187,26 @@ fn test_stream_post_header_injection() {
     Stream.Close(l);
 }
 
+// A content type or method that would add a header or bend the request line
+// is refused before connecting.
+fn test_request_injection() {
+    Console.WriteLine("-- request line and Content-Type injection");
+    let l = Stream.Listen("tcp", 0, 16, "127.0.0.1");
+    let a: string = Stream.LocalAddr(l);
+    let url = "http://127.0.0.1:" + String.Substr(a, String.LastIndexOf(a, ":") + 1) + "/x";
+    let cases = [["POST", "text/plain\r\nX-Injected: 1", "a content type with CRLF"],
+                 ["POST", "text/plain\nX-Injected: 1", "a content type with LF"],
+                 ["GET /x HTTP/1.1\r\nX-Injected: 1\r\nX:", nil, "a method with CRLF"],
+                 ["GET /admin", nil, "a method with a space"]];
+    foreach (c in cases) {
+        checkEq(Http.Request(c[0], url, "x", c[1], nil, { timeoutMs: 300, keepAlive: false }), nil, c[2] + " is refused");
+        let s = Stream.Accept(l);
+        check(s == nil, "... before connecting");
+        if (s != nil) { Stream.Close(s); }
+    }
+    Stream.Close(l);
+}
+
 // ============================================================
 // Http.Retry
 // ============================================================
@@ -487,6 +507,18 @@ fn async test_pool_framing() {
     checkEq(await getBody("/len"), "hello", "still in step after every framing");
     checkEq(peerAccepted - before, 1, "one connection carried all of them");
     checkEq(Http.PoolStats().idle, 1, "and waits idle in the pool");
+
+    // A chunk size of 16 or more hex digits would wrap the int to 0 or a small size.
+    route("/hex15", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n00000000000000a\r\n0123456789\r\n0\r\n\r\n");
+    route("/hexwrap0", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\nabcdefghij");
+    peerDrop["/hexwrap0"] = true;
+    route("/hexwrap5", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000005\r\nabcde\r\n0\r\n\r\n");
+    peerDrop["/hexwrap5"] = true;
+    checkEq(await getBody("/hex15"), "0123456789", "a chunk size of 15 hex digits");
+    checkEq(await getBody("/hexwrap0"), nil, "a chunk size that wraps to 0 is malformed, not an empty body");
+    checkEq(await getBody("/hexwrap5"), nil, "a chunk size that wraps to 5 is malformed");
+    let hs = await Http.OpenAsync("GET", peerBase + "/hexwrap5");
+    check(hs.Chunk() == nil && hs.Error() == "malformed", "... also on a stream");
     return 0;
 }
 
@@ -953,6 +985,38 @@ fn async test_size_cap() {
     route("/someheaders", "HTTP/1.1 200 OK\r\n" + String.Repeat("X-A: b\r\n", 900) + "Content-Length: 2\r\n\r\nok");
     let some = await Http.RequestAsync("GET", peerBase + "/someheaders");
     check(some != nil && some.status == 200, "900 header lines are fine");
+
+    let half = String.Repeat("a", 600000);
+    route("/bighead", "HTTP/1.1 200 OK\r\nX-A: " + half + "\r\nX-B: " + half + "\r\nContent-Length: 2\r\n\r\nok");
+    check(await Http.RequestAsync("GET", peerBase + "/bighead") == nil, "a head of over 1 MiB fails");
+    route("/fullhead", "HTTP/1.1 200 OK\r\nX-A: " + String.Repeat("a", 1000000) + "\r\nContent-Length: 2\r\n\r\nok");
+    let full = await Http.RequestAsync("GET", peerBase + "/fullhead");
+    check(full != nil && len(full.headers["x-a"]) == 1000000, "a head just under 1 MiB is fine");
+    route("/folded", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-F: a\r\n  b \r\n \r\n\tc\r\nX-G: d\r\n e\r\n\r\nok");
+    let fo = await Http.RequestAsync("GET", peerBase + "/folded");
+    checkEq(fo.headers["x-f"], "a b c", "obs-fold lines join the value, one space each");
+    checkEq(fo.headers["x-g"], "d e", "... also on the last header");
+
+    // Line and Event hold one line or event; without maxBodyBytes it may not pass 64 MiB.
+    peerHandlers["/longline"] = endlessLine;
+    peerDrop["/longline"] = true;
+    let ls = await Http.OpenAsync("GET", peerBase + "/longline");
+    let line = ls.Line();
+    check(line == nil, "Line: a line past 64 MiB is not handed out (got " + str(line == nil ? 0 : len(line)) + " bytes)");
+    checkEq(ls.Error(), "too large", "... the stream fails \"too large\"");
+    let es = await Http.OpenAsync("GET", peerBase + "/longline");
+    check(es.Event() == nil, "Event: an event past 64 MiB is not handed out");
+    checkEq(es.Error(), "too large", "... the stream fails \"too large\"");
+    return 0;
+}
+
+// "data: " and then just over 64 MiB of "z" with no line end, until the client hangs up.
+fn endlessLine(c) {
+    Fiber.Await(Stream.WriteAsync(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: "));
+    let piece = String.Repeat("z", 65536);
+    iter (i from 0 to 1025) {
+        if (Fiber.Await(Stream.WriteAsync(c, piece)) == nil) { break; }
+    }
     return 0;
 }
 
@@ -963,6 +1027,7 @@ fn async Main() {
     test_cookiejar();
     test_multipart();
     test_stream_post_header_injection();
+    test_request_injection();
     test_retry();
     test_retry_after();
     test_transport_timeout();

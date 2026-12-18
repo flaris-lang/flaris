@@ -1110,6 +1110,14 @@ fn test_proto_imports() {
     try { Pb.ParseProtoFile(orphan, [TMPDIR]); } catch (e) { caught = e.Error; }
     check("imports: missing file reported",
           String.Contains(caught, "cannot find imported file"), true);
+
+    // An import names a path under an include root, as protoc has it: "." and ".." once gave
+    // one file endless spellings, and "../.." read any file.
+    caught = "";
+    let dotted:string = writeProto("dotted.proto",
+        "syntax = \"proto3\";\nimport \"./dotted.proto\";\nmessage M { int32 v = 1; }\n");
+    try { Pb.ParseProtoFile(dotted, [TMPDIR]); } catch (e) { caught = e.Error; }
+    check("imports: '.' in an import path refused", String.Contains(caught, "must be relative"), true);
 }
 
 // The documented call forms, optional arguments left out.
@@ -1418,6 +1426,52 @@ fn test_json() {
     check("json: emitDefaults",      Pb.ToJson(small, { emitDefaults: true }), "{\"a\":0}");
 }
 
+// The code FromJson raises on text, 0 for none.
+fn jsonCode(text:string, cls):int {
+    try { Pb.FromJson(text, cls); } catch (e) { return e.Code; }
+    return 0;
+}
+
+// The code Decode raises on hex, 0 for none.
+fn decodeCode(hex:string, cls):int {
+    try { Pb.Decode(BitConverter.FromHex(hex), cls); } catch (e) { return e.Code; }
+    return 0;
+}
+
+// Found by fuzzing FromJson, Decode and LoadProto: each was accepted, or raised another code, before.
+fn test_json_strict() {
+    let t = Pb.LoadProto(WKT_PROTO, "wkt.proto");
+    let ev = t["Event"];
+    // 1 == true in Flaris, so a bool test by == took 0 and 1 for bools.
+    let v = Pb.ToJson(Pb.FromJson("{\"meta\":{\"one\":1,\"zero\":0},\"tags\":[0,1,false]}", ev));
+    check("json strict: Value numbers 0 and 1 stay numbers",
+          String.Contains(v, "\"one\":1") && String.Contains(v, "\"zero\":0") && String.Contains(v, "[0,1,false]"), true);
+    check("json strict: a bool field takes no 1", jsonCode("{\"fBool\":1}", AllTypes), 1);
+    // A Struct level is two message levels; 8 used to run the value stack out (code 12).
+    var s = "true";
+    iter (k from 0 to 8) { s = "{\"a\":" + s + "}"; }
+    check("json strict: a Struct 8 deep reads", jsonCode("{\"meta\":" + s + "}", ev), 0);
+    check("json strict: 9 deep is past MAX_DEPTH (code 2)", jsonCode("{\"meta\":{\"a\":" + s + "}}", ev), 2);
+    check("json strict: a Duration takes no object (code 1)", jsonCode("{\"took\":{}}", ev), 1);
+    check("json strict: a FieldMask takes no array (code 1)", jsonCode("{\"mask\":[\"a\"]}", ev), 1);
+
+    // A string field of invalid UTF-8: singular, repeated, and a map key.
+    let m = Pb.LoadProto("syntax = \"proto3\";\nmessage U { string s = 1; repeated string r = 2; map<string, int32> m = 3; }\n", "u.proto");
+    check("decode: a valid UTF-8 string reads",      decodeCode("0a02c3a9", m["U"]), 0);
+    check("decode: invalid UTF-8 raises (code 2)",   decodeCode("0a01ff", m["U"]), 2);
+    check("decode: in a repeated string too",        decodeCode("1201ff", m["U"]), 2);
+    check("decode: in a map key too",                decodeCode("1a050a01ff1001", m["U"]), 2);
+
+    // A class holds 255 fields, _unknown among them.
+    var big:string = "syntax = \"proto3\";\nmessage Big {\n";
+    iter (k from 1 to 255) { big += "  int32 f" + str(k) + " = " + str(k) + ";\n"; }
+    check("proto: 254 fields load", Pb.LoadProto(big + "}\n", "b254.proto")["Big"] == nil, false);
+    big += "  int32 f255 = 255;\n}\n";
+    var code:int = 0;
+    try { Pb.LoadProto(big, "b255.proto"); } catch (e) { code = e.Code; }
+    check("proto: 255 fields are refused (code 1)", code, 1);
+}
+
 fn test_proto_rejections() {
     rejects("proto2 rejected",
         "syntax = \"proto2\";\nmessage M { optional int32 v = 1; }\n", "only proto3 is supported");
@@ -1461,6 +1515,29 @@ fn test_proto_rejections() {
     rejects("service collides with a message",
         "syntax = \"proto3\";\nmessage S {}\nservice S { rpc Go (S) returns (S); }\n",
         "collides with another type");
+    // Each of these once loaded silently wrong, overflowed the frames, or took minutes in type lookup.
+    rejects("dotted name past 32 parts",
+        "syntax = \"proto3\";\npackage " + String.Repeat("p.", 32) + "p;\nmessage M { int32 v = 1; }\n",
+        "more than 32 parts");
+    rejects("messages nested past 32",
+        "syntax = \"proto3\";\n" + String.Repeat("message M { ", 33) + String.Repeat("} ", 33) + "\n",
+        "nested deeper than 32");
+    rejects("float field number",
+        "syntax = \"proto3\";\nmessage M { int32 a = 1.5; }\n", "whole number");
+    rejects("enum value past int64",
+        "syntax = \"proto3\";\nenum E { A = 0; B = 99999999999999999999; }\nmessage M { E e = 1; }\n",
+        "whole number");
+    rejects("enum value past int32",
+        "syntax = \"proto3\";\nenum E { A = 0; B = 2147483648; }\nmessage M { E e = 1; }\n", "outside int32");
+    rejects("field named _unknown",
+        "syntax = \"proto3\";\nmessage M { string _unknown = 1; }\n", "named _unknown");
+
+    // ToJson names an enum value through a map now: an alias still gives the first name.
+    let al = Pb.LoadProto("syntax = \"proto3\";\nenum E { option allow_alias = true; Z = 0; A = 1; B = 1; }\n"
+                        + "message M { repeated E e = 1; }\n", "alias.proto");
+    let am = Class.New(al["M"]);
+    am.e = [1, 7];
+    check("json: alias gives the first name, unknown number stays", Pb.ToJson(am), "{\"e\":[\"A\",7]}");
 }
 
 // =============================================================================
@@ -1564,6 +1641,7 @@ fn Main() {
     test_proto_services();
     test_well_known();
     test_json();
+    test_json_strict();
     test_proto_rejections();
 
     Console.WriteLine("--- malformed input ---");

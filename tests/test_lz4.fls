@@ -1,0 +1,474 @@
+// test_lz4.fls - Test suite for Lz4.fls
+//
+// tests/lz4/*.lz4 were written by the reference `lz4` CLI (tests/make_lz4_fixtures.py, one case per feature:
+// levels 1 and 9, content size, no frame checksum, linked blocks, block sizes 64 KB..4 MB, block checksums, a
+// raw block, legacy frames, multi-frame streams with skippable frames); cases.json holds each original's length
+// and SHA-256, xxh32.json xxHash32 values from a Python xxh32 that reproduces the CLI's checksums. Everything
+// else is generated here: seeded round trips (up to 4 MiB + 1), truncations, byte flips, crafted frames and
+// blocks, limits, argument types.
+// The generator's --oracle step checks this library's encoder against `lz4 -d`; this suite needs no CLI.
+//
+// Run: flarisvm --libs=./libs tests/test_lz4.fls
+
+import { Lz4 } from library("Lz4", "1.0");
+
+const DIR = "tests/lz4/";
+const WORDS = ["the", "of", "and", "to", "in", "is", "that", "for", "it", "as", "was", "with", "frame",
+               "block", "sensor", "packet", "value", "error", "retry", "window", "offset", "length", "stream",
+               "kernel", "broker", "record", "device", "time", "new", "about", "\n"];
+
+global passed = 0;
+global failed = 0;
+global _rng = 20261211;
+global _sink = 0;
+
+fn chk(label: string, cond: bool) {
+    if (cond) { passed++; }
+    else { failed++; Console.WriteLine("[FAIL] " + label); }
+}
+
+fn chkEq(label: string, got, expected) {
+    if (got == expected) { passed++; }
+    else {
+        failed++;
+        Console.WriteLine("[FAIL] " + label + " - expected: " + str(expected) + "  got: " + str(got));
+    }
+}
+
+// Seeded 31-bit LCG: 0 <= rnd(n) < n.
+fn rnd(n: int): int {
+    _rng = ((_rng * 1103515245) + 12345) & 0x7fffffff;
+    return (_rng >> 8) % n;
+}
+
+fn bytesOf(arr): block {
+    let b = Buffer.Create(len(arr), 1);
+    Buffer.FromArray(b, arr);
+    return b;
+}
+
+fn same(a, b): bool {
+    return a != nil && b != nil && len(a) == len(b) && Buffer.Equals(a, b);
+}
+
+fn words(n: int): block {
+    if (n == 0) { return Buffer.Create(0, 1); }
+    let parts = [];
+    var size = 0;
+    while (size <= n) {
+        let w = WORDS[rnd(len(WORDS))];
+        parts.Append(w);
+        size = size + len(w) + 1;
+    }
+    return Buffer.Slice(Buffer.FromString(String.Join(parts, " ")), 0, n);
+}
+
+// kind 0 random bytes, 1 word text, 2 byte runs, 3 a mix of the three in short segments.
+fn mk(n: int, kind: int): block {
+    if (kind == 1) { return words(n); }
+    let b = Buffer.Create(n, 1);
+    if (kind == 0) { iter (i from 0 to n) { b[i] = rnd(256); } }
+    else if (kind == 2) {
+        var v = 0;
+        iter (i from 0 to n) { if (rnd(40) == 0) { v = rnd(256); } b[i] = v; }
+    } else {
+        var at = 0;
+        while (at < n) {
+            let k = Math.Min(n - at, 1 + rnd(3000));
+            Buffer.Copy(mk(k, rnd(3)), 0, b, at, k);
+            at = at + k;
+        }
+    }
+    return b;
+}
+
+fn le32(a: array, v: int) {
+    a.Append(v & 255); a.Append((v >> 8) & 255); a.Append((v >> 16) & 255); a.Append((v >> 24) & 255);
+}
+
+fn put(a: array, b: block) {
+    iter (i from 0 to len(b)) { a.Append(b[i]); }
+}
+
+// LZ4 frame header as bytes: magic, FLG, BD, the content size when FLG bit 3 (low and high words), a
+// dictionary id when FLG bit 0, and a correct header checksum.
+fn header(flg: int, bd: int, csLo: int, csHi: int): array {
+    let d = [flg, bd];
+    if ((flg & 8) != 0) { le32(d, csLo); le32(d, csHi); }
+    if ((flg & 1) != 0) { le32(d, 7); }
+    let a = [];
+    le32(a, 0x184D2204);
+    put(a, bytesOf(d));
+    a.Append((Hash.Xxhash32(bytesOf(d), 0) >> 8) & 255);
+    return a;
+}
+
+// header() plus one block per entry of blocks ({data, raw}) and an EndMark.
+fn frame(flg: int, bd: int, csLo: int, blocks: array): block {
+    let a = header(flg, bd, csLo, 0);
+    foreach (b in blocks) {
+        le32(a, len(b.data) | (b.raw ? 0x80000000 : 0));
+        put(a, b.data);
+    }
+    le32(a, 0);
+    return bytesOf(a);
+}
+
+fn str2b(s: string): block { return Buffer.FromString(s); }
+
+// Decompress, reporting a raise as a failure rather than aborting the suite.
+fn safeDec(z, maxBytes) {
+    try { return Lz4.Decompress(z, maxBytes); }
+    catch (e) { chk("Decompress raised: " + str(e), false); }
+    return nil;
+}
+
+// ============================================================
+// Fixtures from the lz4 CLI
+// ============================================================
+
+fn testFixtures(cases: array) {
+    Console.WriteLine("--- lz4 CLI fixtures ---");
+    foreach (c in cases) {
+        let z = File.ReadAllBytes(DIR + c.file);
+        let d = Lz4.Decompress(z);
+        chk(c.file + " decodes", d != nil);
+        if (d != nil) {
+            chkEq(c.file + " length", len(d), c.len);
+            chkEq(c.file + " sha256", Hash.Sha256(d), c.sha256);
+            chk(c.file + " at maxBytes = its length", same(Lz4.Decompress(z, c.len), d));
+            if (c.len > 1) { chk(c.file + " one byte under maxBytes is nil", Lz4.Decompress(z, c.len - 1) == nil); }
+        }
+    }
+    let z = File.ReadAllBytes(DIR + "periodic_bd.lz4");
+    chk("a string input decodes like the block", same(Lz4.Decompress(Buffer.ToString(z)), Lz4.Decompress(z)));
+}
+
+fn testXxh32(vectors: array) {
+    Console.WriteLine("--- xxHash32 (the checksum Lz4 uses) ---");
+    foreach (v in vectors) {
+        chkEq("Hash.Xxhash32 of " + str(len(v.bytes)) + " bytes", Hash.Xxhash32(bytesOf(v.bytes), 0), v.xxh32);
+    }
+}
+
+// ============================================================
+// Round trips
+// ============================================================
+
+// Whether raw block r (of an n-byte input) keeps the block format's end rules: it ends with a literal run,
+// the last 5 bytes are literals and the last match starts at least 12 bytes before the end.
+fn endRulesOk(r: block, n: int): bool {
+    var p = 0;
+    var out = 0;
+    var lastStart = -1;
+    var lastEnd = -1;
+    while (true) {
+        let tok = r[p]; p++;
+        var lit = tok >> 4;
+        if (lit == 15) { var b = 255; while (b == 255) { b = r[p]; p++; lit = lit + b; } }
+        p = p + lit; out = out + lit;
+        if (p == len(r)) { break; }
+        p = p + 2;
+        var ml = (tok & 15) + 4;
+        if (ml == 19) { var b2 = 255; while (b2 == 255) { b2 = r[p]; p++; ml = ml + b2; } }
+        lastStart = out; out = out + ml; lastEnd = out;
+    }
+    return out == n && (lastStart < 0 || (lastStart <= n - 12 && lastEnd <= n - 5));
+}
+
+fn roundTrip(label: string, src: block) {
+    let z = Lz4.Compress(src);
+    chk(label + " frame round trip", same(Lz4.Decompress(z), src));
+    let r = Lz4.CompressBlock(src);
+    chk(label + " block round trip", same(Lz4.DecompressBlock(r, len(src)), src));
+    chk(label + " block within compressBound", len(r) <= len(src) + len(src) / 255 + 16);
+    chk(label + " block keeps the end rules", endRulesOk(r, len(src)));
+    chk(label + " frame never grows past raw blocks", len(z) <= len(src) + 15 + 8 + 4 * (len(src) / 4194304 + 1));
+}
+
+fn testRoundTrips() {
+    Console.WriteLine("--- round trips ---");
+    iter (n from 0 to 21) {
+        iter (k from 0 to 4) { roundTrip("n=" + str(n) + " kind " + str(k), mk(n, k)); }
+    }
+    foreach (n in [64, 255, 256, 1000, 4096, 65535, 65536, 65537, 70000, 300000]) {
+        iter (k from 0 to 4) { roundTrip("n=" + str(n) + " kind " + str(k), mk(n, k)); }
+    }
+    // Two 4 MiB blocks: matches never cross the block boundary, and incompressible blocks are stored raw.
+    let big = mk(4194305, 3);
+    roundTrip("4 MiB + 1 mix", big);
+    let z = Lz4.Compress(big);
+    chk("4 MiB + 1: second block holds 1 byte", (Buffer.ReadU32At(z, len(z) - 13) & 0x7FFFFFFF) <= 2);
+    let rnd4 = mk(4194305, 0);
+    let zr = Lz4.Compress(rnd4);
+    chk("4 MiB + 1 random round trip", same(Lz4.Decompress(zr), rnd4));
+    chkEq("4 MiB + 1 random: first block stored raw", Buffer.ReadU32At(zr, 15), 0x80000000 | 4194304);
+
+    let zeros = Buffer.Create(1000000, 1);
+    let zz = Lz4.Compress(zeros);
+    chk("1 MB of zeros compresses below 4.5 KB", len(zz) < 4500);
+    chk("1 MB of zeros round trip", same(Lz4.Decompress(zz), zeros));
+
+    let wide = Buffer.Create(8, 4);
+    iter (i from 0 to 8) { wide[i] = 0x01020304 * (i + 1); }
+    let raw = Buffer.FromString(Buffer.ToString(wide));
+    chk("a 4-byte-element block compresses as its 32 raw bytes", same(Lz4.Decompress(Lz4.Compress(wide)), raw));
+    chk("... and as a raw block", same(Lz4.DecompressBlock(Lz4.CompressBlock(wide), 32), raw));
+    chk("a string compresses as its bytes", same(Lz4.Decompress(Lz4.Compress("hello, hello, hello, hello")), str2b("hello, hello, hello, hello")));
+
+    let e = Lz4.CompressBlock("");
+    chk("the empty raw block is one zero byte", len(e) == 1 && e[0] == 0);
+    let ef = Lz4.Compress("");
+    chk("the empty frame: header, EndMark, checksum", len(ef) == 23 && len(Lz4.Decompress(ef)) == 0);
+}
+
+// ============================================================
+// Damaged input
+// ============================================================
+
+fn testTruncation() {
+    Console.WriteLine("--- truncation ---");
+    foreach (f in ["periodic_b4.lz4", "periodic_all.lz4", "text_bx.lz4"]) {
+        let z = File.ReadAllBytes(DIR + f);
+        var bad = 0;
+        iter (k from 0 to len(z)) { if (safeDec(Buffer.Slice(z, 0, k), nil) != nil) { bad++; } }
+        chkEq(f + ": every truncation is nil", bad, 0);
+    }
+    let src = mk(5000, 3);
+    let z = Lz4.Compress(src);
+    var bad = 0;
+    iter (k from 0 to len(z)) { if (safeDec(Buffer.Slice(z, 0, k), nil) != nil) { bad++; } }
+    chkEq("Compress output: every truncation is nil", bad, 0);
+    let r = Lz4.CompressBlock(src);
+    bad = 0;
+    iter (k from 0 to len(r)) { if (Lz4.DecompressBlock(Buffer.Slice(r, 0, k), len(src)) != nil) { bad++; } }
+    chkEq("CompressBlock output: every truncation is nil", bad, 0);
+}
+
+fn testFlips() {
+    Console.WriteLine("--- byte flips ---");
+    foreach (f in ["text_b7.lz4", "text_bx.lz4", "text_nocrc.lz4", "periodic_all.lz4", "text_legacy.lz4", "multi_skippable.lz4"]) {
+        let orig = File.ReadAllBytes(DIR + f);
+        let want = Lz4.Decompress(orig);
+        let checked = (orig[4] & 4) != 0 && Buffer.ReadU32At(orig, 0) == 0x184D2204;
+        var wrong = 0;
+        var nils = 0;
+        iter (t from 0 to 150) {
+            let z = Buffer.Slice(orig, 0, len(orig));
+            let at = rnd(len(z));
+            z[at] = z[at] ^ (1 + rnd(255));
+            let d = safeDec(z, nil);
+            if (d == nil) { nils++; }
+            else if (checked && !same(d, want)) { wrong++; }
+        }
+        chkEq(f + ": flips under a content checksum never decode to wrong bytes", wrong, 0);
+        chk(f + ": flips give some nils", nils > 0);
+    }
+    let src = mk(3000, 3);
+    let r = Lz4.CompressBlock(src);
+    var raised = 0;
+    iter (t from 0 to 500) {
+        let z = Buffer.Slice(r, 0, len(r));
+        let at = rnd(len(z));
+        z[at] = z[at] ^ (1 + rnd(255));
+        try { Lz4.DecompressBlock(z, len(src)); Lz4.DecompressBlock(z, rnd(10000)); }
+        catch (e) { raised++; }
+    }
+    chkEq("raw block flips never raise", raised, 0);
+}
+
+fn testChecksums() {
+    Console.WriteLine("--- checksums ---");
+    let z = File.ReadAllBytes(DIR + "text_bx.lz4");          // block checksum, content checksum, no content size
+    chk("text_bx decodes", Lz4.Decompress(z) != nil);
+    let flip = fn(b: block, at: int): block { let c = Buffer.Slice(b, 0, len(b)); c[at] = c[at] ^ 1; return c; };
+    chk("content checksum mismatch is nil", Lz4.Decompress(flip(z, len(z) - 1)) == nil);
+    chk("block checksum mismatch is nil", Lz4.Decompress(flip(z, len(z) - 9)) == nil);
+    chk("header checksum mismatch is nil", Lz4.Decompress(flip(z, 6)) == nil);
+    let n = File.ReadAllBytes(DIR + "text_nocrc.lz4");
+    chk("no content checksum: a flipped last literal still decodes", Lz4.Decompress(flip(n, len(n) - 5)) != nil);
+    let c = Lz4.Compress(mk(2000, 1));
+    chk("Compress output: content checksum checked", Lz4.Decompress(flip(c, len(c) - 2)) == nil);
+    chk("Compress output: a flipped content size is nil", Lz4.Decompress(flip(c, 7)) == nil);
+}
+
+// ============================================================
+// Crafted frames and blocks
+// ============================================================
+
+fn testCrafted() {
+    Console.WriteLine("--- crafted frames ---");
+    let hello = str2b("hello");
+    let rawHello = [{data: hello, raw: true}];
+    chk("raw block", same(Lz4.Decompress(frame(0x60, 0x40, 0, rawHello)), hello));
+    chk("empty raw block (0x80000000) does not end the frame",
+        same(Lz4.Decompress(frame(0x60, 0x40, 0, [{data: Buffer.Create(0, 1), raw: true}, {data: hello, raw: true}])), hello));
+    let text = mk(3000, 1);
+    chk("compressed block from CompressBlock", same(Lz4.Decompress(frame(0x60, 0x50, 0, [{data: Lz4.CompressBlock(text), raw: false}])), text));
+    chk("content size that matches", same(Lz4.Decompress(frame(0x68, 0x40, 5, rawHello)), hello));
+    chk("content size too big is nil", Lz4.Decompress(frame(0x68, 0x40, 6, rawHello)) == nil);
+    chk("content size too small is nil", Lz4.Decompress(frame(0x68, 0x40, 4, rawHello)) == nil);
+    chk("content size over maxBytes is nil", Lz4.Decompress(frame(0x68, 0x40, 5, rawHello), 4) == nil);
+    let big = header(0x68, 0x40, 0, 1);
+    le32(big, 0);
+    chk("content size of 2^32 is nil", Lz4.Decompress(bytesOf(big)) == nil);
+    chk("content size over the 256 MiB cap is nil", Lz4.Decompress(frame(0x68, 0x40, 268435457, [])) == nil);
+    chk("Dictionary_ID is nil (not supported)", Lz4.Decompress(frame(0x61, 0x40, 0, rawHello)) == nil);
+    chk("reserved FLG bit is nil", Lz4.Decompress(frame(0x62, 0x40, 0, rawHello)) == nil);
+    chk("version 00 is nil", Lz4.Decompress(frame(0x20, 0x40, 0, rawHello)) == nil);
+    chk("version 10 is nil", Lz4.Decompress(frame(0xA0, 0x40, 0, rawHello)) == nil);
+    chk("reserved BD bit 7 is nil", Lz4.Decompress(frame(0x60, 0xC0, 0, rawHello)) == nil);
+    chk("reserved BD low bits are nil", Lz4.Decompress(frame(0x60, 0x41, 0, rawHello)) == nil);
+    chk("block size code 3 is nil", Lz4.Decompress(frame(0x60, 0x30, 0, rawHello)) == nil);
+    let max64 = Buffer.Create(65536, 1);
+    chk("raw block of exactly 64 KB in a 64 KB frame", same(Lz4.Decompress(frame(0x60, 0x40, 0, [{data: max64, raw: true}])), max64));
+    chk("raw block over 64 KB in a 64 KB frame is nil",
+        Lz4.Decompress(frame(0x60, 0x40, 0, [{data: Buffer.Create(65537, 1), raw: true}])) == nil);
+    let zeros = Buffer.Create(70000, 1);
+    chk("compressed block decoding past 64 KB in a 64 KB frame is nil",
+        Lz4.Decompress(frame(0x60, 0x40, 0, [{data: Lz4.CompressBlock(zeros), raw: false}])) == nil);
+    chk("... and fine in a 256 KB frame",
+        same(Lz4.Decompress(frame(0x60, 0x50, 0, [{data: Lz4.CompressBlock(zeros), raw: false}])), zeros));
+
+    // Block 2 copies 4 bytes from block 1, then ends with 5 literals: needs linked blocks.
+    let ab = str2b("abcdefgh");
+    let back = bytesOf([0x00, 8, 0, 0x50, 86, 87, 88, 89, 90]);
+    let two = [{data: ab, raw: true}, {data: back, raw: false}];
+    chk("linked blocks reach into the previous block", same(Lz4.Decompress(frame(0x40, 0x40, 0, two)), str2b("abcdefghabcdVWXYZ")));
+    chk("independent blocks cannot", Lz4.Decompress(frame(0x60, 0x40, 0, two)) == nil);
+
+    let fr = frame(0x60, 0x40, 0, rawHello);
+    let skip = [];
+    le32(skip, 0x184D2A5F); le32(skip, 3); skip.Append(1); skip.Append(2); skip.Append(3);
+    let sk = bytesOf(skip);
+    chk("only a skippable frame is an empty block", len(Lz4.Decompress(sk)) == 0);
+    chk("skippable then frame", same(Lz4.Decompress(Buffer.Concat(sk, fr)), hello));
+    chk("truncated skippable frame is nil", Lz4.Decompress(Buffer.Slice(sk, 0, 10)) == nil);
+    chk("trailing garbage is nil", Lz4.Decompress(Buffer.Concat(fr, str2b("junk"))) == nil);
+    chk("a trailing partial magic is nil", Lz4.Decompress(Buffer.Concat(fr, bytesOf([4, 34]))) == nil);
+    chk("two frames concatenate", same(Lz4.Decompress(Buffer.Concat(fr, fr)), str2b("hellohello")));
+    chk("empty input is nil", Lz4.Decompress("") == nil);
+    chk("an unknown magic is nil", Lz4.Decompress(str2b("not an lz4 stream")) == nil);
+
+    let leg = [];
+    le32(leg, 0x184C2102);
+    let lb = Lz4.CompressBlock(text);
+    le32(leg, len(lb)); put(leg, lb);
+    chk("legacy frame", same(Lz4.Decompress(bytesOf(leg)), text));
+    let legEnd = [];
+    put(legEnd, bytesOf(leg)); le32(legEnd, 0); put(legEnd, fr);
+    chk("legacy, zero end marker, frame", same(Lz4.Decompress(bytesOf(legEnd)), Buffer.Concat(text, hello)));
+    let legOnly = [];
+    le32(legOnly, 0x184C2102);
+    chk("legacy magic alone is an empty block", len(Lz4.Decompress(bytesOf(legOnly))) == 0);
+    le32(legOnly, 9000000);
+    chk("legacy block over compressBound(8 MiB) is nil", Lz4.Decompress(bytesOf(legOnly)) == nil);
+}
+
+fn testRawBlocks() {
+    Console.WriteLine("--- raw blocks ---");
+    chk("[0x00] is the empty block", len(Lz4.DecompressBlock(bytesOf([0]), 0)) == 0);
+    let late = bytesOf([0x10, 97, 1, 0, 0x10, 98]);         // a match 5 bytes before the end: decodable, breaks the rules
+    chk("a late last match still decodes", Lz4.DecompressBlock(late, 6) != nil);
+    chk("... and endRulesOk sees it", !endRulesOk(late, 6));
+    chk("no bytes at all is nil", Lz4.DecompressBlock("", 0) == nil);
+    let want = Buffer.Create(25, 1);
+    Buffer.Fill(want, 97);
+    iter (i from 0 to 5) { want[20 + i] = 98 + i; }
+    let run = Lz4.DecompressBlock(bytesOf([0x1F, 97, 1, 0, 0, 0x50, 98, 99, 100, 101, 102]), 25);
+    chk("offset 1 repeats a byte (overlapping copy)", same(run, want));
+    chk("offset 0 is nil", Lz4.DecompressBlock(bytesOf([0x10, 97, 0, 0, 0x50, 98, 99, 100, 101, 102]), 25) == nil);
+    chk("offset before the start is nil", Lz4.DecompressBlock(bytesOf([0x10, 97, 2, 0, 0x50, 98, 99, 100, 101, 102]), 10) == nil);
+    chk("ending after a match is nil", Lz4.DecompressBlock(bytesOf([0x10, 97, 1, 0]), 5) == nil);
+    chk("truncated literal length is nil", Lz4.DecompressBlock(bytesOf([0xF0, 255]), 300) == nil);
+    chk("truncated match length is nil", Lz4.DecompressBlock(bytesOf([0x1F, 97, 1, 0]), 30) == nil);
+    chk("literals past the input are nil", Lz4.DecompressBlock(bytesOf([0x50, 97, 98]), 5) == nil);
+    let src = mk(4000, 3);
+    let r = Lz4.CompressBlock(src);
+    chk("right size", same(Lz4.DecompressBlock(r, 4000), src));
+    chk("size - 1 is nil", Lz4.DecompressBlock(r, 3999) == nil);
+    chk("size + 1 is nil", Lz4.DecompressBlock(r, 4001) == nil);
+    chk("size 0 is nil", Lz4.DecompressBlock(r, 0) == nil);
+    chk("size -1 is nil", Lz4.DecompressBlock(r, -1) == nil);
+    chk("size 2^28 + 1 is nil", Lz4.DecompressBlock(r, 268435457) == nil);
+    chk("size as a string is nil", Lz4.DecompressBlock(r, "4000") == nil);
+    chk("size as a float is nil", Lz4.DecompressBlock(r, 4000.0) == nil);
+    chk("size nil is nil", Lz4.DecompressBlock(r, nil) == nil);
+}
+
+fn testLimitsAndTypes() {
+    Console.WriteLine("--- maxBytes and argument types ---");
+    let mb = Buffer.Create(1048576, 1);
+    let z = Lz4.Compress(mb);
+    chk("maxBytes = output size", same(Lz4.Decompress(z, 1048576), mb));
+    chk("maxBytes one under is nil", Lz4.Decompress(z, 1048575) == nil);
+    chk("maxBytes 0 keeps the default", same(Lz4.Decompress(z, 0), mb));
+    chk("maxBytes -5 keeps the default", same(Lz4.Decompress(z, -5), mb));
+    chk("maxBytes as a string is nil", Lz4.Decompress(z, "1048576") == nil);
+    chk("maxBytes as a float is nil", Lz4.Decompress(z, 1048576.0) == nil);
+    let r = Lz4.CompressBlock(mb);
+    let noSize = frame(0x60, 0x70, 0, [{data: r, raw: false}]);
+    chk("no content size: maxBytes = output size", same(Lz4.Decompress(noSize, 1048576), mb));
+    chk("no content size: one under is nil", Lz4.Decompress(noSize, 1048575) == nil);
+    chk("maxBytes counts every frame", Lz4.Decompress(Buffer.Concat(z, z), 2097151) == nil
+        && Lz4.Decompress(Buffer.Concat(z, z), 2097152) != nil);
+
+    foreach (bad in [nil, 5, 2.5, true, [1, 2], {a: 1}]) {
+        chk("Compress(" + str(bad) + ") is nil", Lz4.Compress(bad) == nil);
+        chk("Decompress(" + str(bad) + ") is nil", Lz4.Decompress(bad) == nil);
+        chk("CompressBlock(" + str(bad) + ") is nil", Lz4.CompressBlock(bad) == nil);
+        chk("DecompressBlock(" + str(bad) + ", 3) is nil", Lz4.DecompressBlock(bad, 3) == nil);
+    }
+}
+
+// ============================================================
+// Benchmarks
+// ============================================================
+
+fn benchmarks() {
+    Console.WriteLine("");
+    Console.WriteLine("--- Benchmarks ---");
+    foreach (k in [1, 3, 0]) {
+        let src = mk(1048576, k);
+        let z = Lz4.Compress(src);
+        let label = k == 1 ? "word text" : (k == 3 ? "mix      " : "random   ");
+        Lz4.Decompress(z);
+        let t0 = Time.Ticks();
+        iter (i from 0 to 5) { _sink = _sink ^ len(Lz4.Compress(src)); }
+        let tc = Time.TicksToUs(Time.Ticks() - t0) / 5.0;
+        t0 = Time.Ticks();
+        iter (i from 0 to 5) { _sink = _sink ^ len(Lz4.Decompress(z)); }
+        let td = Time.TicksToUs(Time.Ticks() - t0) / 5.0;
+        Console.WriteLine("  " + label + " 1 MiB -> " + str(len(z)) + " B   compress "
+                          + String.Format("{0:F1}", 1048576.0 / tc) + " MB/s   decompress "
+                          + String.Format("{0:F1}", 1048576.0 / td) + " MB/s");
+    }
+}
+
+fn Main(): int {
+    let cj = Json.Parse(File.ReadText(DIR + "cases.json"));
+    let xj = Json.Parse(File.ReadText(DIR + "xxh32.json"));
+    if (cj == nil || xj == nil) {
+        Console.WriteLine("cannot read " + DIR + "cases.json / xxh32.json (run from the repo root)");
+        return 1;
+    }
+    testFixtures(cj.cases);
+    testXxh32(xj.vectors);
+    testRoundTrips();
+    testTruncation();
+    testFlips();
+    testChecksums();
+    testCrafted();
+    testRawBlocks();
+    testLimitsAndTypes();
+
+    benchmarks();
+    Console.WriteLine("");
+    Console.WriteLine("Tests run: " + str(passed + failed) + "  failed: " + str(failed));
+    if (failed == 0) {
+        Console.Ok("All LZ4 tests passed!");
+    } else {
+        Console.WriteLine("Some tests FAILED.");
+    }
+    return failed;
+}

@@ -405,6 +405,21 @@ fn test_chunked() {
     checkEq(r2.code, 200, "chunked request status");
     checkEq(r2.body, "hello world", "chunked request body decoded");
 
+    // Many one-byte chunks, buffered whole and drained by Text() in streamBodies
+    // mode. A block held per chunk fills the VM's object pool (about 4.2M live
+    // values) and ends the process. VM.MemoryStats().Peak is a high-water mark,
+    // so the chunk count is the current headroom plus 20000: a block per chunk
+    // must raise the peak by that much, one growing buffer leaves it flat.
+    foreach (t in [[gPort, "/raw"], [gStreamPort, "/echo"]]) {
+        let ms0 = VM.MemoryStats();
+        let n:int = ms0.Peak - ms0.Current + 20000;
+        let tiny = request(t[0], "POST " + t[1] + " HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n"
+            + "Connection: close\r\n\r\n" + String.Repeat("1\r\nX\r\n", n) + "0\r\n\r\n", false);
+        check(tiny != nil && tiny.body == String.Repeat("X", n), "many tiny chunks decoded " + t[1]);
+        let grown:int = VM.MemoryStats().Peak - ms0.Peak;
+        check(grown < 10000, "live values flat over " + str(n) + " chunks " + t[1] + " (peak +" + str(grown) + ")");
+    }
+
     // Chunk extensions are ignored.
     let raw2 = "POST /raw HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
              + "3;ext=1\r\nabc\r\n" + "0\r\n\r\n";
@@ -622,6 +637,22 @@ fn test_limits() {
     let drip = readResponse(c, false);
     Stream.Close(c);
     checkEq((drip == nil) ? 0 : drip.code, 408, "trickled header lines end in 408");
+
+    // No free fiber is capacity too. Fiber.Run's raise once killed the accept loop and the process:
+    // about 255 idle connections did it at the VM's default 256 fibers, under maxConnections 512.
+    let hold = { stop: false };
+    var full = false;
+    var held = 0;
+    while (!full && held < 4096) {
+        try { Fiber.Run(fn() { while (!hold.stop) { Fiber.Sleep(20); } }); held++; }
+        catch (e) { full = true; }
+    }
+    let busy = req1(gLimitPort, "GET", "/");
+    hold.stop = true;
+    Fiber.Sleep(100);
+    let after = req1(gLimitPort, "GET", "/");
+    checkEq((busy == nil) ? 0 : busy.code, 503, "no free fiber: the connection gets 503");
+    check(full && after != nil && after.code != 503, "  and the server serves again once fibers are free");
     return 0;
 }
 
@@ -1524,7 +1555,7 @@ fn test_response_framing() {
     // It must be a real HTTP-date, and it must be *this* second - a stale cache
     // would still parse, so compare against the clock rather than the format.
     if (d != nil) {
-        let parsed = Time.Parse(d, "RFC");
+        let parsed = HttpUtil.ParseDate(d);
         check(parsed != nil, "Date parses as an HTTP-date");
         if (parsed != nil) {
             let skew = Time.Now() - parsed;

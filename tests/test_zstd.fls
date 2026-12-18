@@ -1,0 +1,286 @@
+// test_zstd.fls - Test suite for Zstd.fls
+//
+// Every frame in tests/zstd (written by the zstd CLI; see tests/make_zstd_fixtures.py) must decode to the
+// length and SHA-256 recorded in tests/zstd/cases.json, or to nil where the case says it fails; so must the
+// zstd repository's golden-decompression(-errors) files in tests/zstd/golden. Then hostile input:
+// truncation at every length, seeded bit flips, checksum and size mismatches, limits, hand-built headers.
+//
+// Run from the repo root: flarisvm --libs=./libs tests/test_zstd.fls
+
+import { Zstd } from library("Zstd", "1.0");
+
+const DIR = "tests/zstd/";
+
+global passed = 0;
+global failed = 0;
+
+fn chk(label: string, cond: bool) {
+    if (cond) { passed++; }
+    else { failed++; Console.WriteLine("[FAIL] " + label); }
+}
+
+fn chkEq(label: string, got, expected) {
+    if (got == expected) { passed++; }
+    else {
+        failed++;
+        Console.WriteLine("[FAIL] " + label + " - expected: " + str(expected) + "  got: " + str(got));
+    }
+}
+
+fn frame(name: string): block { return File.ReadAllBytes(DIR + name + ".zst"); }
+
+fn bytesOf(a: array): block {
+    let b = Buffer.Create(len(a), 1);
+    iter (i from 0 to len(a)) { b[i] = a[i]; }
+    return b;
+}
+
+fn cat(a: block, b: block): block {
+    let out = Buffer.Slice(a, 0, len(a));
+    Buffer.Append(out, b);
+    return out;
+}
+
+// "len:sha256" of a decode result, "nil" for nil.
+fn digest(b): string {
+    if (b == nil) { return "nil"; }
+    return str(len(b)) + ":" + Hash.Sha256(b);
+}
+
+// The digest a case row expects.
+fn want(row): string {
+    if (Object.HasKey(row, "fail")) { return "nil"; }
+    return str(row.len) + ":" + row.sha256;
+}
+
+global _spec = nil;
+
+fn spec() {
+    if (_spec == nil) { _spec = Json.Parse(File.ReadText(DIR + "cases.json")); }
+    return _spec;
+}
+
+fn caseRow(name: string) {
+    foreach (c in spec().cases) { if (c.name == name) { return c; } }
+    return nil;
+}
+
+// ============================================================
+// Fixtures
+// ============================================================
+
+fn testCases() {
+    Console.WriteLine("--- CLI frames (" + spec().zstd + ") ---");
+    chk("cases.json lists cases", len(spec().cases) >= 15);
+    foreach (c in spec().cases) {
+        chkEq(c.name, digest(Zstd.Decompress(File.ReadAllBytes(DIR + c.file))), want(c));
+    }
+}
+
+fn testGolden() {
+    Console.WriteLine("--- zstd golden files ---");
+    let g = spec().golden;
+    if (len(g) == 0) { Console.WriteLine("SKIP: no golden files were fetched"); return; }
+    foreach (c in g) {
+        chkEq(c.file, digest(Zstd.Decompress(File.ReadAllBytes(DIR + c.file))), want(c));
+    }
+}
+
+fn testInputForms() {
+    Console.WriteLine("--- input forms ---");
+    let f = frame("small_wlog10");
+    let w = want(caseRow("small_wlog10"));
+    chkEq("block input", digest(Zstd.Decompress(f)), w);
+    chkEq("string input", digest(Zstd.Decompress(Buffer.ToString(f))), w);
+
+    // Pad with a skippable frame to a multiple of 4 bytes, then read it as a block of 4-byte elements.
+    let pad = 8 + (4 - (len(f) + 8) % 4) % 4;
+    let skip = Buffer.Create(pad, 1);
+    Buffer.WriteU32At(skip, 0, 0x184D2A5E);
+    Buffer.WriteU32At(skip, 4, pad - 8);
+    let padded = cat(f, skip);
+    let wide = Buffer.Create(len(padded) / 4, 4);
+    Buffer.Copy(padded, 0, wide, 0, len(padded));
+    chkEq("block of 4-byte elements reads as its bytes", digest(Zstd.Decompress(wide)), w);
+
+    let out = Zstd.Decompress(f);
+    chkEq("result has 1-byte elements", len(Buffer.ToString(out)), len(out));
+    foreach (bad in [nil, 42, 3.5, true, [1, 2], { a: 1 }, 'x']) {
+        chk("non-string/non-block " + str(bad) + " -> nil", Zstd.Decompress(bad) == nil);
+    }
+    chk("empty string -> nil", Zstd.Decompress("") == nil);
+    chk("empty block -> nil", Zstd.Decompress(Buffer.Create(0, 1)) == nil);
+    chk("not zstd -> nil", Zstd.Decompress("hello, world") == nil);
+}
+
+// ============================================================
+// Hostile input
+// ============================================================
+
+fn testTruncation() {
+    Console.WriteLine("--- truncation ---");
+    let f = frame("small_wlog10");
+    var allNil = true;
+    var firstBad = -1;
+    iter (n from 0 to len(f)) {
+        if (Zstd.Decompress(Buffer.Slice(f, 0, n)) != nil) { allNil = false; if (firstBad < 0) { firstBad = n; } }
+    }
+    chk("every proper prefix of a " + str(len(f)) + "-byte multi-block frame -> nil (first bad: " + str(firstBad) + ")", allNil);
+    chk("the whole frame decodes", Zstd.Decompress(f) != nil);
+    let two = frame("two_frames");
+    chk("two frames, the second cut short -> nil", Zstd.Decompress(Buffer.Slice(two, 0, len(two) - 1)) == nil);
+    chk("a frame then a partial magic -> nil", Zstd.Decompress(cat(f, bytesOf([0x28, 0xB5]))) == nil);
+}
+
+global _rng = 88172645463325252;
+
+fn rnd(n: int): int {
+    var x: int = _rng;
+    x = x ^ (x << 13);
+    x = x ^ (x >>> 7);
+    x = x ^ (x << 17);
+    _rng = x;
+    return (x >>> 1) % n;
+}
+
+fn testBitFlips() {
+    Console.WriteLine("--- seeded bit flips ---");
+    var raised = 0;
+    var nils = 0;
+    var blocks = 0;
+    foreach (name in ["small_wlog10", "small_blocks1k", "records_nocheck", "records_l19", "low16_l19", "crafted"]) {
+        let f = frame(name);
+        iter (t from 0 to 60) {
+            let b = Buffer.Slice(f, 0, len(f));
+            let i = rnd(len(b));
+            b[i] = b[i] ^ (1 << rnd(8));
+            try {
+                if (Zstd.Decompress(b) == nil) { nils++; } else { blocks++; }
+            } catch (e) {
+                raised++;
+            }
+        }
+    }
+    chkEq("360 single-bit flips never raise", raised, 0);
+    chk("flips give nil (" + str(nils) + ") or a block (" + str(blocks) + ")", nils + blocks == 360 && nils > 0);
+}
+
+fn testChecksums() {
+    Console.WriteLine("--- checksum and content size ---");
+    let t = frame("text_l3");
+    let bad = Buffer.Slice(t, 0, len(t));
+    bad[len(bad) - 1] = bad[len(bad) - 1] ^ 1;
+    chk("checksum byte flipped -> nil", Zstd.Decompress(bad) == nil);
+    let r = frame("random_l3");                       // raw blocks: a flipped data byte decodes, then fails the checksum
+    let rb = Buffer.Slice(r, 0, len(r));
+    rb[2000] = rb[2000] ^ 0x40;
+    chk("raw data byte flipped -> checksum mismatch -> nil", Zstd.Decompress(rb) == nil);
+
+    // one_l3: magic, FHD 0x24 (single segment, checksum), FCS 1, raw last block of 1 byte "A", checksum.
+    let one = frame("one_l3");
+    chkEq("one byte", Buffer.ToString(Zstd.Decompress(one)), "A");
+    let fcs = Buffer.Slice(one, 0, len(one));
+    fcs[5] = 2;
+    chk("Frame_Content_Size 2 for 1 byte -> nil", Zstd.Decompress(fcs) == nil);
+    let res = Buffer.Slice(one, 0, len(one));
+    res[4] = res[4] | 8;
+    chk("reserved header bit -> nil", Zstd.Decompress(res) == nil);
+    let unused = Buffer.Slice(one, 0, len(one));
+    unused[4] = unused[4] | 16;
+    chkEq("unused header bit is ignored", Buffer.ToString(Zstd.Decompress(unused)), "A");
+}
+
+fn testLimits() {
+    Console.WriteLine("--- maxBytes ---");
+    let t = frame("text_l3");
+    let w = want(caseRow("text_l3"));
+    chk("maxBytes one below Frame_Content_Size -> nil", Zstd.Decompress(t, 19999) == nil);
+    chkEq("maxBytes exactly the size", digest(Zstd.Decompress(t, 20000)), w);
+    let ns = frame("mix_l19");                        // piped through the CLI: no Frame_Content_Size
+    let nw = want(caseRow("mix_l19"));
+    chk("no content size: one below -> nil", Zstd.Decompress(ns, 51999) == nil);
+    chkEq("no content size: exactly", digest(Zstd.Decompress(ns, 52000)), nw);
+    let two = frame("two_frames");
+    chk("maxBytes caps the frames together", Zstd.Decompress(two, 220005) == nil);
+    chkEq("two frames exactly at the cap", len(Zstd.Decompress(two, 220006)), 220006);
+    chk("220 KB of zeros under a 100 KB cap -> nil", Zstd.Decompress(frame("zeros_l19"), 100000) == nil);
+    chkEq("maxBytes 0 keeps the default", digest(Zstd.Decompress(t, 0)), w);
+    chkEq("maxBytes -5 keeps the default", digest(Zstd.Decompress(t, -5)), w);
+    chkEq("maxBytes above the default", digest(Zstd.Decompress(t, 600000000)), w);
+    chkEq("maxBytes above 1 GiB counts as 1 GiB", digest(Zstd.Decompress(t, 1 << 40)), w);
+    chk("maxBytes of the wrong type -> nil", Zstd.Decompress(t, "60000") == nil && Zstd.Decompress(t, 1.5) == nil);
+}
+
+// A frame with no checksum and a 1 KiB window around the given block bytes.
+fn frame1k(blocks: array): block {
+    return bytesOf([0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00] + blocks);
+}
+
+fn testHeaders() {
+    Console.WriteLine("--- hand-built frames ---");
+    let one1024 = [0x01, 0x20, 0x00];                // raw last block, 1024 bytes
+    let data = [];
+    iter (i from 0 to 1024) { data.Append(i % 251); }
+    chkEq("raw block of Block_Maximum_Size (1 KiB window)", len(Zstd.Decompress(frame1k(one1024 + data))), 1024);
+    chk("raw block of 1025 bytes in a 1 KiB window -> nil", Zstd.Decompress(frame1k([0x09, 0x20, 0x00] + data + [7])) == nil);
+    chkEq("RLE block", Buffer.ToString(Zstd.Decompress(frame1k([0x2B, 0x00, 0x00, 0x7A]))), "zzzzz");
+    chk("reserved block type -> nil", Zstd.Decompress(frame1k([0x07, 0x00, 0x00])) == nil);
+    chkEq("1 GiB window accepted", len(Zstd.Decompress(bytesOf([0x28, 0xB5, 0x2F, 0xFD, 0x00, 0xA0, 0x01, 0x00, 0x00]))), 0);
+    chk("2 GiB window -> nil", Zstd.Decompress(bytesOf([0x28, 0xB5, 0x2F, 0xFD, 0x00, 0xA8, 0x01, 0x00, 0x00])) == nil);
+    chk("8-byte Frame_Content_Size of 2^63 -> nil",
+        Zstd.Decompress(bytesOf([0x28, 0xB5, 0x2F, 0xFD, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x01, 0x00, 0x00])) == nil);
+
+    // Compressed block, raw literals "A", no sequences.
+    chkEq("compressed block, literals only", Buffer.ToString(Zstd.Decompress(frame1k([0x1D, 0x00, 0x00, 0x08, 0x41, 0x00]))), "A");
+    chk("bytes after Number_of_Sequences 0 -> nil", Zstd.Decompress(frame1k([0x25, 0x00, 0x00, 0x08, 0x41, 0x00, 0x00])) == nil);
+    chk("treeless literals with no tree -> nil", Zstd.Decompress(frame1k([0x2D, 0x00, 0x00, 0x13, 0x40, 0x00, 0x80, 0x00])) == nil);
+    chk("Repeat_Mode with no table -> nil", Zstd.Decompress(frame1k([0x2D, 0x00, 0x00, 0x08, 0x41, 0x01, 0xFC, 0x80])) == nil);
+    chk("reserved Symbol_Compression_Modes bits -> nil", Zstd.Decompress(frame1k([0x2D, 0x00, 0x00, 0x08, 0x41, 0x01, 0x01, 0x80])) == nil);
+    chk("a skippable frame longer than the input -> nil", Zstd.Decompress(bytesOf([0x50, 0x2A, 0x4D, 0x18, 100, 0, 0, 0, 1, 2])) == nil);
+}
+
+// ============================================================
+// Benchmarks
+// ============================================================
+
+global _sink = 0;
+
+fn bench(name: string, f: block, outLen: int, n: int) {
+    Zstd.Decompress(f); Zstd.Decompress(f); Zstd.Decompress(f);
+    let t0: int = Time.Ticks();
+    iter (i from 0 to n) { _sink = _sink + len(Zstd.Decompress(f)); }
+    let dt: int = Time.Ticks() - t0;
+    let ms = Time.TicksToMs(dt) / float(n);
+    Console.WriteLine(
+        String.PadRight(name, 48),
+        String.PadLeft(String.FormatArray("{0:.2f}", [ms]), 9), " ms/call  ",
+        String.PadLeft(String.FormatArray("{0:.1f}", [float(outLen) / 1048576.0 / (ms / 1000.0)]), 7), " MB/s"
+    );
+}
+
+fn benchmarks() {
+    Console.WriteLine("--- Benchmarks ---");
+    bench("Decompress 52 KB mix, level 1", frame("mix_l1"), 52000, 100);
+    bench("Decompress 52 KB mix, level 19", frame("mix_l19"), 52000, 100);
+    bench("Decompress 20 KB text, level 3", frame("text_l3"), 20000, 200);
+}
+
+fn Main() {
+    testCases();
+    testGolden();
+    testInputForms();
+    testTruncation();
+    testBitFlips();
+    testChecksums();
+    testLimits();
+    testHeaders();
+    benchmarks();
+    Console.WriteLine("");
+    Console.WriteLine("Tests run: " + str(passed + failed) + "  failed: " + str(failed));
+    if (failed == 0) {
+        Console.Ok("All Zstd tests passed!");
+    } else {
+        Console.WriteLine("Some tests FAILED.");
+    }
+    return failed;
+}

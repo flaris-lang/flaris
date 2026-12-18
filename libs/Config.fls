@@ -9,7 +9,9 @@
 // multi-line strings, \uXXXX/\UXXXXXXXX escapes, hex/octal/binary integer literals.
 // TOML dates and times (1979-05-27T07:32:00Z, 1979-05-27, 07:32:00) load as
 // their text, a string, and save as a quoted string. Arrays and inline tables
-// nest to any depth and save the same way. A value that does not parse (a bare
+// nest 16 deep, and tables (sections, dotted keys, YAML indentation) with the
+// values in them 32; deeper loads as nil, so ToString and Save write back
+// whatever Load reads. A value that does not parse (a bare
 // word, an array or inline table holding one, or one left unclosed) loads as
 // nil and the rest of its line is skipped; Load never raises on bad input.
 // YAML: block mappings and sequences (also "- item" at the key's own indent),
@@ -44,6 +46,12 @@
 //         single-quoted values are literal. "\$" is a literal dollar sign.
 //   Interpolate(extraVars?)         - expand ${VAR}/$VAR in all top-level string
 //                                     values (config keys, then extraVars, then env)
+//       Expansion budget, as cmark caps reference links: the text one LoadEnv or
+//       Interpolate call substitutes may total max(1 MiB, its input) - the .env
+//       text, or the summed length of the top-level string values Interpolate
+//       starts from - so values that repeat earlier ones cannot multiply. Once
+//       it is spent, the value being expanded and every later one that holds a
+//       reference are set to nil, as a value that does not parse loads as nil.
 //   static FromObject(obj)  →  Config instance from a plain object
 //
 // Reading (keys support dot notation: "section.key"):
@@ -72,8 +80,11 @@
 
 class Config {
     // Arrays and inline tables (TOML) or flow collections (YAML) nested deeper
-    // load as nil: a TOML level costs two call frames, and a fiber has 64.
+    // load as nil: a TOML level costs two call frames, and libraries budget 64.
     const MAX_NEST = 16;
+    // Containers nested deeper than this load as nil: the serializer spends
+    // about two frames per level too.
+    const MAX_DEPTH = 32;
 
     let p = nil;
     let _data: object = nil;
@@ -562,7 +573,27 @@ class Config {
             Config._cSkipIws(c);
             if (val == nil || Config._cCh(c) == "#") c.p = Config._eolAt(c.s, c.p, c.n);
         }
-        return data;
+        return Config._cutDeep(data);
+    }
+
+    // Sets every container nested past MAX_DEPTH to nil, breadth first: keys
+    // and indentation nest without the parser recursing, so only this bounds them.
+    fn static _cutDeep(root) {
+        let todo = [root];
+        let at = [1];
+        var i = 0;
+        while (i < len(todo)) {
+            let o = todo[i];
+            let d = at[i];
+            i++;
+            foreach (v, k in o) {
+                if (Type.Is(v, Type.Object) || Type.Is(v, Type.Array)) {
+                    if (d >= MAX_DEPTH) { o[k] = nil; }
+                    else { Array.Append(todo, v); Array.Append(at, d + 1); }
+                }
+            }
+        }
+        return root;
     }
 
     // =========================================================================
@@ -847,9 +878,10 @@ class Config {
     // A value goes on over the lines after it: a flow collection until it
     // closes, a scalar while they sit deeper than its key (or its "- "); a
     // blank line folds to "\n", a line break to a space. Returns {s, next}.
+    // drop[i] is the lowest bracket balance the lines from i reach (_yDrops).
     // shortcut: comments are cut line by line, so " #" on a quoted scalar's
     // second line ends it; carry the quote state over if that shows up.
-    fn static _yJoin(lines, i:int, s:string, ind:int) {
+    fn static _yJoin(lines, drop:[int], i:int, s:string, ind:int) {
         var v = s;
         var col = ind;
         if (v == "-" || String.StartsWith(v, "- ")) {
@@ -865,6 +897,7 @@ class Config {
         }
         if (v == "" || Config._yIsBlockHeader(v)) { return { s: s, next: i }; }
         var open = (String.StartsWith(v, "[") || String.StartsWith(v, "{")) ? Config._yOpen(v, 0) : 0;
+        if (open > 0 && open + drop[i] > 0) { return { s: s, next: i }; }   // never closes: no scan to the end per line
         var out = s;
         var blanks = 0;
         let start = i;
@@ -886,6 +919,20 @@ class Config {
     }
 
     // How many flow collections stand open after s, given `open` before it.
+    // For each line i, the lowest bracket balance lines i, i+1, ... reach, as
+    // _yJoin counts them; the end of the text is out of reach.
+    fn static _yDrops(lines): [int] {
+        let n = len(lines);
+        let drop: [int] = Array.Create(n + 1, Type.Int);
+        drop[n] = 1 << 40;
+        var j = n - 1;
+        while (j >= 0) {
+            drop[j] = Config._yOpen(String.Trim(Config._yStripComment(lines[j])), 0) + Math.Min(0, drop[j + 1]);
+            j--;
+        }
+        return drop;
+    }
+
     fn static _yOpen(s:string, open:int): int {
         var dq = false;
         var sq = false;
@@ -955,6 +1002,7 @@ class Config {
     fn static _parseYaml(src:string) {
         let lines = String.SplitLines(src);
         let nlines = len(lines);
+        let drop = Config._yDrops(lines);
         let root = {};
         // Stack frame: {indent, obj, stype, pending, pind}
         //   indent:  min indent of items in this container (-1 = root)
@@ -970,7 +1018,7 @@ class Config {
             var s   = String.Trim(Config._yStripComment(line));
             // Skip blanks, comments, and document markers
             if (s != "" && s != "---" && s != "...") {
-                let joined = Config._yJoin(lines, i, s, ind);
+                let joined = Config._yJoin(lines, drop, i, s, ind);
                 s = joined.s; i = joined.next;
                 let isItem = String.StartsWith(s, "- ") || s == "-";
                 // Pop frames whose items live at a deeper indent than current line;
@@ -996,7 +1044,7 @@ class Config {
                         i = r.next;
                     } else {
                         // Its lines go on while deeper than the key, not than its first line.
-                        let more = Config._yJoin(lines, i, s, top.pind);
+                        let more = Config._yJoin(lines, drop, i, s, top.pind);
                         top.obj[top.pending] = Config._yScalar(more.s);
                         i = more.next;
                     }
@@ -1085,7 +1133,7 @@ class Config {
                 }
             }
         }
-        return root;
+        return Config._cutDeep(root);
     }
 
     // =========================================================================
@@ -1116,7 +1164,8 @@ class Config {
 
     // Expand ${VAR}, ${VAR:-default} and $VAR references in a string. "\$" is a
     // literal dollar sign. Undefined variables become "" (or their default).
-    fn static _expandVars(s:string, dataObj, extraVars): string {
+    // budget.left is what substitutions may still add; nil once it is spent.
+    fn static _expandVars(s:string, dataObj, extraVars, budget): string {
         var out:string = "";
         var i:int      = 0;
         let n:int      = String.Length(s);
@@ -1142,7 +1191,10 @@ class Config {
                     }
                     var val = Config._lookupVar(name, dataObj, extraVars);
                     if (val == nil) { val = (def != nil) ? def : ""; }
-                    out = out + Convert.ToString(val);
+                    let t = Convert.ToString(val);
+                    budget.left -= String.Length(t);
+                    if (budget.left < 0) { return nil; }
+                    out = out + t;
                     i = close + 1;
                 }
             } else if (ch == "$" && Config._isIdentStart(nx)) {
@@ -1153,7 +1205,10 @@ class Config {
                     j++;
                 }
                 let val = Config._lookupVar(name, dataObj, extraVars);
-                out = out + ((val == nil) ? "" : Convert.ToString(val));
+                let t = (val == nil) ? "" : Convert.ToString(val);
+                budget.left -= String.Length(t);
+                if (budget.left < 0) { return nil; }
+                out = out + t;
                 i = j;
             } else {
                 out = out + ch;
@@ -1214,6 +1269,7 @@ class Config {
     // `interpolate` is true (referencing earlier keys + OS env).
     fn static _parseEnv(text:string, interpolate:bool): object {
         let result = {};
+        let budget = { left: Math.Max(String.Length(text), 1048576) };
         let lines = String.Split(text, "\n");
         foreach (rawLine in lines) {
             var line = String.Trim(rawLine);
@@ -1239,7 +1295,7 @@ class Config {
                     } else {
                         val = String.Trim(Config._stripInlineComment(tv));
                     }
-                    if (doInterp) { val = Config._expandVars(val, result, nil); }
+                    if (doInterp) { val = Config._expandVars(val, result, nil, budget); }
                     if (key != "") { result[key] = val; }
                 }
             }
@@ -1265,10 +1321,13 @@ class Config {
     // against the config itself, optional extraVars, then the OS environment.
     fn Interpolate(extraVars?): instance {
         let keys = Object.Keys(this._data);
+        var size = 0;
+        foreach (k in keys) { if (Type.Is(this._data[k], Type.String)) { size += String.Length(this._data[k]); } }
+        let budget = { left: Math.Max(size, 1048576) };
         foreach (k in keys) {
             let v = this._data[k];
             if (Type.Is(v, Type.String)) {
-                this._data[k] = Config._expandVars(v, this._data, extraVars ?? nil);
+                this._data[k] = Config._expandVars(v, this._data, extraVars ?? nil, budget);
             }
         }
         return this;

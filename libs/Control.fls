@@ -1,0 +1,545 @@
+// =============================================================================
+// Control.fls - Feedback control and state estimation for sensors and actuators: a PID controller with output
+//   limits and anti-windup, a linear Kalman filter, and an AHRS that fuses gyroscope, accelerometer and
+//   magnetometer readings into an orientation. Made to sit between the hardware libraries (I2c, Spi, Gpio,
+//   Modbus, GPS) and whatever they drive.
+// Version: 1.0
+// Category: math
+// Keywords: control pid kalman filter estimation imu ahrs orientation sensor fusion quaternion robotics
+//
+// Usage:
+//   import { Pid, Kalman, Ahrs } from library("Control", "1.0");
+//
+//   // PID: hold a heater at 60 degrees with a duty cycle of 0..1
+//   let pid = new Pid(0.08, 0.01, 0.0);
+//   pid.SetLimits(0.0, 1.0);
+//   let duty = pid.Update(60.0, temperature, 0.5);     // setpoint, measurement, seconds since the last call
+//
+//   // Kalman: position and velocity from noisy position readings every 0.1 s
+//   let kf = new Kalman(2, 1);                         // 2 states, 1 measurement
+//   kf.SetTransition([1.0, 0.1, 0.0, 1.0]);            // flat row-major, as Numerics' LinAlg
+//   kf.SetObservation([1.0, 0.0]);
+//   kf.SetProcessNoise([0.0001, 0.0, 0.0, 0.01]);
+//   kf.SetMeasurementNoise([4.0]);
+//   kf.Predict();
+//   kf.Update([position]);
+//   let velocity = kf.State()[1];
+//
+//   // AHRS: orientation from a 9-axis IMU sampled at 100 Hz
+//   let ahrs = new Ahrs(1.0, 0.05);
+//   ahrs.UpdateMag(gx, gy, gz, ax, ay, az, mx, my, mz, 0.01);
+//   let heading = ahrs.Yaw();
+//
+// Pid(kp, ki, kd) - the gains are the public fields kp, ki and kd; change them at any time without a bump:
+//   Update(setpoint, measurement, dt)   -> float   the new output; dt <= 0 returns the last one
+//   SetLimits(lo, hi)                   -> bool    clamp the output; the integral stops at the limits
+//   SetDerivativeFilter(tau)            -> bool    low-pass the derivative with time constant tau seconds
+//   Reset()                                        forget the integral and the last measurement
+//   The derivative acts on the measurement, not the error, so a setpoint step gives no derivative kick.
+//
+// Kalman(n, m) - n states, m measurements; throws if either is below 1. Starts with x = 0, P = I, F = I,
+// H observing the first m states, Q = 0 and R = I. Matrices are flat row-major arrays; every setter
+// returns false, changing nothing, on a wrong length:
+//   SetTransition(F n×n) / SetObservation(H m×n) / SetProcessNoise(Q n×n) / SetMeasurementNoise(R m×m)
+//   SetControl(B n×k)                   -> bool    k = len(B) / n inputs, for PredictControl
+//   SetState(x n) / SetCovariance(P n×n) -> bool
+//   Predict()                                      x = F·x, P = F·P·Fᵀ + Q
+//   PredictControl(u k)                 -> bool    the same with x = F·x + B·u
+//   Update(z m)                         -> bool    correct with a measurement; false if z is the wrong
+//                                                  length or H·P·Hᵀ + R is not positive definite
+//   State() / Covariance()              -> array   copies of x and P
+//   P is updated in Joseph form and kept symmetric, so it stays positive definite under rounding.
+//
+// Ahrs(kp, ki) - Mahony's complementary filter on a unit quaternion, the magnetometer correcting heading only (so a
+// magnetic disturbance never tilts the horizon). kp (1/s, about 1) sets how fast the accelerometer and magnetometer
+// pull the estimate; ki (about 0.05, or 0) learns a constant gyroscope bias:
+//   Update(gx, gy, gz, ax, ay, az, dt)              6-axis: roll and pitch; yaw from the gyroscope only
+//   UpdateMag(gx, gy, gz, ax, ay, az, mx, my, mz, dt)  9-axis: yaw held to magnetic north too
+//   Roll() / Pitch() / Yaw()            -> float   radians; yaw counterclockwise from magnetic north
+//   Quaternion()                        -> array   [w, x, y, z], rotating sensor axes into the earth frame
+//                                                  (Math3D's Quat functions take it as it is)
+//   Reset()                                        back to unaligned
+//   Gyroscope in rad/s; accelerometer and magnetometer in any unit (only their direction is used), a zero
+//   reading skipping its correction. The earth frame is x magnetic north, z up: a level sensor at rest reads
+//   accel (0, 0, +g). The sensor's own axes must be right-handed and match each other - remap them first.
+//   The first update with a usable accelerometer reading sets the orientation from it (and the magnetometer)
+//   at once, so there is no start-up drift. Magnetometer calibration (hard and soft iron) is the caller's.
+// =============================================================================
+
+// ============================================================
+//  Kalman kernels: flat row-major [float] matrices, no allocation.
+// ============================================================
+
+fn _ct_copy(a: [float], c: [float], n: int): int {
+    iter(i from 0 to n) { c[i] = a[i]; }
+    return n;
+}
+
+// C(n×p) = A(n×m)·B(m×p)
+fn _ct_mul(a: [float], b: [float], c: [float], n: int, m: int, p: int): int {
+    let i: int = 0;
+    while (i < n) {
+        let j: int = 0;
+        while (j < p) {
+            let s: float = 0.0;
+            let k: int = 0;
+            while (k < m) { s = s + a[i * m + k] * b[k * p + j]; k++; }
+            c[i * p + j] = s;
+            j++;
+        }
+        i++;
+    }
+    return 0;
+}
+
+// C(n×p) = A(n×m)·B(p×m)ᵀ
+fn _ct_mult(a: [float], b: [float], c: [float], n: int, m: int, p: int): int {
+    let i: int = 0;
+    while (i < n) {
+        let j: int = 0;
+        while (j < p) {
+            let s: float = 0.0;
+            let k: int = 0;
+            while (k < m) { s = s + a[i * m + k] * b[j * m + k]; k++; }
+            c[i * p + j] = s;
+            j++;
+        }
+        i++;
+    }
+    return 0;
+}
+
+// out (n) = A(n×m)·v
+fn _ct_mv(a: [float], v: [float], out: [float], n: int, m: int): int {
+    let i: int = 0;
+    while (i < n) {
+        let s: float = 0.0;
+        let k: int = 0;
+        while (k < m) { s = s + a[i * m + k] * v[k]; k++; }
+        out[i] = s;
+        i++;
+    }
+    return 0;
+}
+
+// a += b (cnt entries)
+fn _ct_addto(a: [float], b: [float], cnt: int): int {
+    iter(i from 0 to cnt) { a[i] = a[i] + b[i]; }
+    return 0;
+}
+
+// a (n×n) = (a + aᵀ) / 2
+fn _ct_sym(a: [float], n: int): int {
+    let i: int = 0;
+    while (i < n) {
+        let j: int = i + 1;
+        while (j < n) {
+            let s: float = 0.5 * (a[i * n + j] + a[j * n + i]);
+            a[i * n + j] = s;
+            a[j * n + i] = s;
+            j++;
+        }
+        i++;
+    }
+    return 0;
+}
+
+// a (n×n) = I - a
+fn _ct_iminus(a: [float], n: int): int {
+    iter(i from 0 to n * n) { a[i] = 0.0 - a[i]; }
+    iter(i from 0 to n) { a[i * n + i] = a[i * n + i] + 1.0; }
+    return 0;
+}
+
+// L (m×m, lower) with L·Lᵀ = s. 0 if s is not positive definite, else 1.
+fn _ct_chol(s: [float], l: [float], m: int): int {
+    iter(i from 0 to m * m) { l[i] = 0.0; }
+    let j: int = 0;
+    while (j < m) {
+        let d: float = s[j * m + j];
+        let k: int = 0;
+        while (k < j) { d = d - l[j * m + k] * l[j * m + k]; k++; }
+        if (!(d > 0.0)) { return 0; }
+        let ljj: float = Math.Sqrt(d);
+        l[j * m + j] = ljj;
+        let i: int = j + 1;
+        while (i < m) {
+            let t: float = s[i * m + j];
+            k = 0;
+            while (k < j) { t = t - l[i * m + k] * l[j * m + k]; k++; }
+            l[i * m + j] = t / ljj;
+            i++;
+        }
+        j++;
+    }
+    return 1;
+}
+
+// The gain K (n×m) = P·Hᵀ·S⁻¹ from pht = P·Hᵀ and S = L·Lᵀ: S is symmetric, so row i of K solves S·k = row i of
+// pht. tmp: m scratch.
+fn _ct_gain(l: [float], pht: [float], kg: [float], tmp: [float], n: int, m: int): int {
+    let r: int = 0;
+    while (r < n) {
+        let i: int = 0;
+        while (i < m) {                                    // L·w = b
+            let t: float = pht[r * m + i];
+            let k: int = 0;
+            while (k < i) { t = t - l[i * m + k] * tmp[k]; k++; }
+            tmp[i] = t / l[i * m + i];
+            i++;
+        }
+        i = m - 1;
+        while (i >= 0) {                                   // Lᵀ·k = w
+            let t: float = tmp[i];
+            let k: int = i + 1;
+            while (k < m) { t = t - l[k * m + i] * kg[r * m + k]; k++; }
+            kg[r * m + i] = t / l[i * m + i];
+            i--;
+        }
+        r++;
+    }
+    return 0;
+}
+
+// dst (cnt) = the numbers of a, if a is an array of exactly cnt; false, dst untouched, otherwise.
+fn _ct_take(a: array, cnt: int, dst: array): bool {
+    if (type(a) != Type.Array || len(a) != cnt) return false;
+    iter(i from 0 to cnt) { dst[i] = a[i] + 0.0; }
+    return true;
+}
+
+// ============================================================
+//  PID controller
+// ============================================================
+
+class Pid {
+    let kp = 0.0;
+    let ki = 0.0;
+    let kd = 0.0;
+    let _lo = 0.0;
+    let _hi = 0.0;
+    let _tau = 0.0;
+    let _i = 0.0;          // the integral term, ki already applied
+    let _d = 0.0;          // the (filtered) rate of change of the measurement, negated
+    let _prev = 0.0;
+    let _started = false;
+    let _out = 0.0;
+
+    fn Constructor(kp: float, ki: float, kd: float) {
+        this.kp = kp + 0.0;
+        this.ki = ki + 0.0;
+        this.kd = kd + 0.0;
+        this._lo = -Math.Infinity;
+        this._hi = Math.Infinity;
+    }
+
+    // Clamp the output to [lo, hi]. false, changing nothing, if lo > hi.
+    fn SetLimits(lo: float, hi: float): bool {
+        if (!(lo <= hi)) return false;
+        this._lo = lo + 0.0;
+        this._hi = hi + 0.0;
+        if (this._i > this._hi) { this._i = this._hi; }
+        if (this._i < this._lo) { this._i = this._lo; }
+        return true;
+    }
+
+    // Low-pass the derivative term with time constant tau seconds (0 = off). false for a negative tau.
+    fn SetDerivativeFilter(tau: float): bool {
+        if (!(tau >= 0.0)) return false;
+        this._tau = tau + 0.0;
+        return true;
+    }
+
+    fn Reset() {
+        this._i = 0.0;
+        this._d = 0.0;
+        this._started = false;
+        this._out = 0.0;
+    }
+
+    // The output for this sample: dt seconds since the last call. dt <= 0 returns the last output unchanged.
+    fn Update(setpoint: float, measurement: float, dt: float): float {
+        if (!(dt > 0.0)) return this._out;
+        let e: float = setpoint - measurement;
+        if (this._started) {
+            let raw: float = (this._prev - measurement) / dt;
+            this._d = this._tau > 0.0 ? this._d + (raw - this._d) * dt / (this._tau + dt) : raw;
+        }
+        this._prev = measurement + 0.0;
+        this._started = true;
+        let pd: float = this.kp * e + this.kd * this._d;
+        let di: float = this.ki * e * dt;
+        let u: float = pd + this._i + di;
+        // Anti-windup: integrating further into a saturated output only delays the recovery.
+        if ((u > this._hi && di > 0.0) || (u < this._lo && di < 0.0)) { di = 0.0; }
+        this._i = this._i + di;
+        u = pd + this._i;
+        if (u > this._hi) { u = this._hi; }
+        if (u < this._lo) { u = this._lo; }
+        this._out = u;
+        return u;
+    }
+}
+
+// ============================================================
+//  Linear Kalman filter
+// ============================================================
+
+class Kalman {
+    let _n = 0;
+    let _m = 0;
+    let _k = 0;
+    let _x: [float] = [];
+    let _P: [float] = [];
+    let _F: [float] = [];
+    let _H: [float] = [];
+    let _Q: [float] = [];
+    let _R: [float] = [];
+    let _B: [float] = [];
+    let _u: [float] = [];
+    let _t: [float] = [];      // scratch: n×n
+    let _a: [float] = [];      // n×n
+    let _pht: [float] = [];    // n×m
+    let _kg: [float] = [];     // n×m, the gain
+    let _kr: [float] = [];     // n×m
+    let _s: [float] = [];      // m×m
+    let _l: [float] = [];      // m×m
+    let _y: [float] = [];      // m
+    let _z: [float] = [];      // m
+    let _v: [float] = [];      // n
+
+    fn Constructor(n: int, m: int) {
+        if (n < 1 || m < 1) { throw(1, "Kalman: needs at least one state and one measurement"); }
+        this._n = n;
+        this._m = m;
+        this._x = Array.Create(n, Type.Float);
+        this._P = Array.Create(n * n, Type.Float);
+        this._F = Array.Create(n * n, Type.Float);
+        this._Q = Array.Create(n * n, Type.Float);
+        this._H = Array.Create(m * n, Type.Float);
+        this._R = Array.Create(m * m, Type.Float);
+        iter(i from 0 to n) { this._P[i * n + i] = 1.0; this._F[i * n + i] = 1.0; }
+        iter(i from 0 to m) { this._R[i * m + i] = 1.0; if (i < n) { this._H[i * n + i] = 1.0; } }
+        this._t = Array.Create(n * n, Type.Float);
+        this._a = Array.Create(n * n, Type.Float);
+        this._pht = Array.Create(n * m, Type.Float);
+        this._kg = Array.Create(n * m, Type.Float);
+        this._kr = Array.Create(n * m, Type.Float);
+        this._s = Array.Create(m * m, Type.Float);
+        this._l = Array.Create(m * m, Type.Float);
+        this._y = Array.Create(m, Type.Float);
+        this._z = Array.Create(m, Type.Float);
+        this._v = Array.Create(n, Type.Float);
+    }
+
+    fn SetTransition(f: array): bool { return _ct_take(f, this._n * this._n, this._F); }
+    fn SetObservation(h: array): bool { return _ct_take(h, this._m * this._n, this._H); }
+    fn SetProcessNoise(q: array): bool { return _ct_take(q, this._n * this._n, this._Q); }
+    fn SetMeasurementNoise(r: array): bool { return _ct_take(r, this._m * this._m, this._R); }
+    fn SetState(x: array): bool { return _ct_take(x, this._n, this._x); }
+    fn SetCovariance(p: array): bool { return _ct_take(p, this._n * this._n, this._P); }
+
+    // B (n×k): k = len(b) / n control inputs for PredictControl. false unless len(b) is a positive multiple of n.
+    fn SetControl(b: array): bool {
+        if (type(b) != Type.Array || len(b) == 0 || len(b) % this._n != 0) return false;
+        let k: int = len(b) / this._n;
+        let nb: [float] = Array.Create(len(b), Type.Float);
+        _ct_take(b, len(b), nb);
+        this._B = nb;
+        this._k = k;
+        this._u = Array.Create(k, Type.Float);
+        return true;
+    }
+
+    fn State(): array { return Array.Clone(this._x); }
+    fn Covariance(): array { return Array.Clone(this._P); }
+
+    // x = F·x, P = F·P·Fᵀ + Q
+    fn Predict() {
+        let n: int = this._n;
+        _ct_mv(this._F, this._x, this._v, n, n);
+        _ct_copy(this._v, this._x, n);
+        _ct_mul(this._F, this._P, this._t, n, n, n);
+        _ct_mult(this._t, this._F, this._P, n, n, n);
+        _ct_addto(this._P, this._Q, n * n);
+        _ct_sym(this._P, n);
+    }
+
+    // Predict with x = F·x + B·u. false, predicting nothing, without SetControl or with u not k long.
+    fn PredictControl(u: array): bool {
+        if (this._k == 0 || !_ct_take(u, this._k, this._u)) return false;
+        this.Predict();
+        _ct_mv(this._B, this._u, this._v, this._n, this._k);
+        _ct_addto(this._x, this._v, this._n);
+        return true;
+    }
+
+    // Correct the estimate with the measurement z. false, changing nothing, if z is not m long or the innovation
+    // covariance H·P·Hᵀ + R is not positive definite.
+    fn Update(z: array): bool {
+        let n: int = this._n;
+        let m: int = this._m;
+        if (!_ct_take(z, m, this._z)) return false;
+        _ct_mult(this._P, this._H, this._pht, n, n, m);       // P·Hᵀ
+        _ct_mul(this._H, this._pht, this._s, m, n, m);        // S = H·P·Hᵀ + R
+        _ct_addto(this._s, this._R, m * m);
+        if (_ct_chol(this._s, this._l, m) == 0) return false;
+        _ct_gain(this._l, this._pht, this._kg, this._y, n, m);
+        _ct_mv(this._H, this._x, this._y, m, n);              // innovation y = z - H·x
+        iter(i from 0 to m) { this._y[i] = this._z[i] - this._y[i]; }
+        _ct_mv(this._kg, this._y, this._v, n, m);
+        _ct_addto(this._x, this._v, n);
+        // Joseph form: P = (I - K·H)·P·(I - K·H)ᵀ + K·R·Kᵀ
+        _ct_mul(this._kg, this._H, this._a, n, m, n);
+        _ct_iminus(this._a, n);
+        _ct_mul(this._a, this._P, this._t, n, n, n);
+        _ct_mult(this._t, this._a, this._P, n, n, n);
+        _ct_mul(this._kg, this._R, this._kr, n, m, m);
+        _ct_mult(this._kr, this._kg, this._t, n, m, n);
+        _ct_addto(this._P, this._t, n * n);
+        _ct_sym(this._P, n);
+        return true;
+    }
+}
+
+// ============================================================
+//  AHRS: Mahony's filter, heading-only magnetometer
+// ============================================================
+
+class Ahrs {
+    let kp = 1.0;
+    let ki = 0.0;
+    let _q0 = 1.0;
+    let _q1 = 0.0;
+    let _q2 = 0.0;
+    let _q3 = 0.0;
+    let _ix = 0.0;         // integral feedback: the gyroscope bias learnt so far, negated
+    let _iy = 0.0;
+    let _iz = 0.0;
+    let _aligned = false;
+
+    fn Constructor(kp: float, ki: float) {
+        this.kp = kp + 0.0;
+        this.ki = ki + 0.0;
+    }
+
+    fn Reset() {
+        this._q0 = 1.0;
+        this._q1 = 0.0;
+        this._q2 = 0.0;
+        this._q3 = 0.0;
+        this._ix = 0.0;
+        this._iy = 0.0;
+        this._iz = 0.0;
+        this._aligned = false;
+    }
+
+    fn Update(gx: float, gy: float, gz: float, ax: float, ay: float, az: float, dt: float) {
+        this._step(gx, gy, gz, ax, ay, az, 0.0, 0.0, 0.0, dt);
+    }
+
+    fn UpdateMag(gx: float, gy: float, gz: float, ax: float, ay: float, az: float,
+                 mx: float, my: float, mz: float, dt: float) {
+        this._step(gx, gy, gz, ax, ay, az, mx, my, mz, dt);
+    }
+
+    fn Roll(): float {
+        let q0: float = this._q0; let q1: float = this._q1; let q2: float = this._q2; let q3: float = this._q3;
+        return Math.Atan2(2.0 * (q0 * q1 + q2 * q3), 1.0 - 2.0 * (q1 * q1 + q2 * q2));
+    }
+
+    fn Pitch(): float {
+        let s: float = 2.0 * (this._q0 * this._q2 - this._q1 * this._q3);
+        if (s > 1.0) { s = 1.0; }
+        if (s < -1.0) { s = -1.0; }
+        return Math.Asin(s);
+    }
+
+    fn Yaw(): float {
+        let q0: float = this._q0; let q1: float = this._q1; let q2: float = this._q2; let q3: float = this._q3;
+        return Math.Atan2(2.0 * (q0 * q3 + q1 * q2), 1.0 - 2.0 * (q2 * q2 + q3 * q3));
+    }
+
+    fn Quaternion(): array { return [this._q0, this._q1, this._q2, this._q3]; }
+
+    // Orientation straight from the accelerometer (roll, pitch) and the tilt-compensated magnetometer (yaw, or 0
+    // with no magnetometer): normalized a, m.
+    fn _align(ax: float, ay: float, az: float, mx: float, my: float, mz: float, useMag: bool) {
+        let roll: float = Math.Atan2(ay, az);
+        let pitch: float = Math.Atan2(0.0 - ax, Math.Sqrt(ay * ay + az * az));
+        let yaw: float = 0.0;
+        if (useMag) {
+            let cr: float = Math.Cos(roll); let sr: float = Math.Sin(roll);
+            let cp: float = Math.Cos(pitch); let sp: float = Math.Sin(pitch);
+            let hx: float = cp * mx + sp * (sr * my + cr * mz);
+            let hy: float = cr * my - sr * mz;
+            yaw = Math.Atan2(0.0 - hy, hx);
+        }
+        let cr2: float = Math.Cos(roll * 0.5); let sr2: float = Math.Sin(roll * 0.5);
+        let cp2: float = Math.Cos(pitch * 0.5); let sp2: float = Math.Sin(pitch * 0.5);
+        let cy2: float = Math.Cos(yaw * 0.5); let sy2: float = Math.Sin(yaw * 0.5);
+        this._q0 = cr2 * cp2 * cy2 + sr2 * sp2 * sy2;
+        this._q1 = sr2 * cp2 * cy2 - cr2 * sp2 * sy2;
+        this._q2 = cr2 * sp2 * cy2 + sr2 * cp2 * sy2;
+        this._q3 = cr2 * cp2 * sy2 - sr2 * sp2 * cy2;
+        this._aligned = true;
+    }
+
+    fn _step(gx: float, gy: float, gz: float, ax: float, ay: float, az: float,
+             mx: float, my: float, mz: float, dt: float) {
+        let an: float = Math.Sqrt(ax * ax + ay * ay + az * az);
+        let mn: float = Math.Sqrt(mx * mx + my * my + mz * mz);
+        let useMag: bool = mn > 0.0;
+        if (useMag) { mx = mx / mn; my = my / mn; mz = mz / mn; }
+        if (an > 0.0) {
+            ax = ax / an; ay = ay / an; az = az / an;
+            if (!this._aligned) { this._align(ax, ay, az, mx, my, mz, useMag); }
+            let q0: float = this._q0; let q1: float = this._q1; let q2: float = this._q2; let q3: float = this._q3;
+            // Gravity (up) as the estimate sees it, in sensor axes; the error is the rotation onto the measured one.
+            let vx: float = 2.0 * (q1 * q3 - q0 * q2);
+            let vy: float = 2.0 * (q0 * q1 + q2 * q3);
+            let vz: float = 1.0 - 2.0 * (q1 * q1 + q2 * q2);
+            let ex: float = ay * vz - az * vy;
+            let ey: float = az * vx - ax * vz;
+            let ez: float = ax * vy - ay * vx;
+            if (useMag) {
+                // Heading only (as PX4's estimator, not Mahony's cross product): the field's horizontal angle in
+                // earth axes is the heading error; turn about the vertical (v) by it. A magnetic disturbance then
+                // never tilts the horizon, and heading converges at kp whatever the field's dip.
+                let hx: float = mx * (1.0 - 2.0 * (q2 * q2 + q3 * q3)) + 2.0 * (my * (q1 * q2 - q0 * q3) + mz * (q1 * q3 + q0 * q2));
+                let hy: float = my * (1.0 - 2.0 * (q1 * q1 + q3 * q3)) + 2.0 * (mx * (q1 * q2 + q0 * q3) + mz * (q2 * q3 - q0 * q1));
+                let yerr: float = Math.Atan2(hy, hx);
+                ex = ex - yerr * vx;
+                ey = ey - yerr * vy;
+                ez = ez - yerr * vz;
+            }
+            if (this.ki > 0.0) {
+                this._ix = this._ix + this.ki * ex * dt;
+                this._iy = this._iy + this.ki * ey * dt;
+                this._iz = this._iz + this.ki * ez * dt;
+            } else {
+                this._ix = 0.0;
+                this._iy = 0.0;
+                this._iz = 0.0;
+            }
+            gx = gx + this.kp * ex + this._ix;
+            gy = gy + this.kp * ey + this._iy;
+            gz = gz + this.kp * ez + this._iz;
+        }
+        let a: float = this._q0; let b: float = this._q1; let c: float = this._q2; let d: float = this._q3;
+        let h: float = 0.5 * dt;
+        let n0: float = a + h * (0.0 - b * gx - c * gy - d * gz);
+        let n1: float = b + h * (a * gx + c * gz - d * gy);
+        let n2: float = c + h * (a * gy - b * gz + d * gx);
+        let n3: float = d + h * (a * gz + b * gy - c * gx);
+        let nn: float = Math.Sqrt(n0 * n0 + n1 * n1 + n2 * n2 + n3 * n3);
+        if (nn > 0.0) {
+            this._q0 = n0 / nn;
+            this._q1 = n1 / nn;
+            this._q2 = n2 / nn;
+            this._q3 = n3 / nn;
+        }
+    }
+}
+
+export { Pid, Kalman, Ahrs };

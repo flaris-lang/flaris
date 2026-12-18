@@ -1,0 +1,555 @@
+// test_msgpack.fls - Test suite for MsgPack.fls (MessagePack)
+//
+// The oracles are generated, not typed: tests/msgpack/msgpack-test-suite.json is msgpack-test-suite (Yusuke
+// Kawasaki, MIT; every accepted encoding of 85 values, the shortest first), tests/msgpack/roundtrip.json holds
+// seeded random values with their shortest and one wider encoding from a Python encoder written from the spec
+// (both by tests/make_msgpack_fixtures.py). On top: the value mapping, 64 KiB width boundaries built here, the
+// timestamp extension, and hostile input (truncation at every offset, huge declared lengths, nesting, trailing
+// bytes, limits, byte flips).
+//
+// Run from the repo root: flarisvm tests/test_msgpack.fls --libs='./libs'
+
+import { MsgPack } from library("MsgPack", "1.0");
+import { Util } from library("Util", "1.0");
+
+global passed = 0;
+global failed = 0;
+
+fn chk(label: string, cond: bool) {
+    if (cond) { passed++; }
+    else { failed++; Console.WriteLine("[FAIL] " + label); }
+}
+
+fn chkEq(label: string, got, expected) {
+    if (got == expected) { passed++; }
+    else {
+        failed++;
+        Console.WriteLine("[FAIL] " + label + " - expected: " + str(expected) + "  got: " + str(got));
+    }
+}
+
+fn chkSame(label: string, got, expected) {
+    if (same(got, expected)) { passed++; }
+    else {
+        failed++;
+        Console.WriteLine("[FAIL] " + label + " - expected: " + Json.Stringify(expected) + "  got: " + Json.Stringify(got));
+    }
+}
+
+fn hex(b): string {
+    if (b == nil) { return "<nil>"; }
+    return Util.BinToHex(b);
+}
+
+fn unhex(s: string): block { return Util.HexToBin(String.Replace(s, "-", "")); }
+
+fn bitsOf(f: float): int {
+    let b = Buffer.Create(8, 1);
+    Buffer.WriteFloat64At(b, 0, f, true);
+    return Buffer.ReadU64At(b, 0, true);
+}
+
+fn floatOf(bitsHex: string): float { return Buffer.ReadFloat64At(unhex(bitsHex), 0, true); }
+
+// Structural equality: floats by their bits (so -0.0 and NaN compare exactly), blocks by bytes, objects by
+// key order and values.
+fn same(a, b): bool {
+    let t = type(a);
+    if (t != type(b)) { return false; }
+    if (t == Type.Float) { return bitsOf(a) == bitsOf(b); }
+    if (t == Type.Block) { return Buffer.Equals(a, b); }
+    if (t == Type.Array) {
+        if (len(a) != len(b)) { return false; }
+        iter (i from 0 to len(a)) { if (!same(a[i], b[i])) { return false; } }
+        return true;
+    }
+    if (t == Type.Object) {
+        let ka = Object.Keys(a);
+        let kb = Object.Keys(b);
+        if (len(ka) != len(kb)) { return false; }
+        iter (i from 0 to len(ka)) {
+            if (ka[i] != kb[i] || !same(a[ka[i]], b[kb[i]])) { return false; }
+        }
+        return true;
+    }
+    return a == b;
+}
+
+// ============================================================
+// msgpack-test-suite: every listed encoding decodes, Encode writes the first
+// ============================================================
+
+// A decimal past int64 max (the suite's bignums), which Decode must refuse.
+fn pastInt64(s: string): bool {
+    if (String.Substr(s, 0, 1) == "-") { return false; }
+    return len(s) > 19 || (len(s) == 19 && s > "9223372036854775807");
+}
+
+fn testSuite() {
+    Console.WriteLine("--- msgpack-test-suite ---");
+    let suite = Json.Parse(File.ReadText("tests/msgpack/msgpack-test-suite.json"));
+    let groups = Object.Keys(suite);
+    chkEq("suite groups", len(groups), 15);
+    // Where the suite's first form is not the one the shortest-form rule picks (both 9 bytes): MsgPack
+    // writes every non-negative int as uint, the suite lists int 64 first for 2^63 - 1.
+    let uintFirst = { "9223372036854775807": "cf7fffffffffffffff" };
+    var cases = 0;
+    var forms = 0;
+    iter (g from 0 to len(groups)) {
+        let list = suite[groups[g]];
+        iter (c from 0 to len(list)) {
+            let row = list[c];
+            cases++;
+            let encs = row.msgpack;
+            let first: string = String.Replace(encs[0], "-", "");
+            let kind = Object.Keys(row)[0];
+            let label = groups[g] + " #" + str(c);
+            if (Object.HasKey(row, "timestamp")) {
+                let ts = row.timestamp;
+                chkEq(label + " encode", hex(MsgPack.Encode(MsgPack.Timestamp(ts[0], ts[1]))), first);
+                iter (i from 0 to len(encs)) {
+                    forms++;
+                    let e = MsgPack.Decode(unhex(encs[i]));
+                    chk(label + " decodes to ext -1", e != nil && e.ext == -1);
+                    chkSame(label + " TimestampOf " + encs[i], MsgPack.TimestampOf(e),
+                            { seconds: ts[0], nanoseconds: ts[1] });
+                }
+                continue;
+            }
+            var want = nil;
+            if (Object.HasKey(row, "ext")) { want = MsgPack.Ext(row.ext[0], unhex(row.ext[1])); }
+            else if (Object.HasKey(row, "bignum")) {
+                if (!pastInt64(row.bignum)) { want = int(row.bignum); }
+            }
+            else if (Object.HasKey(row, "binary")) { want = unhex(row.binary); }
+            else { want = row[kind]; }
+            let refuse = Object.HasKey(row, "bignum") && pastInt64(row.bignum);
+            if (!refuse) {
+                let exp = Object.HasKey(row, "bignum") ? (Object.TryGet(uintFirst, row.bignum, nil) ?? first) : first;
+                chkEq(label + " encode " + Json.Stringify(want), hex(MsgPack.Encode(want)), exp);
+            }
+            iter (i from 0 to len(encs)) {
+                forms++;
+                let got = MsgPack.Decode(unhex(encs[i]));
+                if (refuse) { chk(label + " refuses " + encs[i], got == nil); }
+                else if (type(got) == Type.Float && type(want) == Type.Int) {
+                    chkEq(label + " decode " + encs[i], got, float(want));     // an int stored as a float
+                } else {
+                    chkSame(label + " decode " + encs[i], got, want);
+                }
+            }
+        }
+    }
+    chkEq("suite cases", cases, 85);
+    chkEq("suite encodings", forms, 233);
+}
+
+// ============================================================
+// Seeded random values from the Python spec encoder
+// ============================================================
+
+fn build(t) {
+    if (type(t) == Type.Array) {
+        let a = [];
+        iter (i from 0 to len(t)) { a.Append(build(t[i])); }
+        return a;
+    }
+    if (type(t) != Type.Object) { return t; }               // nil, true, false
+    if (Object.HasKey(t, "i")) { return int(t.i); }
+    if (Object.HasKey(t, "f")) { return floatOf(t.f); }
+    if (Object.HasKey(t, "s")) { return Buffer.ToString(unhex(t.s)); }
+    if (Object.HasKey(t, "b")) { return unhex(t.b); }
+    if (Object.HasKey(t, "e")) { return { ext: t.e, data: unhex(t.d) }; }
+    let o = {};
+    iter (i from 0 to len(t.m)) { o[Buffer.ToString(unhex(t.m[i][0]))] = build(t.m[i][1]); }
+    return o;
+}
+
+fn testRoundTrip() {
+    Console.WriteLine("--- random values (Python spec encoder) ---");
+    let rows = Json.Parse(File.ReadText("tests/msgpack/roundtrip.json"));
+    var okEnc = 0;
+    var okDec = 0;
+    var okWide = 0;
+    iter (i from 0 to len(rows)) {
+        let r = rows[i];
+        let v = build(r.v);
+        let e = hex(MsgPack.Encode(v));
+        if (e == r.hex) { okEnc++; } else { Console.WriteLine("  encode #" + str(i) + ": " + e + " want " + r.hex); }
+        if (same(MsgPack.Decode(unhex(r.hex)), v)) { okDec++; } else { Console.WriteLine("  decode #" + str(i)); }
+        if (same(MsgPack.Decode(unhex(r.wide)), v)) { okWide++; } else { Console.WriteLine("  wide #" + str(i)); }
+    }
+    chkEq("rows", len(rows), 240);
+    chkEq("Encode writes the shortest form", okEnc, len(rows));
+    chkEq("Decode reads it back", okDec, len(rows));
+    chkEq("Decode reads the wider forms", okWide, len(rows));
+}
+
+// ============================================================
+// Value mapping and width boundaries
+// ============================================================
+
+class Probe { let x = 1; }
+
+// head(Encode(v)) for a value whose encoding is a head of hlen bytes and then payload.
+fn head(v, hlen: int): string {
+    let e = MsgPack.Encode(v);
+    if (e == nil) { return "<nil>"; }
+    return hex(Buffer.Slice(e, 0, hlen));
+}
+
+fn testMapping() {
+    Console.WriteLine("--- value mapping ---");
+    chkEq("nil -> c0", hex(MsgPack.Encode(nil)), "c0");
+    chkEq("true -> c3", hex(MsgPack.Encode(true)), "c3");
+    chkEq("false -> c2", hex(MsgPack.Encode(false)), "c2");
+    chkEq("string -> fixstr", hex(MsgPack.Encode("IETF")), "a449455446");
+    chkEq("block -> bin 8", hex(MsgPack.Encode(unhex("01020304"))), "c40401020304");
+    chkEq("empty block -> c400", hex(MsgPack.Encode(Buffer.Create(0, 1))), "c400");
+    let wide = Buffer.Create(2, 2);
+    Buffer.WriteU16At(wide, 0, 258, true);
+    Buffer.WriteU16At(wide, 2, 772, true);
+    chkEq("wide block -> its 4 bytes", hex(MsgPack.Encode(wide)), "c40401020304");
+    let bin = unhex("00ff00");
+    chkEq("string with NUL and high bytes", hex(MsgPack.Encode(Buffer.ToString(bin))), "a300ff00");
+    chk("decoded NUL str keeps its bytes", MsgPack.Decode(unhex("a300ff00")) == Buffer.ToString(bin));
+
+    // ints: every width boundary, both directions
+    let ints = [0, 127, 128, 255, 256, 65535, 65536, 4294967295, 4294967296, 9223372036854775807,
+                -1, -32, -33, -128, -129, -32768, -32769, -2147483648, -2147483649, -9223372036854775807 - 1];
+    let heads = ["00", "7f", "cc80", "ccff", "cd0100", "cdffff", "ce00010000", "ceffffffff", "cf0000000100000000",
+                 "cf7fffffffffffffff", "ff", "e0", "d0df", "d080", "d1ff7f", "d18000", "d2ffff7fff", "d280000000",
+                 "d3ffffffff7fffffff", "d38000000000000000"];
+    iter (i from 0 to len(ints)) {
+        let v: int = ints[i];
+        let e = MsgPack.Encode(v);
+        chkEq("int " + str(v), hex(e), heads[i]);
+        chkEq("int " + str(v) + " round trip", MsgPack.Decode(e), v);
+    }
+    chk("uint 64 2^63 -> nil", MsgPack.Decode(unhex("cf8000000000000000")) == nil);
+    chk("uint 64 max -> nil", MsgPack.Decode(unhex("cfffffffffffffffff")) == nil);
+    chkEq("int 64 min", MsgPack.Decode(unhex("d38000000000000000")), -9223372036854775807 - 1);
+    chkEq("int 8 as a positive value", MsgPack.Decode(unhex("d07f")), 127);
+    chkEq("uint 32 high bit", MsgPack.Decode(unhex("ce80000000")), 2147483648);
+
+    // floats: float 32 when exact
+    chkEq("1.5 -> float 32", hex(MsgPack.Encode(1.5)), "ca3fc00000");
+    chkEq("1.1 -> float 64", hex(MsgPack.Encode(1.1)), "cb3ff199999999999a");
+    chkEq("-0.0 -> float 32", hex(MsgPack.Encode(-0.0)), "ca80000000");
+    chkEq("NaN -> ca7fc00000", hex(MsgPack.Encode(Math.NaN)), "ca7fc00000");
+    chkEq("Infinity -> float 32", hex(MsgPack.Encode(Math.Infinity)), "ca7f800000");
+    chkEq("-Infinity -> float 32", hex(MsgPack.Encode(-Math.Infinity)), "caff800000");
+    chkEq("1e300 -> float 64", hex(MsgPack.Encode(1.0e300)), "cb7e37e43c8800759c");
+    let nan = MsgPack.Decode(unhex("cb7ff8000000000001"));
+    chk("float 64 NaN decodes", type(nan) == Type.Float && Math.IsNaN(nan));
+
+    // lengths: 31/32, 15/16 and the 16-bit/32-bit edges, built here
+    chkEq("str 31 -> fixstr", head(String.Repeat("x", 31), 1), "bf");
+    chkEq("str 32 -> str 8", head(String.Repeat("x", 32), 2), "d920");
+    chkEq("str 255 -> str 8", head(String.Repeat("x", 255), 2), "d9ff");
+    chkEq("str 256 -> str 16", head(String.Repeat("x", 256), 3), "da0100");
+    chkEq("str 65535 -> str 16", head(String.Repeat("x", 65535), 3), "daffff");
+    chkEq("str 65536 -> str 32", head(String.Repeat("x", 65536), 5), "db00010000");
+    chkEq("bin 255 -> bin 8", head(Buffer.Create(255, 1), 2), "c4ff");
+    chkEq("bin 256 -> bin 16", head(Buffer.Create(256, 1), 3), "c50100");
+    chkEq("bin 65535 -> bin 16", head(Buffer.Create(65535, 1), 3), "c5ffff");
+    chkEq("bin 65536 -> bin 32", head(Buffer.Create(65536, 1), 5), "c600010000");
+    let a15 = [];
+    iter (i from 0 to 15) { a15.Append(i); }
+    chkEq("array 15 -> fixarray", head(a15, 1), "9f");
+    a15.Append(15);
+    chkEq("array 16 -> array 16", head(a15, 3), "dc0010");
+    let o15 = {};
+    iter (i from 0 to 15) { o15["k" + str(i)] = i; }
+    chkEq("map 15 -> fixmap", head(o15, 1), "8f");
+    o15["k15"] = 15;
+    chkEq("map 16 -> map 16", head(o15, 3), "de0010");
+    let big = [];
+    let bigMap = {};
+    iter (i from 0 to 65535) { big.Append(i & 7); bigMap[str(i)] = i & 7; }
+    let e65535 = MsgPack.Encode(big);
+    chkEq("array 65535 -> array 16", hex(Buffer.Slice(e65535, 0, 3)), "dcffff");
+    chkSame("array 65535 round trip", MsgPack.Decode(e65535), big);
+    let m65535 = MsgPack.Encode(bigMap);
+    chkEq("map 65535 -> map 16", hex(Buffer.Slice(m65535, 0, 3)), "deffff");
+    chkEq("map 65535 round trip", len(Object.Keys(MsgPack.Decode(m65535))), 65535);
+    big.Append(1);
+    bigMap["65535"] = 1;
+    let e65536 = MsgPack.Encode(big);
+    chkEq("array 65536 -> array 32", hex(Buffer.Slice(e65536, 0, 5)), "dd00010000");
+    chkSame("array 65536 round trip", MsgPack.Decode(e65536), big);
+    let m65536 = MsgPack.Encode(bigMap);
+    chkEq("map 65536 -> map 32", hex(Buffer.Slice(m65536, 0, 5)), "df00010000");
+    chkEq("map 65536 round trip", len(Object.Keys(MsgPack.Decode(m65536))), 65536);
+    chkEq("str 65536 round trip", len(MsgPack.Decode(MsgPack.Encode(String.Repeat("y", 65536)))), 65536);
+
+    // maps
+    let d = MsgPack.Decode(unhex("82a16101a162920203"));
+    chkSame("map -> object", Object.Keys(d), ["a", "b"]);
+    chkEq("  value", d.b[1], 3);
+    let ik = MsgPack.Decode(unhex("820102ff03"));
+    chkSame("int keys -> decimal strings", Object.Keys(ik), ["1", "-1"]);
+    chkEq("  value", ik["-1"], 3);
+    chk("repeated key -> nil", MsgPack.Decode(unhex("82a16101a16102")) == nil);
+    chk("\"1\" next to 1 -> nil", MsgPack.Decode(unhex("82a131010102")) == nil);
+    chk("nil key -> nil", MsgPack.Decode(unhex("81c001")) == nil);
+    chk("bin key -> nil", MsgPack.Decode(unhex("81c4016101")) == nil);
+    chk("float key -> nil", MsgPack.Decode(unhex("81ca3f80000001")) == nil);
+    chk("array key -> nil", MsgPack.Decode(unhex("819001")) == nil);
+    chk("bool key -> nil", MsgPack.Decode(unhex("81c301")) == nil);
+    chk("ext key -> nil", MsgPack.Decode(unhex("81d4010101")) == nil);
+    chkEq("plain Encode keeps insertion order", hex(MsgPack.Encode({ b: 1, a: 2 })), "82a16201a16102");
+
+    // ext
+    let lens = [0, 1, 2, 3, 4, 8, 16, 17, 255, 256, 65535, 65536];
+    let extHeads = ["c70005", "d405", "d505", "c70305", "d605", "d705", "d805", "c71105", "c7ff05", "c8010005",
+                    "c8ffff05", "c90001000005"];
+    iter (i from 0 to len(lens)) {
+        let x = MsgPack.Ext(5, Buffer.Create(lens[i], 1));
+        let e = MsgPack.Encode(x);
+        let hl: int = len(extHeads[i]) / 2;
+        chkEq("ext of " + str(lens[i]) + " bytes", hex(Buffer.Slice(e, 0, hl)), extHeads[i]);
+        chkEq("  length", len(e), hl + lens[i]);
+        chkSame("  round trip", MsgPack.Decode(e), x);
+    }
+    chkEq("ext type -128", hex(MsgPack.Encode(MsgPack.Ext(-128, "a"))), "d48061");
+    chkEq("ext type 127", hex(MsgPack.Encode(MsgPack.Ext(127, "a"))), "d47f61");
+    chkSame("ext decodes signed type", MsgPack.Decode(unhex("d4ff00")), { ext: -1, data: unhex("00") });
+    chkSame("Ext takes a string", MsgPack.Ext(1, "ab"), { ext: 1, data: unhex("6162") });
+    chk("Ext type 128 -> nil", MsgPack.Ext(128, "a") == nil);
+    chk("Ext type -129 -> nil", MsgPack.Ext(-129, "a") == nil);
+    chk("Ext float type -> nil", MsgPack.Ext(1.0, "a") == nil);
+    chk("Ext int data -> nil", MsgPack.Ext(1, 5) == nil);
+    chk("Ext nil data -> nil", MsgPack.Ext(1, nil) == nil);
+    chkEq("ext-like object with a string data is a map", hex(MsgPack.Encode({ ext: 1, data: "a" })),
+          "82a365787401a464617461a161");
+    chkEq("ext-like object with type 200 is a map", hex(MsgPack.Encode({ ext: 200, data: unhex("01") })),
+          "82a3657874ccc8a464617461c40101");
+    chkEq("three keys is a map", head({ ext: 1, data: unhex("01"), x: 2 }, 1), "83");
+
+    chk("function -> nil", MsgPack.Encode(chk) == nil);
+    chk("function inside an array -> nil", MsgPack.Encode([1, chk]) == nil);
+    chk("function inside an object -> nil", MsgPack.Encode({ f: chk }) == nil);
+    chk("instance -> nil", MsgPack.Encode(new Probe()) == nil);
+    chk("char -> nil", MsgPack.Encode('c') == nil);
+
+    chkSame("decode from a string", MsgPack.Decode(Buffer.ToString(unhex("93010203"))), [1, 2, 3]);
+    let w = Buffer.Create(2, 2);
+    Buffer.WriteU16At(w, 0, 37633, true);          // 93 01
+    Buffer.WriteU16At(w, 2, 515, true);            // 02 03
+    chkSame("decode a wide block by its bytes", MsgPack.Decode(w), [1, 2, 3]);
+    chk("0xc1 -> nil", MsgPack.Decode(unhex("c1")) == nil);
+    chk("0xc1 inside an array -> nil", MsgPack.Decode(unhex("9201c1")) == nil);
+}
+
+// ============================================================
+// Timestamp extension
+// ============================================================
+
+fn testTimestamp() {
+    Console.WriteLine("--- timestamp ---");
+    let t32 = MsgPack.Timestamp(1514862245, 0);
+    chkEq("32-bit form", hex(MsgPack.Encode(t32)), "d6ff5a4af6a5");
+    chkEq("64-bit form", hex(MsgPack.Encode(MsgPack.Timestamp(1514862245, 678901234))), "d7ffa1dcd7c85a4af6a5");
+    chkEq("2^32 seconds take the 64-bit form", len(MsgPack.Timestamp(4294967296, 0).data), 8);
+    chkEq("2^34 - 1 seconds, 64-bit", len(MsgPack.Timestamp(17179869183, 999999999).data), 8);
+    chkEq("2^34 seconds take the 96-bit form", len(MsgPack.Timestamp(17179869184, 0).data), 12);
+    chkEq("negative seconds: 96-bit only", hex(MsgPack.Encode(MsgPack.Timestamp(-1, 0))),
+          "c70cff00000000ffffffffffffffff");
+    chkEq("nanoseconds 999999999", MsgPack.TimestampOf(MsgPack.Timestamp(0, 999999999)).nanoseconds, 999999999);
+    chk("nanoseconds 10^9 -> nil", MsgPack.Timestamp(0, 1000000000) == nil);
+    chk("negative nanoseconds -> nil", MsgPack.Timestamp(0, -1) == nil);
+    chk("float seconds -> nil", MsgPack.Timestamp(1.5, 0) == nil);
+    chk("nil nanoseconds -> nil", MsgPack.Timestamp(1, nil) == nil);
+    let edges = [-9223372036854775807 - 1, -62167219200, -1, 0, 4294967295, 17179869183, 9223372036854775807];
+    iter (i from 0 to len(edges)) {
+        let s: int = edges[i];
+        chkSame("round trip " + str(s), MsgPack.TimestampOf(MsgPack.Decode(MsgPack.Encode(MsgPack.Timestamp(s, 7)))),
+                { seconds: s, nanoseconds: 7 });
+    }
+    chkSame("TimestampOf 32-bit", MsgPack.TimestampOf(t32), { seconds: 1514862245, nanoseconds: 0 });
+    // nanoseconds 10^9 in the 64-bit form (3b9aca00 << 2 = ee6b2800) and in the 96-bit form
+    chk("64-bit with 10^9 ns -> nil", MsgPack.TimestampOf(MsgPack.Ext(-1, unhex("ee6b280000000000"))) == nil);
+    chk("64-bit with 999999999 ns", MsgPack.TimestampOf(MsgPack.Ext(-1, unhex("ee6b27fc00000000"))) != nil);
+    chk("96-bit with 10^9 ns -> nil", MsgPack.TimestampOf(MsgPack.Ext(-1, unhex("3b9aca000000000000000000"))) == nil);
+    chk("wrong ext type -> nil", MsgPack.TimestampOf(MsgPack.Ext(1, unhex("00000000"))) == nil);
+    chk("5 bytes -> nil", MsgPack.TimestampOf(MsgPack.Ext(-1, unhex("0000000000"))) == nil);
+    chk("16 bytes -> nil", MsgPack.TimestampOf(MsgPack.Ext(-1, Buffer.Create(16, 1))) == nil);
+    chk("string data -> nil", MsgPack.TimestampOf({ ext: -1, data: "abcd" }) == nil);
+    chk("float type -> nil", MsgPack.TimestampOf({ ext: -1.0, data: unhex("00000000") }) == nil);
+    chk("not an object -> nil", MsgPack.TimestampOf(5) == nil);
+    chk("nil -> nil", MsgPack.TimestampOf(nil) == nil);
+}
+
+// ============================================================
+// Hostile input
+// ============================================================
+
+fn nested(open: string, d: int, leaf: string): block {
+    return unhex(String.Repeat(open, d) + leaf);
+}
+
+global _rng = 88172645463325252;
+
+fn rnd(n: int): int {
+    var x: int = _rng;
+    x = x ^ (x << 13);
+    x = x ^ (x >>> 7);
+    x = x ^ (x << 17);
+    _rng = x;
+    return (x >>> 1) % n;
+}
+
+fn testHostile() {
+    Console.WriteLine("--- hostile input ---");
+    let samples = [
+        MsgPack.Encode({ a: [1, -300, 1.5, 1.1, "text", unhex("0102"), nil, true, 70000, -70000, 5000000000],
+                         b: MsgPack.Timestamp(-1, 5), c: { d: MsgPack.Ext(3, "xyz") } }),
+        unhex("dc0002de0001a16101dd00000001d90161"), unhex("c70301707172"), unhex("cb7e37e43c8800759c"),
+        unhex("d3ffffffff00000000"), unhex("c50003010203"),
+    ];
+    var cut = 0;
+    var cuts = 0;
+    iter (s from 0 to len(samples)) {
+        let full = samples[s];
+        chk("sample " + str(s) + " decodes whole", MsgPack.Decode(full) != nil);
+        iter (n from 0 to len(full)) {
+            cuts++;
+            if (MsgPack.Decode(Buffer.Slice(full, 0, n)) == nil) { cut++; }
+        }
+        let more = Buffer.Create(0, 1);
+        Buffer.Append(more, full);
+        Buffer.Append(more, unhex("c0"));
+        chk("sample " + str(s) + " with a trailing byte -> nil", MsgPack.Decode(more) == nil);
+    }
+    chkEq("every truncation -> nil", cut, cuts);
+
+    let bad = [
+        "dbffffffff", "db7fffffff61", "c6ffffffff", "c67fffffff00", "c5ffff00", "c4ff00", "c9ffffffff01",
+        "c8ffff0100", "c7ff01", "ddffffffff", "dd7fffffff01", "dfffffffff", "df7fffffff0101", "dcffff", "deffff",
+        "dc000201", "de0001a161", "9201", "8101", "81a161", "d9", "da00", "db000000", "dc00", "dd000000",
+        "cc", "cd00", "ce000000", "cf00000000000000", "d0", "d100", "d2000000", "d300000000000000",
+        "ca000000", "cb00000000000000", "d4", "d401", "d50100", "d6010000", "d701", "d801", "c7", "c701",
+        "c1", "0000", "90c0", "c0c0", "a161ff",
+    ];
+    iter (i from 0 to len(bad)) {
+        chk("malformed or refused " + bad[i], MsgPack.Decode(unhex(bad[i])) == nil);
+    }
+    // a huge declared length against a short input is refused at once, without allocating
+    let t0 = Time.Ticks();
+    iter (i from 0 to 1000) { MsgPack.Decode(unhex("dd7fffffff01")); MsgPack.Decode(unhex("c67fffffff00")); }
+    chk("2000 huge declared lengths take under a second", Time.TicksToMs(Time.Ticks() - t0) < 1000.0);
+
+    // depth
+    chk("32 nested arrays decode", MsgPack.Decode(nested("91", 32, "00")) != nil);
+    chk("33 nested arrays -> nil", MsgPack.Decode(nested("91", 33, "00")) == nil);
+    chk("33 nested maps -> nil", MsgPack.Decode(nested("81a161", 33, "00")) == nil);
+    chk("32 nested array 16s", MsgPack.Decode(nested("dc0001", 32, "00")) != nil);
+    let extDeep = nested("91", 32, "d5056869");     // an ext is a leaf: depth 32 encodes back, as it decodes
+    let extBack = MsgPack.Encode(MsgPack.Decode(extDeep));
+    chk("an ext at depth 32 round-trips", extBack != nil && Buffer.Equals(extBack, extDeep));
+    chk("1000 nested arrays -> nil, no crash", MsgPack.Decode(nested("91", 1000, "00")) == nil);
+    chk("maxDepth 4: 4 levels", MsgPack.DecodeWith(nested("91", 4, "00"), { maxDepth: 4 }) != nil);
+    chk("maxDepth 4: 5 levels -> nil", MsgPack.DecodeWith(nested("91", 5, "00"), { maxDepth: 4 }) == nil);
+    chk("maxDepth 0: a scalar", MsgPack.DecodeWith(unhex("01"), { maxDepth: 0 }) == 1);
+    chk("maxDepth 0: an ext", MsgPack.DecodeWith(unhex("d40101"), { maxDepth: 0 }) != nil);
+    chk("maxDepth above 32 is lowered to 32", MsgPack.DecodeWith(nested("91", 40, "00"), { maxDepth: 1000 }) == nil);
+    var deep = 0;
+    iter (i from 0 to 32) { deep = [deep]; }
+    chk("Encode: 32 levels", MsgPack.Encode(deep) != nil);
+    chk("Encode: 33 levels -> nil", MsgPack.Encode([deep]) == nil);
+    let cyc = [1];
+    cyc.Append(cyc);
+    chk("Encode: self-referencing array -> nil", MsgPack.Encode(cyc) == nil);
+    cyc[1] = nil;
+    let cyo = { a: 1 };
+    cyo.self = cyo;
+    chk("Encode: self-referencing object -> nil", MsgPack.Encode(cyo) == nil);
+    cyo.self = nil;
+
+    // items and bytes
+    chk("maxItems 4 holds [1, 2, 3]", MsgPack.DecodeWith(unhex("93010203"), { maxItems: 4 }) != nil);
+    chk("maxItems 3 -> nil", MsgPack.DecodeWith(unhex("93010203"), { maxItems: 3 }) == nil);
+    chk("maxItems counts keys and values", MsgPack.DecodeWith(unhex("81a16101"), { maxItems: 2 }) == nil);
+    chk("maxItems 3 holds a 1-entry map", MsgPack.DecodeWith(unhex("81a16101"), { maxItems: 3 }) != nil);
+    chk("maxItems 1 holds an ext", MsgPack.DecodeWith(unhex("d40101"), { maxItems: 1 }) != nil);
+    chk("maxItems 0 -> nil", MsgPack.DecodeWith(unhex("01"), { maxItems: 0 }) == nil);
+    chkEq("a nil option takes its default", MsgPack.DecodeWith(unhex("01"), { maxDepth: nil, maxItems: nil }), 1);
+    chk("maxBytes 4 holds 4 bytes", MsgPack.DecodeWith(unhex("93010203"), { maxBytes: 4 }) != nil);
+    chk("maxBytes 3 -> nil", MsgPack.DecodeWith(unhex("93010203"), { maxBytes: 3 }) == nil);
+    chk("maxBytes applies to a string", MsgPack.DecodeWith("a", { maxBytes: 0 }) == nil);
+    chkSame("empty options take the defaults", MsgPack.DecodeWith(unhex("93010203"), {}), [1, 2, 3]);
+    chk("options must be an object", MsgPack.DecodeWith(unhex("01"), "x") == nil);
+    chk("option must be an int", MsgPack.DecodeWith(unhex("01"), { maxDepth: "3" }) == nil);
+    chk("option must not be negative", MsgPack.DecodeWith(unhex("01"), { maxItems: -1 }) == nil);
+    chk("Decode(nil) -> nil", MsgPack.Decode(nil) == nil);
+    chk("Decode(int) -> nil", MsgPack.Decode(42) == nil);
+    chk("Decode(array) -> nil", MsgPack.Decode([1]) == nil);
+    chk("Decode(empty) -> nil", MsgPack.Decode("") == nil);
+    chk("DecodeWith(nil, nil) -> nil", MsgPack.DecodeWith(nil, nil) == nil);
+
+    // seeded byte flips: nil or a value, never a raise
+    let base = samples[0];
+    var flips = 0;
+    var survived = 0;
+    iter (i from 0 to 3000) {
+        let m = Buffer.Slice(base, 0, len(base));
+        let k = 1 + rnd(3);
+        iter (j from 0 to k) { m[rnd(len(m))] = rnd(256); }
+        let v = MsgPack.Decode(m);
+        flips++;
+        if (v != nil) { survived++; }
+    }
+    chkEq("3000 byte-flipped inputs decode without a raise", flips, 3000);
+    chk("  some still decode, some are refused (" + str(survived) + ")", survived > 0 && survived < 3000);
+}
+
+// ============================================================
+// Benchmarks
+// ============================================================
+
+global _sink = 0;
+
+fn bench(name: string, f: fn, n: int) {
+    f(); f(); f();
+    let t0: int = Time.Ticks();
+    iter (i from 0 to n) { f(); }
+    let dt: int = Time.Ticks() - t0;
+    Console.WriteLine(
+        String.PadRight(name, 48),
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToMs(dt)]), 9), " ms  ",
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToUs(dt) / float(n)]), 11), " µs/call"
+    );
+}
+
+fn benchmarks() {
+    Console.WriteLine("");
+    Console.WriteLine("--- Benchmarks ---");
+    let pack = [];
+    iter (i from 0 to 100) {
+        pack.Append(["app.log", MsgPack.Timestamp(1700000000 + i, i * 1000),
+                     { host: "edge-07", level: i % 5, msg: "disk usage " + str(i) + "%",
+                       v: 20.0 + float(i % 40) / 4.0 }]);
+    }
+    let enc = MsgPack.Encode(pack);
+    bench("MsgPack.Encode (100 log entries)", fn() { _sink = _sink + len(MsgPack.Encode(pack)); }, 200);
+    bench("MsgPack.Decode (100 log entries)", fn() { _sink = _sink + len(MsgPack.Decode(enc)); }, 200);
+    bench("MsgPack.Encode (float 1.1)", fn() { _sink = _sink + len(MsgPack.Encode(1.1)); }, 20000);
+}
+
+fn Main() {
+    testSuite();
+    testRoundTrip();
+    testMapping();
+    testTimestamp();
+    testHostile();
+    benchmarks();
+    Console.WriteLine("");
+    Console.WriteLine("Tests run: " + str(passed + failed) + "  failed: " + str(failed));
+    if (failed == 0) {
+        Console.Ok("All MessagePack tests passed!");
+    } else {
+        Console.WriteLine("Some tests FAILED.");
+    }
+    return failed;
+}

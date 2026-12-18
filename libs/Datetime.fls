@@ -38,7 +38,8 @@
 //   Duration.FromDays(n)           Duration.FromWeeks(n)
 //   Duration.Parse(s)              - "1h30m", "2d4h", "90s" (whole numbers, units d h m s
 //                                    in that order, each at most once), "02:30:00" or
-//                                    "02:30" (HH:MM); a leading "-" negates; nil on error
+//                                    "02:30" (HH:MM, digits only, at most 12 for hours);
+//                                    a leading "-" negates; nil on error
 //   Duration.Between(a, b)         - b - a as a Duration
 //
 // Arithmetic (return new Duration):
@@ -161,7 +162,9 @@
 // Timezones() applies, each zone's current rule extended to every year: EU,
 // US/Canada, south-east Australia and New Zealand DST, and fixed offsets.
 // "local" reads $TZ (a zone name, a TZif path or a POSIX TZ string) or else
-// /etc/localtime, and falls back to Time.TimeZoneOffsetMins.
+// /etc/localtime, and falls back to Time.TimeZoneOffsetMins. Loaded zones are
+// cached by name, up to 1024 names, and past that the cache starts over: on a
+// case-insensitive disk every case variant of a name loads as a name of its own.
 //
 // Wall time to instant (Of, AddDays, AddMonths, StartOfDay, ...): a wall time
 // that a forward change skips moves forward by the length of the gap (02:30 on
@@ -173,6 +176,7 @@ global _DT_TZ = {};
 
 // Zones in use, loaded on first use: name → zone.
 global _DT_ZONES = {};
+const _DT_MAX_ZONES = 1024;   // past this many names the cache starts over: case variants each load on a case-insensitive disk
 
 // TZif directory; nil until first use, "" when TZif files are not read.
 global _DT_ZONEDIR = nil;
@@ -663,13 +667,11 @@ class Duration {
         let parts = String.Split(src, ":");
         if (len(parts) < 2 || len(parts) > 3) { return nil; }
 
-        let h  = Convert.TryParseInt(parts[0]);
-        let m  = Convert.TryParseInt(parts[1]);
-        let sv = 0;
-        if (len(parts) == 3) { sv = Convert.TryParseInt(parts[2]); }
-
-        if (h == nil || m == nil || sv == nil) { return nil; }
-        if (m < 0 || m > 59 || sv < 0 || sv > 59) { return nil; }
+        // Digits only, at most 12 a field: _UnitSecs reads "<digits>s" as the number, else -1.
+        let h  = Duration._UnitSecs(parts[0] + "s");
+        let m  = Duration._UnitSecs(parts[1] + "s");
+        let sv = (len(parts) == 3) ? Duration._UnitSecs(parts[2] + "s") : 0;
+        if (h < 0 || m < 0 || m > 59 || sv < 0 || sv > 59) { return nil; }
 
         let total = h * 3600 + m * 60 + sv;
         return new Duration(neg ? -total : total);
@@ -772,7 +774,7 @@ class TimeSpan {
             let main = TimeSpan.Parse(parts[0]);
             if (main == nil) return nil;
             let frac = Convert.TryParseInt(parts[1]);
-            if (frac == nil) return nil;
+            if (frac == nil || frac < 0) return nil;
             let ms = 0;
             if (len(parts[1]) == 1) ms = frac * 100;
             else if (len(parts[1]) == 2) ms = frac * 10;
@@ -788,7 +790,7 @@ class TimeSpan {
         let m = Convert.TryParseInt(parts[1]);
         let sec = Convert.TryParseInt(parts[2]);
         if (h == nil || m == nil || sec == nil) return nil;
-        if (m < 0 || m > 59 || sec < 0 || sec > 59) return nil;
+        if (h < 0 || m < 0 || m > 59 || sec < 0 || sec > 59) return nil;
         return new TimeSpan(sign * ((h * 3600.0 + m * 60.0 + sec) * 1000.0));
     }
 }
@@ -858,6 +860,7 @@ class DateTime {
         if (z == nil) {
             throw(1, "datetime: unknown timezone '" + str(tz) + "'. Call DateTime.Timezones() for the list.");
         }
+        if (len(_DT_ZONES) >= _DT_MAX_ZONES) { _DT_ZONES = {}; }
         _DT_ZONES[tz] = z;
         return z;
     }
@@ -979,36 +982,20 @@ class DateTime {
         return out;
     }
 
-    // Seconds east of UTC named by the zone designator of an ISO 8601
-    // date-time - the first "Z", "+" or "-" after the "T" - when it runs to the
-    // end of the string as "Z", "+hh:mm", "+hhmm" or "+hh" (or "-"); else 0.
-    fn static _IsoOffsetSecs(s:string): int {
-        let n = len(s);
-        let t = String.IndexOf(s, "T");
-        if (t < 0) { return 0; }
-        let p = String.IndexOfAnyFrom(s, "Zz+-", t + 1);
-        if (p < 0) { return 0; }
-        let sign = s[p];
-        if (sign != '+' && sign != '-') { return 0; }
-        let rest = n - p - 1;
-        if (rest != 2 && rest != 4 && rest != 5) { return 0; }
-        var mAt = p + 3;
-        if (rest == 5) {
-            if (s[p + 3] != ':') { return 0; }
-            mAt = p + 4;
-        }
-        let h1 = Char.Code(s[p + 1]) - 48;
-        let h2 = Char.Code(s[p + 2]) - 48;
-        var m1 = 0;
-        var m2 = 0;
-        if (rest > 2) {
-            m1 = Char.Code(s[mAt]) - 48;
-            m2 = Char.Code(s[mAt + 1]) - 48;
-        }
-        if (h1 < 0 || h1 > 2 || h2 < 0 || h2 > 9 || h1 * 10 + h2 > 23) { return 0; }
-        if (m1 < 0 || m1 > 5 || m2 < 0 || m2 > 9) { return 0; }
+    // Seconds east of UTC named by an ISO 8601 zone designator: "" or "Z"
+    // give 0, "+hh", "+hhmm" or "+hh:mm" (or "-") their offset, anything else nil.
+    fn static _IsoOffsetSecs(z:string): int|nil {
+        let n = len(z);
+        if (n == 0 || z == "Z" || z == "z") { return 0; }
+        if ((n != 3 && n != 5 && n != 6) || (z[0] != '+' && z[0] != '-') || (n == 6 && z[3] != ':')) { return nil; }
+        let h1 = Char.Code(z[1]) - 48;
+        let h2 = Char.Code(z[2]) - 48;
+        let m1 = (n == 3) ? 0 : Char.Code(z[n - 2]) - 48;
+        let m2 = (n == 3) ? 0 : Char.Code(z[n - 1]) - 48;
+        if (h1 < 0 || h1 > 2 || h2 < 0 || h2 > 9 || h1 * 10 + h2 > 23) { return nil; }
+        if (m1 < 0 || m1 > 5 || m2 < 0 || m2 > 9) { return nil; }
         let secs = (h1 * 10 + h2) * 3600 + (m1 * 10 + m2) * 60;
-        return (sign == '-' ? -secs : secs);
+        return (z[0] == '-' ? -secs : secs);
     }
 
     // Day of year (1–366) from a raw UTC timestamp.
@@ -1446,24 +1433,28 @@ class DateTime {
     // without one is read as UTC. Returns nil when s is not ISO 8601.
     fn static Parse(s:string, tz?:string): instance|nil {
         if (s == nil) { return nil; }
-        var ts = Time.Parse(s, "ISO");
-        // Only a bare 10-character date takes the midnight path: a longer
-        // string the ISO pattern refused, such as "2024-02-27 10:00", stays an
-        // error instead of losing its time of day.
-        if (ts == nil && len(s) == 10) { ts = Time.Parse(s + "T00:00:00", "ISO"); }
+        // Only a bare 10-character date is midnight: a string such as
+        // "2024-02-27 10:00" stays an error instead of losing its time of day.
+        let full = (len(s) == 10) ? s + "T00:00:00" : s;
+        let n = len(full);
+        if (n < 19) { return nil; }
+        let ts = Time.Parse(String.Substr(full, 0, 19), "ISO");
         if (ts == nil) { return nil; }
-        let dt = new DateTime(ts - DateTime._IsoOffsetSecs(s), (tz == nil ? "UTC" : tz));
         // Time.Parse reads whole seconds: the milliseconds of a fraction after
         // them are read here, a shorter fraction padded and a longer one cut.
-        if (len(s) > 20 && s[19] == '.') {
-            var ms = 0;
-            var digit = true;
-            iter (i from 0 to 3) {
-                digit = digit && 20 + i < len(s) && Char.IsDigit(s[20 + i]);
-                ms = ms * 10 + (digit ? Char.Code(s[20 + i]) - 48 : 0);
-            }
-            dt._ms = ms;
+        var at = 19;
+        var ms = 0;
+        if (at < n && full[at] == '.') {
+            let from = at + 1;
+            at = from;
+            while (at < n && Char.IsDigit(full[at])) { at++; }
+            if (at == from) { return nil; }
+            iter (i from 0 to 3) { ms = ms * 10 + (from + i < at ? Char.Code(full[from + i]) - 48 : 0); }
         }
+        let off = DateTime._IsoOffsetSecs(String.Substr(full, at, n - at));
+        if (off == nil) { return nil; }
+        let dt = new DateTime(ts - off, (tz == nil ? "UTC" : tz));
+        dt._ms = ms;
         return dt;
     }
 
@@ -1476,21 +1467,22 @@ class DateTime {
     }
 
     // Construct from calendar components interpreted in the given timezone.
-    // A day past the end of its month rolls over, as JavaScript's Date does:
-    // Of(2025, 2, 30, ...) is 2025-03-02. Fields Time.Parse cannot read at all
-    // (a 13th month, say) give the epoch.
+    // A day 29-31 past the end of its month rolls over, as JavaScript's Date
+    // does: Of(2025, 2, 30, ...) is 2025-03-02. Fields Time.Parse cannot read
+    // at all (a 13th month, a day 0 or 32, say) give the epoch.
     fn static Of(year:int, month:int, day:int, hour:int, minute:int, second:int, tz?:string): instance {
         let tzStr = (tz == nil ? "UTC" : tz);
+        if (day < 1 || day > 31) { return new DateTime(0, tzStr); }
+        // Time.Parse refuses a day its month does not have, so the rollover is
+        // counted from the 1st.
         let iso = String.PadLeft(str(year),   4, "0") + "-" +
-                  String.PadLeft(str(month),  2, "0") + "-" +
-                  String.PadLeft(str(day),    2, "0") + "T" +
+                  String.PadLeft(str(month),  2, "0") + "-01T" +
                   String.PadLeft(str(hour),   2, "0") + ":" +
                   String.PadLeft(str(minute), 2, "0") + ":" +
                   String.PadLeft(str(second), 2, "0");
-        let local = Time.Parse(iso, "ISO");
-        // A date Time.Parse refuses gives the epoch.
-        if (local == nil) { return new DateTime(0, tzStr); }
-        return new DateTime(DateTime._LocalToUtc(tzStr, local), tzStr);
+        let first = Time.Parse(iso, "ISO");
+        if (first == nil) { return new DateTime(0, tzStr); }
+        return new DateTime(DateTime._LocalToUtc(tzStr, first + (day - 1) * 86400), tzStr);
     }
 
     // ── Timezone registry ─────────────────────────────────────────────────────

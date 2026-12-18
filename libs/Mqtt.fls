@@ -398,6 +398,7 @@ class MqttSession {
     let lastError: string = "";
     let lastSend: int = 0;
     let pingSent: int = 0;
+    let connectBy: int = 0;        // while Open runs: the instant connecting must end by
 
     let writing: bool = false;
     let writeWaiters = [];
@@ -440,6 +441,7 @@ class MqttSession {
 
     // Socket, CONNECT and CONNACK; raises MqttError.
     fn Open() {
+        connectBy = (timeoutMs > 0) ? Time.Millis() + timeoutMs : 0; // 0: no limit
         let tls = Object.TryGet(opts, "tls", false) == true;
         var s = nil;
         if (tls) {
@@ -466,15 +468,17 @@ class MqttSession {
             this.Drop();
             throw _mqttErr("closed", "Mqtt: the broker closed the connection before CONNECT", 0);
         }
-        if (Stream.WaitReadable(sock, timeoutMs) == nil) {
+        let left = connectBy - Time.Millis();
+        if (Stream.WaitReadable(sock, (connectBy == 0) ? -1 : ((left > 0) ? left : 1)) == nil) {
             this.Drop();
             throw _mqttErr("timeout", "Mqtt: no CONNACK within " + str(timeoutMs) + " ms", 0);
         }
         let t = this.ReadPacket();
         if (t < 0) {
             let msg = lastError;
+            let timedOut = Stream.LastError() == 1;
             this.Drop();
-            throw _mqttErr((t == -1) ? "closed" : "protocol", "Mqtt: " + msg, 0);
+            throw _mqttErr((t == -2) ? "protocol" : (timedOut ? "timeout" : "closed"), "Mqtt: " + msg, 0);
         }
         if (t != _T_CONNACK || len(pbody) < 2) {
             this.Drop();
@@ -490,7 +494,17 @@ class MqttSession {
         // remembered from the old one would make its next message look like a
         // duplicate and be acknowledged but dropped.
         if (!sessionPresent) { qos2In = {}; }
+        connectBy = 0;
+        Stream.SetTimeout(sock, timeoutMs);
         connected = true;
+    }
+
+    // While Open runs, a read may wait only for what is left of timeoutMs: the socket's timeout counts silence,
+    // so a broker that trickles its CONNACK a byte at a time would outlast it.
+    fn _arm() {
+        if (connectBy == 0) { return; }
+        let left = connectBy - Time.Millis();
+        Stream.SetTimeout(sock, (left > 0) ? left : 1);
     }
 
     fn Drop() {
@@ -526,6 +540,7 @@ class MqttSession {
     // Read one packet into ptype, pflags and pbody: its type, -1 when the link
     // failed or closed, -2 when the packet is malformed (lastError says why).
     fn ReadPacket(): int {
+        this._arm();
         let b1 = Stream.ReadU8(sock);
         if (b1 == nil) { return this._linkFailed(); }
         var rem = 0;
@@ -533,6 +548,7 @@ class MqttSession {
         var i = 0;
         var more = true;
         while (more) {
+            this._arm();
             let d = Stream.ReadU8(sock);
             if (d == nil) { return this._linkFailed(); }
             rem += (d & 127) * mult;
@@ -548,9 +564,11 @@ class MqttSession {
             pbody = Buffer.Create(0, 1);
             return ptype;
         }
+        this._arm();
         var body = Stream.ReadBytes(sock, rem);
         if (body == nil) { return this._linkFailed(); }
         while (len(body) < rem) {
+            this._arm();
             let more2 = Stream.ReadBytes(sock, rem - len(body));
             if (more2 == nil) { return this._linkFailed(); }
             Buffer.Append(body, more2);

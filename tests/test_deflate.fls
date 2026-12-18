@@ -160,6 +160,28 @@ fn test_malformed() {
     check(Inflate.Zlib(bad, len(src)) == nil, "bad Adler-32 -> nil");
 }
 
+// Streams zlib rejects: each was accepted before (found by mutation fuzzing against Python's zlib).
+fn test_strict_streams() {
+    // A literal/length code with lengths left unused (zlib: "invalid literal/lengths set").
+    check(Inflate.Raw(Util.HexToBin("05c0010900000080a06dfd3f9508")) == nil && Inflate.LastError() == -2,
+          "an incomplete Huffman code -> nil, -2");
+    let hello = Buffer.FromString("hello");
+    // ISIZE 999 for "hello".
+    check(Inflate.Gzip(Util.HexToBin("1f8b08000000000002ffcb48cdc9c9070086a61036e7030000")) == nil && Inflate.LastError() == -2,
+          "a gzip length that does not match -> nil, -2");
+    // A whole member, then the first 10 bytes of another.
+    check(Inflate.Gzip(Util.HexToBin("1f8b08000000000002ffcb48cdc9c9070086a61036050000001f8b08000000000002ff")) == nil
+          && Inflate.LastError() == -1, "a gzip member cut short after a whole one -> nil, -1");
+    // FHCRC: the header's CRC-32 low 16 bits, 0000 where 12ab belongs.
+    check(Inflate.Gzip(Util.HexToBin("1f8b08020000000002ff0000cb48cdc9c9070086a6103605000000")) == nil && Inflate.LastError() == -2,
+          "a wrong gzip header CRC -> nil, -2");
+    check(same(Inflate.Gzip(Util.HexToBin("1f8b08020000000002ff12abcb48cdc9c9070086a6103605000000")), hello),
+          "a right gzip header CRC decodes");
+    // CINFO 15: a 2^22-byte window, which RFC 1950 does not allow.
+    check(Inflate.Zlib(Util.HexToBin("f800cb48cdc9c90700062c0215")) == nil, "a zlib window over 32 KiB -> nil");
+    check(same(Inflate.Zlib(Util.HexToBin("7801cb48cdc9c90700062c0215")), hello), "the same stream with CINFO 7 decodes");
+}
+
 // maxBytes replaces the 256 MiB cap, for every container and across gzip members.
 fn test_maxbytes() {
     let src = mk(100000, 0);
@@ -174,8 +196,72 @@ fn test_maxbytes() {
     check(Inflate.Gzip(two, nil, 150000) == nil && Inflate.LastError() == -3, "gzip members share one cap");
     let both = Inflate.Gzip(two, nil, 200000);
     check(both != nil && len(both) == 200000, "gzip members within the cap -> decoded");
+    // Each member counts as at least 4 KiB: 1-byte members (21 bytes each) cost a decoder start apiece and took
+    // 13 s for 33 MB of them. 16 fit in 64 KiB, the 17th does not.
+    let tiny = Deflate.Gzip(Buffer.FromString("x"));
+    let sixteen = Buffer.FromString(String.Repeat(Buffer.ToString(tiny), 16));
+    check(same(Inflate.Gzip(sixteen, nil, 65536), Buffer.FromString(String.Repeat("x", 16))), "16 tiny members in 64 KiB -> decoded");
+    let seventeen = Buffer.Concat(sixteen, tiny);
+    check(Inflate.Gzip(seventeen, nil, 65536) == nil && Inflate.LastError() == -3, "a 17th tiny member past 64 KiB -> nil, -3");
     // `expected` never exceeds the cap in force.
     check(Inflate.Zlib(z, 100000, 5000) == nil, "expected above maxBytes is clamped");
+}
+
+// Best of three runs of f, in ms. The checks below compare two shapes timed
+// side by side, so load slows both alike.
+fn bestMs(f): float {
+    var b = 1000000.0;
+    iter (r from 0 to 3) {
+        let t0 = Time.Ticks();
+        f();
+        let ms = Time.TicksToMs(Time.Ticks() - t0);
+        if (ms < b) { b = ms; }
+    }
+    return b;
+}
+
+// `unit` written `times` times, then `tail`.
+fn repeated(unit: array, times: int, tail: array): block {
+    let b = Buffer.Create(len(unit) * times + len(tail), 1);
+    iter (i from 0 to times) { iter (k from 0 to len(unit)) { b[i * len(unit) + k] = unit[k]; } }
+    iter (k from 0 to len(tail)) { b[len(unit) * times + k] = tail[k]; }
+    return b;
+}
+
+// The output buffer starts from a guess and grows, for stored and Huffman blocks alike.
+fn test_growth() {
+    let zeros = Buffer.Create(1200000, 1);
+    let stored = Inflate.Raw(Deflate.Stored(zeros), 0);
+    check(stored != nil && len(stored) == len(zeros) && Hash.Crc32(stored) == Hash.Crc32(zeros), "stored blocks past the first guess decode");
+    let text = mk(300000, 1);
+    let back = Inflate.Gzip(Deflate.Gzip(text));
+    check(back != nil && len(back) == len(text) && Hash.Crc32(back) == Hash.Crc32(text), "Huffman blocks past the first guess decode");
+}
+
+// A gzip member's buffer is guessed from the member, not from the input left
+// after it: trailing bytes once made every member allocate four times them.
+fn test_many_members() {
+    let one = Deflate.Gzip(Buffer.Create(0, 1));
+    let n = 2000;
+    let plain = Buffer.Create(len(one) * n, 1);
+    iter (i from 0 to n) { Buffer.Copy(one, 0, plain, i * len(one), len(one)); }
+    let tailed = Buffer.Create(len(plain) + 8388608, 1);
+    Buffer.Copy(plain, 0, tailed, 0, len(plain));
+    check(len(Inflate.Gzip(tailed)) == 0, "2000 empty members before 8 MiB of other bytes decode");
+    let tp = bestMs(fn() { Inflate.Gzip(plain); });
+    let tt = bestMs(fn() { Inflate.Gzip(tailed); });
+    check(tt < tp * 5, "trailing bytes do not slow each member (" + str(tp) + " ms vs " + str(tt) + " ms)");
+}
+
+// Back-to-back fixed blocks share one build of the fixed codes. 100000 empty
+// ones cost about what as many empty stored blocks do.
+fn test_fixed_block_runs() {
+    let fixed = repeated([2, 8, 32, 128, 0], 25000, [3, 0]);
+    let stored = repeated([0, 0, 0, 255, 255, 0, 0, 0, 255, 255, 0, 0, 0, 255, 255, 0, 0, 0, 255, 255], 25000, [1, 0, 0, 255, 255]);
+    check(len(Inflate.Raw(fixed, 0)) == 0 && len(Inflate.Raw(stored, 0)) == 0, "runs of empty blocks decode to nothing");
+    let tf = bestMs(fn() { Inflate.Raw(fixed, 0); });
+    let ts = bestMs(fn() { Inflate.Raw(stored, 0); });
+    check(tf < ts * 8, "fixed blocks cost about what stored ones do (" + str(tf) + " ms vs " + str(ts) + " ms)");
 }
 
 global SMALL_WORDS = ["the", "quick", "brown", "fox", "jumps", "over", "lazy", "dog",
@@ -305,7 +391,11 @@ fn Main() {
     test_compression_quality();
     test_block_types();
     test_malformed();
+    test_strict_streams();
     test_maxbytes();
+    test_growth();
+    test_many_members();
+    test_fixed_block_runs();
     test_small_repeated();
     test_fixed_blocks();
     test_benchmarks();

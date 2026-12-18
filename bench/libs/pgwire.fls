@@ -1,0 +1,105 @@
+// pgwire.fls - PgWire: decode a 5000-row result (int4, int8, float8, text, bool, numeric, text[], bytea) that a
+// fake server on loopback sends for every query. The protocol decoding is the work; the socket is local.
+import { PgWire } from library("PgWire", "1.0");
+
+const REPS = 5;
+const ROWS = 5000;
+
+
+// A block from ints, strings, blocks and arrays of them.
+fn bytes(parts): block {
+    let out = Buffer.Create(0, 1);
+    put(out, parts);
+    return out;
+}
+
+fn put(out: block, p) {
+    if (Type.IsString(p) || Type.IsBlock(p)) { Buffer.Append(out, p); return; }
+    if (Type.IsArray(p)) { foreach (x in p) { put(out, x); } return; }
+    let one = Buffer.Create(1, 1);
+    one[0] = p;
+    Buffer.Append(out, one);
+}
+
+fn be32(n: int) { return [(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+fn be16(n: int) { return [(n >> 8) & 255, n & 255]; }
+fn cstr(s: string) { return [s, 0]; }
+fn msg(type: string, parts): block {
+    let body = bytes(parts);
+    return bytes([type, be32(len(body) + 4), body]);
+}
+
+global COLS = [["id", 23], ["qty", 20], ["price", 701], ["name", 25], ["ok", 16], ["num", 1700], ["tags", 1009], ["data", 17]];
+
+fn reply(): block {
+    let parts = [];
+    let desc = [be16(len(COLS))];
+    foreach (c in COLS) { Array.Append(desc, [cstr(c[0]), be32(0), be16(0), be32(c[1]), be16(65535), be32(0xFFFFFFFF), be16(0)]); }
+    Array.Append(parts, msg("T", desc));
+    iter(i from 0 to ROWS) {
+        let vals = [str(i), str(i * 1000003), str(i) + ".25", "customer " + str(i % 97) + " räksmörgås", (i % 3 == 0) ? "t" : "f",
+                    "1234567890.0" + str(i % 10), "{alpha,\"b c\",NULL," + str(i % 7) + "}", "\\x00ff" + String.Repeat("a5", i % 16)];
+        let row = [be16(len(vals))];
+        foreach (v in vals) { Array.Append(row, [be32(String.Length(v)), v]); }
+        Array.Append(parts, msg("D", row));
+    }
+    Array.Append(parts, msg("C", [cstr("SELECT " + str(ROWS))]));
+    Array.Append(parts, msg("Z", ["I"]));
+    return bytes(parts);
+}
+
+fn readExact(c, n: int) {
+    var b = Buffer.Create(0, 1);
+    while (len(b) < n) {
+        let part = Stream.ReadBytes(c, n - len(b));
+        if (part == nil) { return nil; }
+        Buffer.Append(b, part);
+    }
+    return b;
+}
+
+// Trust auth, then the same result for every simple query, until Terminate or the socket closes.
+fn serve(ls, answer: block) {
+    Fiber.Run(fn() {
+        if (Stream.WaitReadable(ls, 3000) == nil) { Stream.Close(ls); return; }
+        let c = Stream.Accept(ls);
+        Stream.Close(ls);
+        let n = Stream.ReadI32(c, true);                                    // the startup packet
+        if (n == nil || readExact(c, n - 4) == nil) { Stream.Close(c); return; }
+        Stream.WriteAll(c, bytes([msg("R", [be32(0)]), msg("K", [be32(4242), be32(99)]), msg("Z", ["I"])]));
+        while (true) {
+            if (Stream.WaitReadable(c, 10000) == nil) { break; }
+            let t = Stream.ReadU8(c);
+            let m = Stream.ReadI32(c, true);
+            if (t == nil || m == nil || readExact(c, m - 4) == nil || t == 88) { break; } // 88: 'X', Terminate
+            if (t == 81) { Stream.WriteAll(c, answer); }                       // 81: 'Q', a simple query
+        }
+        Stream.Close(c);
+    });
+}
+
+fn work(db): int {
+    let sum: int = 0;
+    foreach (r in db.Query("SELECT bench")) {
+        sum = (sum + r.id + r.qty % 1000 + int(r.price) + len(r.name) + (r.ok ? 1 : 0) + len(r.num) + len(r.tags) + len(r.data)) & 0xffffff;
+    }
+    return sum;
+}
+
+fn Main() {
+    let ls = Stream.Listen("tcp", 0, 4, "127.0.0.1");
+    let addr = Stream.LocalAddr(ls);
+    serve(ls, reply());
+    let db = PgWire.Connect({ host: "127.0.0.1", port: int(String.Substr(addr, String.LastIndexOf(addr, ":") + 1)),
+                              user: "bench", password: "x", database: "bench", sslmode: "disable", timeoutMs: 10000 });
+    let check: int = work(db);                     // warm-up: the JIT compiles the hot functions here
+    let best: float = 1.0e18;
+    iter(r from 0 to REPS) {
+        let t0 = Time.Ticks();
+        if (work(db) != check) { Console.WriteLine("pgwire: result changed between runs"); return 1; }
+        best = Math.MinF(best, float(Time.TicksToUs(Time.Ticks() - t0)));
+    }
+    db.Close();
+    Console.WriteLine("pgwire " + String.Format("{0:F2}", best / 1000.0) + " " + str(check));
+    return 0;
+}

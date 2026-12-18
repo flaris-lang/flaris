@@ -155,15 +155,29 @@ flarisvm --sha256 script.flx
 Bundle a program and the runtime into a single native executable - one file to
 distribute, with nothing to install on the target machine (similar to Go).
 `--embed` compiles your program (or takes precompiled `.flx`) and appends it to
-the small compiler-free `flaris` runtime; the result runs your program directly
-when launched.
+a copy of the runtime that `--runtime` names, usually the small compiler-free
+`flaris` the installer places next to `flarisvm`; the result runs your program
+directly when launched.
 
 **From source, in one step:**
 
 ```sh
-flarisvm --embed app.fls myapp
+flarisvm --embed app.fls myapp --runtime ~/.flaris/bin/flaris
 ./myapp arg1 arg2          # runs standalone - no flaris on PATH, no --libs
 ```
+
+**For another platform**, embed into that platform's runtime, downloaded from
+`https://www.flaris-lang.org/bin/<platform>/flaris` (`macos_arm64`,
+`linux_x86_64`, `linux_arm64`, or `windows/flaris.exe`) - from the same
+release as your `flarisvm`:
+
+```sh
+curl -fsSLo flaris-linux-arm64 https://www.flaris-lang.org/bin/linux_arm64/flaris
+flarisvm --embed app.fls myapp --runtime flaris-linux-arm64 --bundle
+```
+
+A `flaris-slim` built with `make slim` (no JIT) makes the binary about a quarter
+smaller.
 
 **Statically link library dependencies** with `--bundle`, so the shipped binary
 needs no `~/.flaris/libs`. On its own it resolves the program's whole import
@@ -171,14 +185,14 @@ chain and packs exactly that set; with an explicit list it packs the files you
 name:
 
 ```sh
-flarisvm --embed app.fls myapp --bundle                 # every library the program imports
-flarisvm --embed app.fls myapp --bundle='./mylib.flx'   # exactly these files
+flarisvm --embed app.fls myapp --runtime ~/.flaris/bin/flaris --bundle                 # every library the program imports
+flarisvm --embed app.fls myapp --runtime ~/.flaris/bin/flaris --bundle='./mylib.flx'   # exactly these files
 ```
 
 **Embed precompiled bytecode** directly (detected by content, not extension):
 
 ```sh
-flarisvm --embed app.flx myapp
+flarisvm --embed app.flx myapp --runtime ~/.flaris/bin/flaris
 ```
 
 Bytecode is embedded byte for byte, which keeps its signature and recorded
@@ -188,7 +202,7 @@ that produces:
 
 ```sh
 flarisvm --compile app.fls app.flx --bundle
-flarisvm --embed app.flx myapp
+flarisvm --embed app.flx myapp --runtime ~/.flaris/bin/flaris
 ```
 
 `--embed <input> <output>` accepts the same `--bundle`, `--sign`, `--no-opt`, and `--strip`
@@ -196,8 +210,7 @@ options as `--compile`. Runtime behavior is also decided here: pass
 `--unsafe`, or VM limits (`--stack=`, `--frames=`, ...) alongside `--embed` and
 they are baked into the binary and applied on every start - a standalone binary
 hands all its CLI arguments to the script, so embedding is the only place to set
-them (nothing is enabled by default). It needs the `flaris` runtime stub next to
-`flarisvm` or on `PATH` (the official installer places both). The stub has no
+them (nothing is enabled by default). The `flaris` runtime has no
 compiler and no `eval`, so a bundled binary ships only the bytecode you built. Runs on Linux,
 macOS (including Apple Silicon), and Windows - the payload rides in trailing space
 every executable format tolerates; see **Reference R1** for platform and signing
@@ -1485,7 +1498,7 @@ single **native executable** with the runtime included, embed the same bundle
 with `--embed` (see *Self-contained binaries* under §2):
 
 ```sh
-flarisvm --embed app.fls app --bundle
+flarisvm --embed app.fls app --runtime ~/.flaris/bin/flaris --bundle
 ./app                                # standalone - no VM or deps needed
 ```
 

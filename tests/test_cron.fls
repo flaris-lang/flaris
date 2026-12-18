@@ -1,0 +1,304 @@
+// test_cron.fls - Test suite for Cron.fls
+//
+// Next/NextN are compared exactly with tests/cron/next.json, written by tests/make_cron_fixtures.py: an
+// independent Python oracle (its own parser, datetime stepping) over ~60 expressions x 10 start instants,
+// in UTC and a fixed offset. A property test then checks random expressions against Matches by brute
+// force, and the fiber scheduler runs an every-second schedule for a few seconds.
+//
+// Run: flarisvm tests/test_cron.fls --libs='./libs'
+
+import { Cron } from library("Cron", "1.0");
+
+global passed = 0;
+global failed = 0;
+
+fn chk(label:string, cond:bool) {
+    if (cond) { passed++; }
+    else { failed++; Console.WriteLine("[FAIL] " + label); }
+}
+
+fn chkEq(label:string, got, expected) {
+    if (got == expected) { passed++; }
+    else {
+        failed++;
+        Console.WriteLine("[FAIL] " + label + " - expected: " + str(expected) + "  got: " + str(got));
+    }
+}
+
+fn sameInts(a, b): bool {
+    if (a == nil || b == nil || len(a) != len(b)) { return false; }
+    iter (i from 0 to len(a)) { if (a[i] != b[i]) { return false; } }
+    return true;
+}
+
+const DIR = "tests/cron/";
+
+// ============================================================
+// Oracle fixture
+// ============================================================
+
+fn testFixture() {
+    Console.WriteLine("--- next.json (Python oracle) ---");
+    let fx = Json.Parse(File.ReadText(DIR + "next.json"));
+    chk("fixture loads", fx != nil);
+    if (fx == nil) { return; }
+    var bad = 0;
+    iter (i from 0 to len(fx.cases)) {
+        let c = fx.cases[i];
+        let s = Cron.Parse(c.expr, { utcOffsetMinutes: c.offset });
+        let got = (s == nil) ? nil : Cron.NextN(s, c.start, 5);
+        if (sameInts(got, c.next)) { passed++; }
+        else {
+            failed++;
+            bad++;
+            if (bad <= 10) {
+                Console.WriteLine("[FAIL] '" + c.expr + "' offset " + str(c.offset) + " from " + str(c.start)
+                    + " - expected: " + str(c.next) + "  got: " + str(got));
+            }
+        }
+    }
+    Console.WriteLine("  " + str(len(fx.cases)) + " cases, " + str(bad) + " wrong");
+    iter (i from 0 to len(fx.invalid)) {
+        chk("invalid -> nil: '" + fx.invalid[i] + "'", Cron.Parse(fx.invalid[i]) == nil);
+    }
+}
+
+// ============================================================
+// Parse
+// ============================================================
+
+fn testParse() {
+    Console.WriteLine("--- Parse ---");
+    let s = Cron.Parse("*/15 0 1,15 * 1-5");
+    chkEq("minute mask */15", s.min, (1 << 0) | (1 << 15) | (1 << 30) | (1 << 45));
+    chkEq("hour mask 0", s.hour, 1);
+    chkEq("dom mask 1,15", s.dom, (1 << 1) | (1 << 15));
+    chkEq("month mask *", s.mon, 8190);
+    chkEq("dow mask 1-5", s.dow, 62);
+    chkEq("5 fields fire at second 0", s.sec, 1);
+    chkEq("both days restricted -> either", s.dayOr, true);
+    chkEq("offset defaults to 0", s.offset, 0);
+    chkEq("7 is Sunday", Cron.Parse("0 0 * * 7").dow, 1);
+    chkEq("0-7 is every day", Cron.Parse("0 0 * * 0-7").dow, 127);
+    chkEq("names fold case", Cron.Parse("0 0 * jan-Mar sun").mon, 14);
+    chkEq("*/2 day-of-month counts as *", Cron.Parse("0 0 */2 * MON").dayOr, false);
+    chkEq("6 fields: seconds lead", Cron.Parse("30 * * * * *").sec, 1 << 30);
+    chkEq("@weekly", Cron.Parse("@WEEKLY").dow, 1);
+    chkEq("offset in seconds", Cron.Parse("* * * * *", { utcOffsetMinutes: -90 }).offset, -5400);
+    chkEq("utcOffsetMinutes 1439 ok", Cron.Parse("* * * * *", { utcOffsetMinutes: 1439 }).offset, 86340);
+    chkEq("tab separated", Cron.Parse("5\t4 * * *").hour, 16);
+
+    chk("nil expr", Cron.Parse(nil) == nil);
+    chk("int expr", Cron.Parse(5) == nil);
+    chk("too long", Cron.Parse("0" + String.Repeat(",0", 600) + " * * * *") == nil);
+    chk("long list within the limit", Cron.Parse("0" + String.Repeat(",0", 400) + " * * * *") != nil);
+    chk("opts not an object", Cron.Parse("* * * * *", "UTC") == nil);
+    chk("offset 1440", Cron.Parse("* * * * *", { utcOffsetMinutes: 1440 }) == nil);
+    chk("offset -1440", Cron.Parse("* * * * *", { utcOffsetMinutes: -1440 }) == nil);
+    chk("offset float", Cron.Parse("* * * * *", { utcOffsetMinutes: 1.5 }) == nil);
+    chk("offset string", Cron.Parse("* * * * *", { utcOffsetMinutes: "60" }) == nil);
+    chk("empty opts ok", Cron.Parse("* * * * *", {}) != nil);
+}
+
+// ============================================================
+// Next / NextN / Matches
+// ============================================================
+
+fn testNext() {
+    Console.WriteLine("--- Next / NextN / Matches ---");
+    let t0 = 1767225600;     // 2026-01-01 00:00:00 UTC, a Thursday
+    let s = Cron.Parse("*/5 * * * *");
+    chkEq("strictly after", Cron.Next(s, t0), t0 + 300);
+    chkEq("from a second before", Cron.Next(s, t0 - 1), t0);
+    chk("matches on the minute", Cron.Matches(s, t0) == true);
+    chk("not at second 1", Cron.Matches(s, t0 + 1) == false);
+    chk("not at minute 1", Cron.Matches(s, t0 + 60) == false);
+    chk("never fires: 30 Feb", Cron.Next(Cron.Parse("0 0 30 2 *"), t0) == nil);
+    chkEq("NextN stops at the horizon", len(Cron.NextN(Cron.Parse("0 0 31 4 *"), t0, 3)), 0);
+    chkEq("NextN 0", len(Cron.NextN(s, t0, 0)), 0);
+    // 08:00 at UTC+2 is 06:00 UTC
+    chkEq("offset shifts the fields", Cron.Next(Cron.Parse("0 8 * * *", { utcOffsetMinutes: 120 }), t0), t0 + 6 * 3600);
+    chk("Matches applies the offset", Cron.Matches(Cron.Parse("0 8 * * *", { utcOffsetMinutes: 120 }), t0 + 6 * 3600) == true);
+    // the last second there is, and past it
+    chkEq("last slot of 9999", Cron.Next(s, 253402300200), 253402300500);
+    chk("nothing after it", Cron.Next(s, 253402300500) == nil);
+
+    chk("Next nil schedule", Cron.Next(nil, t0) == nil);
+    chk("Next forged schedule", Cron.Next({ sec: 1 }, t0) == nil);
+    chk("Next string time", Cron.Next(s, "1767225600") == nil);
+    chk("Next float time", Cron.Next(s, 1767225600.0) == nil);
+    chk("Next past 9999", Cron.Next(s, 253402300800) == nil);
+    chk("Next before year 1", Cron.Next(s, -62135596801) == nil);
+    chk("Next year 1 ok", Cron.Next(s, -62135596800) == -62135596500);
+    chk("NextN n too large", Cron.NextN(s, t0, 10001) == nil);
+    chk("NextN n negative", Cron.NextN(s, t0, -1) == nil);
+    chk("NextN n string", Cron.NextN(s, t0, "5") == nil);
+    chk("Matches nil time", Cron.Matches(s, nil) == nil);
+    chk("Matches bad schedule", Cron.Matches("*/5 * * * *", t0) == nil);
+}
+
+// The calendar helper against the VM's own UTC breakdown.
+fn testCalendar() {
+    Console.WriteLine("--- calendar ---");
+    let r = Random.New(7);
+    var bad = 0;
+    iter (i from 0 to 3000) {
+        let t: int = r.NextInt(-62135596800, 253402300799);
+        let z: int = Cron._days(Time.Year(t), Time.Month(t), Time.Day(t));
+        if (z * 86400 + Time.Hour(t) * 3600 + Time.Minute(t) * 60 + Time.Second(t) != t) { bad++; }
+    }
+    chkEq("_days(Y, M, D) round-trips 3000 random times", bad, 0);
+    chkEq("_days(1970, 1, 1)", Cron._days(1970, 1, 1), 0);
+    chkEq("_days(2000, 3, 1)", Cron._days(2000, 3, 1), 11017);
+    chkEq("_daysInMonth 2100-02", Cron._daysInMonth(2100, 2), 28);
+    chkEq("_daysInMonth 2000-02", Cron._daysInMonth(2000, 2), 29);
+}
+
+// ============================================================
+// Property test: random expressions vs brute force
+// ============================================================
+
+fn pick(r, lo: int, hi: int, names: array): string {
+    let v: int = r.NextInt(lo, hi);
+    if (len(names) > 0 && r.NextInt(0, 3) == 0) { return names[v - lo]; }
+    return str(v);
+}
+
+fn randField(r, lo: int, hi: int, names: array): string {
+    let k = r.NextInt(0, 9);
+    if (k <= 2) { return "*"; }
+    if (k == 3) { return "*/" + str(r.NextInt(1, hi)); }
+    if (k == 4) { return pick(r, lo, hi, names); }
+    let a: int = r.NextInt(lo, hi);
+    let b: int = r.NextInt(a, hi);
+    if (k == 5) { return str(a) + "-" + str(b); }
+    if (k == 6) { return str(a) + "-" + str(b) + "/" + str(r.NextInt(1, hi)); }
+    if (k == 7) { return str(a) + "/" + str(r.NextInt(1, hi)); }
+    return pick(r, lo, hi, names) + "," + pick(r, lo, hi, names) + "," + pick(r, lo, hi, names);
+}
+
+fn testProperties() {
+    Console.WriteLine("--- property: random expressions ---");
+    let months = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+    let days = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"];
+    let r = Random.New(20261210);
+    var bad = 0;
+    var scanned = 0;
+    iter (i from 0 to 150) {
+        let secs: bool = r.NextInt(0, 1) == 1;
+        let e = (secs ? randField(r, 0, 59, []) + " " : "") + randField(r, 0, 59, []) + " " + randField(r, 0, 23, [])
+            + " " + randField(r, 1, 31, []) + " " + randField(r, 1, 12, months) + " " + randField(r, 0, 7, days);
+        let off: int = r.NextInt(-1439, 1439);
+        let s = Cron.Parse(e, { utcOffsetMinutes: off });
+        if (s == nil) { bad++; Console.WriteLine("[FAIL] generated expression rejected: " + e); continue; }
+        let start: int = r.NextInt(-2208988800, 4102444800);
+        let got = Cron.NextN(s, start, 6);
+        let step: int = secs ? 1 : 60;
+        var prev: int = start;
+        iter (j from 0 to len(got)) {
+            let t: int = got[j];
+            if (t <= prev || Cron.Matches(s, t) != true) { bad++; Console.WriteLine("[FAIL] " + e + " from " + str(start)); break; }
+            // brute force: no match on the grid between prev and t (bounded)
+            var c: int = prev + 1;
+            let rem: int = ((c % 60) + 60) % 60;
+            if (!secs && rem != 0) { c += 60 - rem; }       // 5 fields fire on the minute
+            var k = 0;
+            while (c < t && k < 400) {
+                if (Cron.Matches(s, c) == true) { bad++; Console.WriteLine("[FAIL] " + e + " skipped " + str(c)); break; }
+                c += step; k++; scanned++;
+            }
+            prev = t;
+        }
+    }
+    chkEq("150 random expressions: increasing, matching, nothing skipped", bad, 0);
+    chk("brute force scanned candidates", scanned > 10000);
+}
+
+// ============================================================
+// Schedule (a fiber, real time)
+// ============================================================
+
+fn testSchedule() {
+    Console.WriteLine("--- Schedule (about 6 s) ---");
+    chk("Schedule bad expr", Cron.Schedule("nope", fn(_t) { return nil; }) == nil);
+    chk("Schedule bad callback", Cron.Schedule("* * * * * *", 5) == nil);
+    chk("Schedule bad opts", Cron.Schedule("* * * * * *", fn(_t) { return nil; }, { utcOffsetMinutes: 9999 }) == nil);
+    chk("Cancel nil", Cron.Cancel(nil) == false);
+
+    // Every second; the first callback blocks the VM for 2.2 s, so the next slot runs once, late, and the
+    // one after it is skipped.
+    let fires = [];
+    let at = [];
+    let h = Cron.Schedule("* * * * * *", fn(t) {
+        fires.Append(t);
+        at.Append(Time.NowMillis());
+        if (len(fires) == 1) { Os.Sleep(2200); }
+    });
+    chk("Schedule returns a handle", h != nil);
+    Fiber.Sleep(5000);
+    chk("Cancel stops it", Cron.Cancel(h) == true);
+    chk("Cancel twice", Cron.Cancel(h) == false);
+    let n = len(fires);
+    Fiber.Sleep(1200);
+    chkEq("no fire after Cancel", len(fires), n);
+    chk("fired 3-5 times (" + str(n) + ")", n >= 3 && n <= 5);
+    if (n < 3) { return; }
+    var ok = true;
+    iter (i from 0 to n) {
+        if (at[i] < fires[i] * 1000) { ok = false; }                // never early
+        if (i > 0 && fires[i] <= fires[i - 1]) { ok = false; }      // strictly increasing
+    }
+    chk("never early, increasing", ok);
+    chkEq("the missed slot runs once", fires[1], fires[0] + 1);
+    chk("... late", at[1] >= (fires[1] + 1) * 1000);
+    chk("... and the slot after it is skipped", fires[2] >= fires[0] + 3);
+}
+
+// ============================================================
+
+global _sink = 0;
+
+fn bench(name: string, f: fn, n: int) {
+    f(); f(); f();
+    let t0: int = Time.Ticks();
+    iter (i from 0 to n) { f(); }
+    let dt: int = Time.Ticks() - t0;
+    Console.WriteLine(
+        String.PadRight(name, 48),
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToMs(dt)]), 9), " ms  ",
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToUs(dt) / float(n)]), 11), " µs/call"
+    );
+}
+
+fn benchmarks() {
+    Console.WriteLine("");
+    Console.WriteLine("--- Benchmarks ---");
+    let t0 = 1767225600;
+    let every5 = Cron.Parse("*/5 * * * *");
+    let weekdays = Cron.Parse("30 2 * * MON-FRI");
+    let leap = Cron.Parse("0 0 29 2 *");
+    bench("Cron.Parse \"0 9-17/2 1,15 * MON-FRI\"", fn() { _sink = _sink + Cron.Parse("0 9-17/2 1,15 * MON-FRI").hour; }, 5000);
+    bench("Cron.Next */5 * * * *", fn() { _sink = _sink + Cron.Next(every5, t0); }, 20000);
+    bench("Cron.Next 30 2 * * MON-FRI", fn() { _sink = _sink + Cron.Next(weekdays, t0); }, 20000);
+    bench("Cron.Next 0 0 29 2 *", fn() { _sink = _sink + Cron.Next(leap, t0); }, 5000);
+    bench("Cron.Matches", fn() { if (Cron.Matches(weekdays, t0)) { _sink++; } }, 20000);
+}
+
+fn Main() {
+    testFixture();
+    testParse();
+    testNext();
+    testCalendar();
+    testProperties();
+    testSchedule();
+
+    benchmarks();
+    Console.WriteLine("");
+    Console.WriteLine("Tests run: " + str(passed + failed) + "  failed: " + str(failed));
+    if (failed == 0) {
+        Console.Ok("All Cron tests passed!");
+    } else {
+        Console.WriteLine("Some tests FAILED.");
+    }
+    return failed;
+}

@@ -43,8 +43,13 @@
 // before anything is allocated for it:
 //     Jpeg.Decode(bytes, { maxPixels: 4096 * 4096 })
 // A progressive image holds every coefficient until its last scan, 8 bytes
-// each: 12 bytes per pixel for 4:2:0 colour, 24 for 4:4:4. Measured on an
-// Apple M5: a 1024 x 768 photo decodes in 0.1 to 0.2 s.
+// each: 12 bytes per pixel for 4:2:0 colour, 24 for 4:4:4. They are allocated
+// when the frame header is read, before any scan, so a 23-byte file that
+// declares 8192 x 8192 progressive 4:4:4 takes 1.6 GB before it gives nil:
+// lower maxPixels for untrusted input. Measured on an Apple M5: a 1024 x 768
+// photo decodes in 0.1 to 0.2 s. Every scan walks every block, and a 17-byte
+// scan is enough for that, so a file of more than Jpeg.MAX_SCANS (256) scans
+// gives nil; real ones have about 10 (libjpeg-turbo's -maxscans).
 //
 // Damaged or truncated data gives nil, never an exception.
 // =============================================================================
@@ -277,21 +282,23 @@ class _Bits {
     }
 
     fn Fill() {
+        let d: block = this.d;                       // typed locals: this.d[this.pos] would leave the JIT on every byte
         while (this.cnt <= 48) {
             var b = 0;
             if (this.marker == 0) {
-                if (this.pos >= this.n) {
+                let p: int = this.pos;
+                if (p >= this.n) {
                     this.marker = -1;
                     this.padded++;
                 } else {
-                    b = this.d[this.pos];
+                    b = d[p];
                     if (b == 0xFF) {
-                        let nx = (this.pos + 1 < this.n) ? this.d[this.pos + 1] : -1;
+                        let nx = (p + 1 < this.n) ? d[p + 1] : -1;
                         if (nx == 0) {
                             this.pos += 2;
                         } else {
                             this.marker = (nx < 0) ? -1 : nx;
-                            this.markerPos = this.pos;
+                            this.markerPos = p;
                             this.padded++;
                             b = 0;
                         }
@@ -540,7 +547,7 @@ class _Jpeg {
     // entropy-coded data, -1 when it cannot be decoded.
     fn Scan(p: int, n: int): int {
         let d = this.d;
-        if (len(this.comps) == 0 || n < 1) { return -1; }
+        if (len(this.comps) == 0 || n < 1 || this.scans >= Jpeg.MAX_SCANS) { return -1; }
         let ns = d[p];
         if (ns < 1 || ns > 4 || n != 4 + ns * 2) { return -1; }
         let sc = [];
@@ -626,7 +633,7 @@ class _Jpeg {
             iter (i from 0 to 64) { t[i] = 0; }
             let s0 = r.Decode(dct);
             if (s0 < 0 || s0 > 16) { return false; }
-            c.pred = c.pred + ((s0 == 0) ? 0 : r.Receive(s0));
+            if (s0 != 0) { c.pred += r.Receive(s0); }
             t[0] = c.pred * q[0];
             var k = 1;
             while (k < 64) {
@@ -653,7 +660,7 @@ class _Jpeg {
             if (ah == 0) {
                 let s0 = r.Decode(dct);
                 if (s0 < 0 || s0 > 16) { return false; }
-                c.pred = c.pred + ((s0 == 0) ? 0 : r.Receive(s0));
+                if (s0 != 0) { c.pred += r.Receive(s0); }
                 co[base] = c.pred * (1 << al);
             } else if (r.Bit() == 1) {
                 co[base] = co[base] | (1 << al);
@@ -751,15 +758,15 @@ class _Jpeg {
 
     // One component at full resolution, W x H, as libjpeg-turbo upsamples it.
     fn Upsample(c: _Comp): block {
-        let W = this.W;
-        let H = this.H;
-        let src = c.plane;
-        let sw = c.aw * 8;
+        let W: int = this.W;
+        let H: int = this.H;
+        let src: block = c.plane;
+        let sw: int = c.aw * 8;
         let out = Buffer.Create(W * H, 1);
-        let hf = this.hmax / c.h;
-        let vf = this.vmax / c.v;
-        let dw = c.dsW;
-        let dh = c.dsH;
+        let hf: int = this.hmax / c.h;
+        let vf: int = this.vmax / c.v;
+        let dw: int = c.dsW;
+        let dh: int = c.dsH;
         if (hf == 1 && vf == 1) {
             iter (y from 0 to H) { Buffer.Copy(src, y * sw, out, y * W, W); }
             return out;
@@ -785,7 +792,7 @@ class _Jpeg {
         if (hf == 1 && vf == 2) {
             iter (y from 0 to H) {
                 let r = y >> 1;
-                let far = Math.Min(Math.Max(((y & 1) == 0) ? r - 1 : r + 1, 0), dh - 1);
+                let far: int = Math.Min(Math.Max(((y & 1) == 0) ? r - 1 : r + 1, 0), dh - 1);
                 let bias = ((y & 1) == 0) ? 1 : 2;
                 let s = r * sw;
                 let f = far * sw;
@@ -799,7 +806,7 @@ class _Jpeg {
             let sum = Array.Create(dw, Type.Int);
             iter (y from 0 to H) {
                 let r = y >> 1;
-                let far = Math.Min(Math.Max(((y & 1) == 0) ? r - 1 : r + 1, 0), dh - 1);
+                let far: int = Math.Min(Math.Max(((y & 1) == 0) ? r - 1 : r + 1, 0), dh - 1);
                 let s = r * sw;
                 let f = far * sw;
                 iter (x from 0 to dw) { sum[x] = src[s + x] * 3 + src[f + x]; }
@@ -951,6 +958,7 @@ class _Jpeg {
 class Jpeg {
     const MAX_DIM = 16384;
     const MAX_PIXELS = 67108864;
+    const MAX_SCANS = 256;
 
     fn static IsJpeg(bytes): bool {
         return Type.IsBlock(bytes) && len(bytes) >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;

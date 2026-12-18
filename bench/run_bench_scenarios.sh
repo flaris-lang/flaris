@@ -33,7 +33,7 @@ cd "$BENCH_ROOT/interp"
 SCENARIOS=(binarytrees matmul dict method strops sortcb)
 STANDARD=(nbody spectralnorm fannkuch richards knucleotide)
 ALL=("${SCENARIOS[@]}" "${STANDARD[@]}")
-SC_LANGS=(py pypy lua luajit luau luauc rhai js node bun fls flsj)
+SC_LANGS=(py pypy lua luajit luau luauc mpy rhai js node bun fls flsj)
 
 # ── run ──────────────────────────────────────────────────────────────────────
 run_lang() {  # run_lang <bench> <lang>
@@ -48,6 +48,9 @@ run_lang() {  # run_lang <bench> <lang>
       js)     run_one "$b" js     "$QJS"    "bench_${b}.js" ;;
       node)   run_one "$b" node   "$NODE"   "bench_${b}.js" ;;
       bun)    run_one "$b" bun    "$BUN"    "bench_${b}.js" ;;
+      # MicroPython's default heap is sized for a microcontroller. dict and
+      # knucleotide have no port: see the report text under their tables.
+      mpy)    [[ -f "bench_${b}_mpy.py" ]] && run_one "$b" mpy "$MICROPYTHON" -X heapsize=64M "bench_${b}_mpy.py" ;;
       rhai)   [[ -f "bench_${b}.rhai" ]] && run_one "$b" rhai "$RHAI" "bench_${b}.rhai" ;;
       # The JIT is on by default, so the plain-VM lane has to switch it OFF.
       fls)    run_one "$b" fls    "$FLARISVM" --strip --jit-disable "bench_${b}.fls" ;;
@@ -127,6 +130,11 @@ Fill a string-keyed map with 200k entries, then look every key up three
 times. Measures string hashing and the map implementation.
 `result = 59,999,700,000`.
 
+MicroPython sits this one out. Its string hashes are 16 bits wide, so 200,000
+keys share at most 65,536 hash values and its open-addressed map degrades into
+long probe runs: one run took 267 seconds, against well under one for the
+others.
+
 DICT
 
 emit_table dict "$(base dict)" "vs fastest" 1 "${SC_LANGS[@]}"
@@ -160,7 +168,9 @@ cat <<'SORTCB'
 Sort through a comparison function written in the language itself, so every
 comparison is a call from the runtime's sort back into user code. Python has
 no comparator argument; it uses `functools.cmp_to_key`, which is the idiomatic
-way to sort by a two-argument comparison there. `result = 6,000,126`.
+way to sort by a two-argument comparison there. MicroPython has no
+`functools`, so its port writes the same wrapper out in Python: every
+comparison is a `__lt__` call that calls the comparator. `result = 6,000,126`.
 
 SORTCB
 
@@ -227,6 +237,8 @@ cat <<'KNUC'
 Every substring of length 1, 2, 3, 4, 6, 12 and 18 counted in a string-keyed
 map. Substring creation, string hashing and map updates - work that sits in C
 in most runtimes, CPython's dictionaries included. `result = 146,237,196`.
+MicroPython sits this one out for the reason given under the map lookup: up to
+2,000,000 distinct keys over 16-bit hashes did not finish one run in 12 minutes.
 
 KNUC
 

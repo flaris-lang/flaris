@@ -62,7 +62,7 @@
 //   its full time on the one thread. In a handler prefer the *Async client
 //   calls. An async handler occupies a second fiber while it runs, so with
 //   every route async keep maxConnections below half the VM's fiber limit
-//   (1024).
+//   (256, or --fibers up to 1024).
 //
 // HttpServer:
 //   new HttpServer(opts?)
@@ -83,6 +83,8 @@
 //                            process descriptor limit (`ulimit -n`, 1024 on
 //                            many Linux systems). It is not slow-client
 //                            protection: a stalled peer is refused on its own.
+//                            A connection that finds no free fiber gets the
+//                            same 503 as one past this cap.
 //       streamBodies         leave the body on the socket for   (default false)
 //                            the handler to pull - see Uploads
 //       maxUploadBytes       ceiling for a streamed body,       (default 0 = none)
@@ -788,14 +790,15 @@ fn _isUnder(child:string, root:string): bool {
 }
 
 const _LINGER_MS = 2000; // how long a closing connection reads what its peer still sends
+const _REFUSED_LINGER_MS = 200; // the same for one refused at capacity: the accept loop waits on it
 
 // The staged close of RFC 9112 9.6: closed outright while the peer still
 // sends, a socket answers those bytes with a reset, and a client on Windows
 // then drops the response it had not read yet. The write side closes first;
-// what still arrives is read and dropped until the peer closes too.
-fn _linger(c) {
+// what still arrives is read and dropped until the peer closes too, or ms pass.
+fn _linger(c, ms: int) {
     Stream.Shutdown(c, "w");
-    let until = Time.Millis() + _LINGER_MS;
+    let until = Time.Millis() + ms;
     while (true) {
         let left = until - Time.Millis();
         if (left <= 0 || Stream.WaitReadable(c, left) == nil) { return; }
@@ -1427,19 +1430,13 @@ class HttpRequest
     // Text() and Json() work whether or not streaming is enabled.
     fn _drain() {
         if (!this.HasPendingBody()) { return nil; }
-        // The sink only collects; the total is derived afterwards, because a
-        // closure cannot write back to an outer scalar.
-        let parts = [];
-        if (this.ReadBody(fn(p) { Array.Append(parts, p); return true; }, _maxBody) < 0) {
+        // One growing buffer, not a block per read: a body of many tiny chunks
+        // would otherwise hold a live value per chunk and fill the object pool.
+        let acc = new _Buf(0);
+        if (this.ReadBody(fn(p) { acc.Append(p, len(p)); return true; }, _maxBody) < 0) {
             return nil;
         }
-        let total = 0;
-        foreach (p in parts) { total = total + len(p); }
-        if (total <= 0) { return nil; }
-        let out = Buffer.Create(total, 1);
-        let off = 0;
-        foreach (p in parts) { Buffer.Copy(p, 0, out, off, len(p)); off = off + len(p); }
-        body = out;
+        if (acc.Len() > 0) { body = acc.Slice(0, acc.Len()); }
         return nil;
     }
 
@@ -2310,18 +2307,24 @@ class HttpServer
             if (ready != nil && _running && _sock != nil) {
                 let conn = Stream.Accept(_sock);
                 if (conn != nil) {
-                    if (_activeConns >= _maxConnections) {
+                    var served = false;
+                    if (_activeConns < _maxConnections) {
+                        _activeConns++;
+                        // Fiber.Run raises when no fiber is free (the VM has 256 unless
+                        // --fibers says more): that is capacity too, not a reason to die.
+                        try { Fiber.Run(fn() { self._serveConnection(conn); }); served = true; }
+                        catch (e) { _activeConns--; }
+                    }
+                    if (!served) {
                         // At capacity: answer 503 immediately rather than queueing.
                         // On a TLS port no handshake has happened yet, so a
                         // plaintext reply would be unreadable noise - just close.
                         if (_tls == nil) {
                             Stream.WriteAll(conn,
                                 "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            _linger(conn, _REFUSED_LINGER_MS); // its request is unread: see _linger
                         }
                         Stream.Close(conn);
-                    } else {
-                        _activeConns++;
-                        Fiber.Run(fn() { self._serveConnection(conn); });
                     }
                 }
             }
@@ -2404,7 +2407,7 @@ class HttpServer
         // connection serves no one, so it stops counting first. Not over TLS: a half-close
         // there would cut the socket under the session, before its close_notify.
         _activeConns--;
-        if (!idle && _running && served > 0 && _tls == nil) { _linger(c); }
+        if (!idle && _running && served > 0 && _tls == nil) { _linger(c, _LINGER_MS); }
         Stream.Close(c);
         return nil;
     }
@@ -2913,22 +2916,15 @@ class HttpServer
     // be parsed as a second request - a smuggled one the proxy in front never
     // saw.
     fn _readChunkedBody(conn) {
-        let parts = [];
-        let r = _streamChunked(conn, _maxBodyBytes, fn(p) { Array.Append(parts, p); return true; },
+        // One growing buffer, not a block per chunk: see _drain.
+        let acc = new _Buf(0);
+        let r = _streamChunked(conn, _maxBodyBytes, fn(p) { acc.Append(p, len(p)); return true; },
                                _readTimeoutMs);
         if (!r.ok) { return { ok: false, status: r.status, body: nil }; }
-        let total = r.total;
 
-        // Buffer.Create rejects a zero count, so an empty body stays nil.
-        if (total == 0) { return { ok: true, status: 0, body: nil }; }
-
-        let out = Buffer.Create(total, 1);
-        let off = 0;
-        foreach (p in parts) {
-            Buffer.Copy(p, 0, out, off, len(p));
-            off = off + len(p);
-        }
-        return { ok: true, status: 0, body: out };
+        // An empty body stays nil, as a Content-Length: 0 one does.
+        if (r.total == 0) { return { ok: true, status: 0, body: nil }; }
+        return { ok: true, status: 0, body: acc.Slice(0, r.total) };
     }
 }
 

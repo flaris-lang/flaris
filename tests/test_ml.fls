@@ -1,0 +1,355 @@
+// test_ml.fls
+// Tests for libs/ML.fls. Backpropagation is checked against central differences of Loss (the first full-batch SGD
+// step moves each weight by exactly -rate·gradient); PCA against Numerics' SVD; the rest on data with known answers.
+import { Network, KMeans, PCA, Knn, Scaler } from library("ML", "1.0");
+import { LinAlg } from library("Numerics", "1.0");
+
+global passed = 0;
+global failed = 0;
+
+fn assert(name: string, cond: bool) {
+    if (cond) {
+        Console.WriteLine("[PASS] " + name);
+        passed++;
+    } else {
+        Console.WriteLine("[FAIL] " + name);
+        failed++;
+    }
+}
+
+fn assertClose(name: string, a: float, b: float, tol: float) {
+    if (Math.AbsF(a - b) <= tol) {
+        Console.WriteLine("[PASS] " + name);
+        passed++;
+    } else {
+        Console.WriteLine("[FAIL] " + name + "  got=" + str(a) + "  want=" + str(b));
+        failed++;
+    }
+}
+
+fn maxDiff(a: array, b: array): float {
+    if (a == nil || b == nil || len(a) != len(b)) return 1e300;
+    let d: float = 0.0;
+    iter(i from 0 to len(a)) { let e: float = Math.AbsF(a[i] - b[i]); if (e > d) { d = e; } }
+    return d;
+}
+
+// A repeatable pseudo-random number in [-1, 1).
+fn rnd(i: int): float { let s: float = Math.Sin(i * 12.9898 + 78.233) * 43758.5453; return 2.0 * (s - Math.Floor(s)) - 1.0; }
+
+// n points around each of the centers (rows), spread sd: { x: rows, y: center index }.
+fn blobs(centers: array, n: int, sd: float, seed: int): object {
+    let r = Random.New(seed);
+    let xs = [];
+    let ys = [];
+    iter(c from 0 to len(centers)) {
+        iter(i from 0 to n) {
+            let row = [];
+            iter(j from 0 to len(centers[c])) { Array.Append(row, centers[c][j] + sd * r.NextNormal()); }
+            Array.Append(xs, row);
+            Array.Append(ys, c);
+        }
+    }
+    return { x: xs, y: ys };
+}
+
+// ============================================================
+//  Network
+// ============================================================
+
+// The largest relative difference between backprop's gradient (from one full-batch SGD step) and central differences
+// of Loss, over every weight and bias.
+fn gradError(sizes: array, hidden: string, output: string, X: array, Y: array): float {
+    let net = new Network(sizes, hidden, output);
+    let w0 = net.Export();
+    let lr: float = 1e-3;
+    net.SetOptimizer("sgd", lr);
+    net.Fit(X, Y, 1, len(X));
+    let w1 = net.Export().weights;
+    let worst: float = 0.0;
+    let h: float = 1e-5;
+    iter(i from 0 to len(w0.weights)) {
+        let ga: float = (w0.weights[i] - w1[i]) / lr;
+        let o = { sizes: w0.sizes, hidden: hidden, output: output, weights: Array.Clone(w0.weights) };
+        o.weights[i] = w0.weights[i] + h;
+        let lp: float = Network.Import(o).Loss(X, Y);
+        o.weights[i] = w0.weights[i] - h;
+        let lm: float = Network.Import(o).Loss(X, Y);
+        let gn: float = (lp - lm) / (2.0 * h);
+        let rel: float = Math.AbsF(ga - gn) / Math.MaxF(1e-7, Math.AbsF(ga) + Math.AbsF(gn));
+        if (rel > worst) { worst = rel; }
+    }
+    return worst;
+}
+
+fn test_gradients() {
+    Console.WriteLine("=== Network: gradients ===");
+    let X = [];
+    iter(s from 0 to 6) { Array.Append(X, [rnd(3 * s), rnd(3 * s + 1), rnd(3 * s + 2)]); }
+    let cls = [0, 2, 1, 1, 0, 2];
+    let rows2 = [];
+    iter(s from 0 to 6) { Array.Append(rows2, [rnd(100 + s), rnd(200 + s)]); }
+    let bits = [[1, 0], [0, 1], [1, 1], [0, 0], [1, 0], [0, 1]];
+    let e1: float = gradError([3, 4, 3], "tanh", "softmax", X, cls);
+    assert("tanh + softmax / cross-entropy (" + str(e1) + ")", e1 < 1e-6);
+    let e2: float = gradError([3, 5, 4, 2], "relu", "linear", X, rows2);
+    assert("2 hidden relu + linear / squared error (" + str(e2) + ")", e2 < 1e-6);
+    let e3: float = gradError([3, 4, 2], "sigmoid", "sigmoid", X, bits);
+    assert("sigmoid + sigmoid / binary cross-entropy (" + str(e3) + ")", e3 < 1e-6);
+    let e4: float = gradError([3, 4, 1], "linear", "sigmoid", X, [1, 0, 0, 1, 1, 0]);
+    assert("linear hidden + one sigmoid, number targets (" + str(e4) + ")", e4 < 1e-6);
+
+    // L2: a weight's step gains lr·lambda·w, a bias's does not.
+    let w0o = new Network([3, 2], "linear", "linear").Export();
+    w0o.weights[6] = 0.7;                                            // a bias that isn't 0
+    let a = Network.Import(w0o);
+    let b = Network.Import(w0o);
+    a.SetOptimizer("sgd", 0.1);
+    b.SetOptimizer("sgd", 0.1);
+    b.SetL2(0.5);
+    a.Fit(X, rows2, 1, 6);
+    b.Fit(X, rows2, 1, 6);
+    let w0 = w0o.weights;
+    let wa = a.Export().weights;
+    let wb = b.Export().weights;
+    assertClose("L2 adds lambda·w to a weight's gradient", wa[0] - wb[0], 0.1 * 0.5 * w0[0], 1e-15);
+    assertClose("L2 leaves biases alone", wa[6] - wb[6], 0.0, 0.0);
+    // Adam's first step is rate·sign(gradient), whatever the gradient's size.
+    let ad = new Network([3, 4, 3], "tanh", "softmax");
+    ad.SetOptimizer("adam", 0.01);
+    let before = ad.Export().weights;
+    ad.Fit(X, cls, 1, 6);
+    let after = ad.Export().weights;
+    let worst: float = 0.0;
+    iter(i from 0 to 12) { worst = Math.MaxF(worst, Math.AbsF(Math.AbsF(after[i] - before[i]) - 0.01)); }
+    assert("Adam's first step is the rate (" + str(worst) + ")", worst < 1e-6);
+}
+
+fn test_training() {
+    Console.WriteLine("=== Network: training ===");
+    let X = [[0, 0], [0, 1], [1, 0], [1, 1]];
+    let xor = new Network([2, 8, 2], "tanh", "softmax");
+    xor.SetOptimizer("adam", 0.05);
+    let losses = xor.Fit(X, [0, 1, 1, 0], 300, 4);
+    assert("XOR learnt", xor.Accuracy(X, [0, 1, 1, 0]) > 0.99);
+    assert("XOR loss falls", len(losses) == 300 && losses[299] < losses[0] / 10.0);
+    assert("Classify", xor.Classify([1, 0]) == 1 && xor.Classify([1, 1]) == 0);
+    let p = xor.Predict([0, 1]);
+    assertClose("softmax outputs sum to 1", p[0] + p[1], 1.0, 1e-15);
+
+    let sx = [];
+    let sy = [];
+    iter(i from 0 to 64) { let x: float = -Math.PI + i * (2.0 * Math.PI / 63.0); Array.Append(sx, [x]); Array.Append(sy, Math.Sin(x)); }
+    let reg = new Network([1, 32, 1], "tanh", "linear");
+    reg.SetOptimizer("adam", 0.01);
+    reg.Fit(sx, sy, 1500, 16);
+    let mse: float = reg.Loss(sx, sy);
+    assert("sin(x) regression, MSE < 1e-3 (" + str(mse) + ")", mse < 1e-3);
+    assertClose("Predict sin(1)", reg.Predict([1.0])[0], Math.Sin(1.0), 0.05);
+
+    let tr = blobs([[0.0, 3.0], [3.0, -1.0], [-3.0, -1.0]], 100, 0.8, 7);
+    let te = blobs([[0.0, 3.0], [3.0, -1.0], [-3.0, -1.0]], 50, 0.8, 8);
+    let cl = new Network([2, 16, 3], "relu", "softmax");
+    cl.SetOptimizer("adam", 0.01);
+    cl.Fit(tr.x, tr.y, 60, 32);
+    assert("3 blobs, Adam: test accuracy > 0.97 (" + str(cl.Accuracy(te.x, te.y)) + ")", cl.Accuracy(te.x, te.y) > 0.97);
+    let sg = new Network([2, 16, 3], "relu", "softmax");
+    sg.SetOptimizer("sgd", 0.05);
+    sg.Fit(tr.x, tr.y, 60, 16);
+    assert("3 blobs, SGD: test accuracy > 0.97 (" + str(sg.Accuracy(te.x, te.y)) + ")", sg.Accuracy(te.x, te.y) > 0.97);
+    let lr = new Network([2, 3], "linear", "softmax");             // logistic regression
+    lr.SetOptimizer("adam", 0.05);
+    lr.Fit(tr.x, tr.y, 100, 300);
+    assert("logistic regression (no hidden layer)", lr.Accuracy(te.x, te.y) > 0.97);
+    let bin = blobs([[-2.0, 0.0], [2.0, 0.0]], 50, 0.7, 9);
+    let lg = new Network([2, 1], "linear", "sigmoid");
+    lg.SetOptimizer("adam", 0.05);
+    lg.Fit(bin.x, bin.y, 100, 100);
+    assert("binary logistic regression", lg.Accuracy(bin.x, bin.y) > 0.97 && lg.Classify([3.0, 0.0]) == 1 && lg.Classify([-3.0, 0.0]) == 0);
+
+    let r1 = new Network([2, 8, 3], "relu", "softmax");
+    let r2 = new Network([2, 8, 3], "relu", "softmax");
+    assert("same seed, same training", maxDiff(r1.Fit(tr.x, tr.y, 3, 16), r2.Fit(tr.x, tr.y, 3, 16)) <= 0.0);
+    r2.Reset(2);
+    assert("Reset(seed) gives other weights", maxDiff(r1.Export().weights, r2.Export().weights) > 0.0);
+
+    let back = Network.Import(Json.Parse(Json.Stringify(cl.Export())));
+    let same: float = 0.0;
+    iter(i from 0 to 20) { same = Math.MaxF(same, maxDiff(back.Predict(te.x[i]), cl.Predict(te.x[i]))); }
+    assert("Export -> Json -> Import predicts the same", same <= 0.0);
+    let o = cl.Export();
+    o.weights = [1.0, 2.0];
+    assert("Import: wrong weight count -> nil", Network.Import(o) == nil);
+    assert("Import: unknown activation -> nil", Network.Import({ sizes: [1, 1], hidden: "gelu", output: "linear", weights: [1.0, 0.0] }) == nil);
+    assert("Import: nil -> nil", Network.Import(nil) == nil);
+
+    assert("Fit: ragged rows -> []", len(cl.Fit([[1.0, 2.0], [1.0]], [0, 1], 1, 1)) == 0);
+    assert("Fit: label out of range -> []", len(cl.Fit([[1.0, 2.0]], [3], 1, 1)) == 0);
+    assert("Fit: float label -> []", len(cl.Fit([[1.0, 2.0]], [1.0], 1, 1)) == 0);
+    assert("Predict: wrong width -> []", len(cl.Predict([1.0])) == 0 && cl.Classify([1.0]) == -1);
+    assert("SetOptimizer: unknown -> false", !cl.SetOptimizer("rmsprop", 0.1) && !cl.SetOptimizer("sgd", 0.0));
+    let t1 = false;
+    try { new Network([2, 3], "relu", "tanh"); } catch (e) { t1 = true; }
+    let t2 = false;
+    try { new Network([2, 1], "relu", "softmax"); } catch (e) { t2 = true; }
+    let t3 = false;
+    try { new Network([2, 0, 1], "relu", "linear"); } catch (e) { t3 = true; }
+    assert("constructor throws: bad output, 1-wide softmax, width 0", t1 && t2 && t3);
+}
+
+// ============================================================
+//  KMeans, PCA, Knn, Scaler
+// ============================================================
+
+fn test_kmeans() {
+    Console.WriteLine("=== KMeans ===");
+    let centers = [[0.0, 0.0], [5.0, 5.0], [-5.0, 5.0]];
+    let b = blobs(centers, 50, 0.5, 3);
+    let km = new KMeans(3, 1);
+    let res = km.Fit(b.x, 100);
+    assert("converged", res.converged);
+    let worst: float = 0.0;
+    iter(c from 0 to 3) {
+        let best: float = 1e300;
+        iter(j from 0 to 3) { best = Math.MinF(best, Math.Sqrt(Math.Pow(res.centroids[j][0] - centers[c][0], 2.0) + Math.Pow(res.centroids[j][1] - centers[c][1], 2.0))); }
+        worst = Math.MaxF(worst, best);
+    }
+    assert("each true center found within 0.25 (" + str(worst) + ")", worst < 0.25);
+    let pure: bool = true;
+    iter(i from 0 to 150) { if (res.labels[i] != res.labels[(i / 50) * 50]) { pure = false; } }
+    assert("each blob one cluster", pure && res.labels[0] != res.labels[50] && res.labels[50] != res.labels[100]);
+    let inertia: float = 0.0;
+    iter(i from 0 to 150) {
+        let c = res.centroids[res.labels[i]];
+        inertia = inertia + Math.Pow(b.x[i][0] - c[0], 2.0) + Math.Pow(b.x[i][1] - c[1], 2.0);
+    }
+    assertClose("inertia = summed squared distances", res.inertia, inertia, 1e-9);
+    assert("Predict a new point", km.Predict([5.2, 4.7]) == res.labels[50]);
+    let same = [];
+    iter(i from 0 to 10) { Array.Append(same, [1.0, 1.0]); }
+    let dup = new KMeans(3, 1).Fit(same, 10);                       // used to loop forever re-seeding
+    assert("identical points, k = 3: returns, inertia 0", dup != nil && dup.inertia <= 0.0 && len(dup.labels) == 10);
+    assert("k > n or k = 0 -> nil", new KMeans(11, 1).Fit(same, 10) == nil && new KMeans(0, 1).Fit(same, 10) == nil);
+    assert("Predict before Fit -> -1", new KMeans(2, 1).Predict([0.0, 0.0]) == -1);
+}
+
+fn test_pca() {
+    Console.WriteLine("=== PCA ===");
+    let X = [];
+    iter(i from 0 to 41) {
+        let t: float = -5.0 + i * 0.25;
+        let e: float = 0.05 * rnd(i);
+        Array.Append(X, [2.0 + 0.6 * t - 0.8 * e, -1.0 + 0.8 * t + 0.6 * e]);   // along (0.6, 0.8), mean (2, -1)
+    }
+    let pca = new PCA();
+    let r = pca.Fit(X, 2);
+    assert("first component along (0.6, 0.8)", maxDiff(r.components[0], [0.6, 0.8]) < 1e-3);
+    assert("explained ratio > 0.999", r.ratio[0] > 0.999 && Math.AbsF(r.ratio[0] + r.ratio[1] - 1.0) < 1e-12);
+    assert("mean", maxDiff(r.mean, [2.0, -1.0]) < 0.01);
+    let Z = pca.TransformAll(X);
+    let rec: float = 0.0;
+    iter(i from 0 to 41) {
+        let x0: float = r.mean[0] + Z[i][0] * r.components[0][0] + Z[i][1] * r.components[1][0];
+        let x1: float = r.mean[1] + Z[i][0] * r.components[0][1] + Z[i][1] * r.components[1][1];
+        rec = Math.MaxF(rec, maxDiff([x0, x1], X[i]));
+    }
+    assert("all components reconstruct the data", rec < 1e-12);
+
+    // 5-D correlated data: the variances must be the squared singular values of the centered data / (n - 1).
+    let n: int = 30;
+    let d: int = 5;
+    let Y = [];
+    let flat = [];
+    iter(i from 0 to n) {
+        let a: float = rnd(7 * i);
+        let b: float = rnd(7 * i + 1);
+        let row = [a + 0.1 * rnd(7 * i + 2), 2.0 * a - b, b + 0.3 * rnd(7 * i + 3), a + b + 0.2 * rnd(7 * i + 4), 0.5 * rnd(7 * i + 5)];
+        Array.Append(Y, row);
+    }
+    let r5 = new PCA().Fit(Y, 3);
+    iter(i from 0 to n) { iter(j from 0 to d) { Array.Append(flat, Y[i][j] - r5.mean[j]); } }
+    let sv = LinAlg.SVD(flat, n, d);
+    let worst: float = 0.0;
+    iter(c from 0 to 3) { worst = Math.MaxF(worst, Math.AbsF(r5.variance[c] - sv.s[c] * sv.s[c] / (n - 1))); }
+    assert("variances = SVD's σ²/(n-1) (" + str(worst) + ")", worst < 1e-12);
+    let z5 = new PCA();
+    z5.Fit(Y, 3);
+    let proj = z5.Transform(Y[4]);
+    let col: float = 0.0;
+    iter(j from 0 to d) { col = col + (Y[4][j] - r5.mean[j]) * r5.components[1][j]; }
+    assertClose("Transform = (x - mean)·component", proj[1], col, 1e-14);
+    assert("m out of range -> nil", new PCA().Fit(Y, 6) == nil && new PCA().Fit(Y, 0) == nil && new PCA().Fit([[1.0, 2.0]], 1) == nil);
+}
+
+fn test_knn_scaler() {
+    Console.WriteLine("=== Knn & Scaler ===");
+    let X = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [5.0, 5.0], [5.0, 6.0], [6.0, 5.0], [2.6, 2.6]];
+    let y = [0, 0, 0, 1, 1, 1, 0];
+    let k1 = new Knn(1);
+    assert("Fit", k1.Fit(X, y));
+    let ok: bool = true;
+    iter(i from 0 to 7) { if (k1.Classify(X[i]) != y[i]) { ok = false; } }
+    assert("k = 1 classifies its own points", ok);
+    let k3 = new Knn(3);
+    k3.Fit(X, y);
+    assert("k = 3 majority", k3.Classify([4.0, 4.0]) == 1 && k3.Classify([0.5, 0.5]) == 0);
+    let k2 = new Knn(2);
+    k2.Fit(X, y);
+    assert("a tie goes to the nearer class", k2.Classify([3.0, 3.0]) == 0 && k2.Classify([4.2, 4.2]) == 1);
+    assert("before Fit or wrong width -> -1", new Knn(1).Classify([0.0, 0.0]) == -1 && k1.Classify([1.0]) == -1);
+    assert("negative label refused", !new Knn(1).Fit(X, [0, 0, 0, 1, 1, 1, -1]));
+
+    let D = [[1.0, 10.0, 7.0], [2.0, 20.0, 7.0], [3.0, 30.0, 7.0], [6.0, 0.0, 7.0]];
+    let sc = new Scaler();
+    assert("Scaler Fit", sc.Fit(D));
+    let T = sc.TransformAll(D);
+    let mean: float = 0.0;
+    let sq: float = 0.0;
+    iter(i from 0 to 4) { mean = mean + T[i][1]; sq = sq + T[i][1] * T[i][1]; }
+    assert("column mean 0, deviation 1", Math.AbsF(mean) < 1e-15 && Math.AbsF(sq / 4.0 - 1.0) < 1e-15);
+    assert("constant column -> 0", maxDiff([T[0][2], T[3][2]], [0.0, 0.0]) <= 0.0);
+    assert("Transform: wrong width -> []", len(sc.Transform([1.0])) == 0);
+}
+
+fn bench(name: string, f: fn, n: int) {
+    f(); f(); f();
+    let t0: int = Time.Ticks();
+    iter (i from 0 to n) { f(); }
+    let dt: int = Time.Ticks() - t0;
+    Console.WriteLine(
+        String.PadRight(name, 48),
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToMs(dt)]), 9), " ms  ",
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToUs(dt) / float(n)]), 11), " µs/call"
+    );
+}
+
+fn benchmarks() {
+    Console.WriteLine("");
+    Console.WriteLine("--- Benchmarks ---");
+    let d = blobs([[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0], [3.0, 0.0, 0.0, 3.0, 0.0, 0.0, 3.0, 0.0],
+                   [0.0, 3.0, 0.0, 0.0, 3.0, 0.0, 0.0, 3.0]], 100, 1.0, 7);   // 300 rows of 8, 3 classes
+    let net = new Network([8, 32, 3], "relu", "softmax");
+    net.SetOptimizer("adam", 0.01);
+    bench("Network 8-32-3 Fit, one epoch of 300 rows", fn() { net.Fit(d.x, d.y, 1, 32); }, 10);
+    bench("Network 8-32-3 Predict", fn() { net.Predict(d.x[7]); }, 2000);
+    bench("KMeans(3) Fit, 300 rows", fn() { new KMeans(3, 1).Fit(d.x, 100); }, 20);
+    bench("PCA Fit, 300 x 8 to 2 components", fn() { new PCA().Fit(d.x, 2); }, 20);
+    let knn = new Knn(5);
+    knn.Fit(d.x, d.y);
+    bench("Knn(5) Classify among 300 rows", fn() { knn.Classify(d.x[7]); }, 200);
+}
+
+fn Main() {
+    test_gradients();
+    test_training();
+    test_kmeans();
+    test_pca();
+    test_knn_scaler();
+    benchmarks();
+    Console.WriteLine("");
+    Console.WriteLine("Passed: " + str(passed) + "  Failed: " + str(failed));
+    if (failed > 0) {
+        return 1;
+    }
+    return 0;
+}

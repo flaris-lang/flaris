@@ -28,7 +28,7 @@
 //   if (!r.ok) { Console.WriteLine(r.errorKind, ": ", r.error); }
 //   smtp.Close();
 //
-//   SmtpClient.SendOne(host, port, opts, msg)   // one message, one session
+//   SmtpClient.SendOne(host, port, opts, msg);  // one message, one session
 //   let f = smtp.SendAsync(msg); ... let r = Fiber.Await(f);   // on its own fiber
 //
 // Options:
@@ -131,6 +131,8 @@ const _CRLF = "\r\n";
 const _FOLD_AT = 78;          // preferred line length (RFC 5322 2.1.1)
 const _EW_BYTES = 45;         // raw bytes per encoded word: 60 base64 + 12 wrapper = 72 <= 75
 const _HEXU = "0123456789ABCDEF";
+const _MAX_REPLY_LINES = 1000; // a multiline reply's lines; EHLO sends about 10
+const _MAX_DKIM_SIGS = 5;      // Ed25519 signatures Verify checks; each hashes the whole body
 
 // ---- helpers ----------------------------------------------------------------
 
@@ -234,9 +236,10 @@ fn _fold(name: string, value: string): string {
     return String.Join(lines, _CRLF);
 }
 
-// Every line ends in CRLF, whatever the caller wrote.
+// Every line ends in CRLF, whatever the caller wrote: a lone CR too, which a receiver may read as a line end
+// (".\r\n" after it would end DATA there: SMTP smuggling).
 fn _crlf(s: string): string {
-    let lines = String.Split(String.Replace(s, "\r\n", "\n"), "\n");
+    let lines = String.Split(String.Replace(String.Replace(s, "\r\n", "\n"), "\r", "\n"), "\n");
     return String.Join(lines, _CRLF);
 }
 
@@ -822,6 +825,7 @@ class Dkim
             let alg = Object.TryGet(tags, "a", "");
             // An Ed25519 signature's verdict outranks a foreign algorithm's.
             if (alg != "ed25519-sha256") { if (edSeen == 0) { lastError = "unsupported algorithm " + alg; } continue; }
+            if (edSeen == _MAX_DKIM_SIGS) { break; }
             edSeen++;
             let c = String.Split(Object.TryGet(tags, "c", "simple/simple"), "/");
             let hc = c[0];
@@ -884,20 +888,22 @@ class Dkim
         let head = (cut < 0) ? text : String.Substr(text, 0, cut);
         let body = (cut < 0) ? "" : String.Substr(text, cut + 4);
         let headers = [];
+        let cur = nil; // the last header's lines, joined once its last continuation is read
         foreach (line in String.Split(head, _CRLF)) {
             if (line == "") { continue; }
-            if ((String.StartsWith(line, " ") || String.StartsWith(line, "\t")) && len(headers) > 0) {
-                let last = headers[len(headers) - 1];
-                last.value = last.value + _CRLF + line;
+            if ((String.StartsWith(line, " ") || String.StartsWith(line, "\t")) && cur != nil) {
+                Array.Append(cur, line);
                 continue;
             }
             let colon = String.IndexOf(line, ":");
             if (colon < 1) { return nil; }
+            if (cur != nil) { headers[len(headers) - 1].value = String.Join(cur, _CRLF); }
+            cur = [String.Substr(line, colon + 1)];
             Array.Append(headers, { name: String.ToLower(String.Substr(line, 0, colon)),
-                                    rawName: String.Substr(line, 0, colon),
-                                    value: String.Substr(line, colon + 1) });
+                                    rawName: String.Substr(line, 0, colon), value: "" });
         }
-        if (len(headers) == 0) { return nil; }
+        if (cur == nil) { return nil; }
+        headers[len(headers) - 1].value = String.Join(cur, _CRLF);
         return { headers: headers, body: body };
     }
 
@@ -932,23 +938,23 @@ class Dkim
     // SHA-256 over the selected headers (bottom-up per name, RFC 6376 5.4.2)
     // followed by the signature header without CRLF.
     fn static _headerDigest(headers, names, canon: string, sigValue: string) {
+        let byName = {}; // name -> its headers, bottom-up
+        let i = len(headers) - 1;
+        while (i >= 0) {
+            let h = headers[i];
+            let list = Object.TryGet(byName, h.name, nil);
+            if (list == nil) { list = []; byName[h.name] = list; }
+            Array.Append(list, h);
+            i--;
+        }
         let used = {};
         let input = "";
         foreach (n in names) {
             let skip = Object.TryGet(used, n, 0);
-            let found = nil;
-            let seen = 0;
-            let i = len(headers) - 1;
-            while (i >= 0) {
-                if (headers[i].name == n) {
-                    if (seen == skip) { found = headers[i]; break; }
-                    seen++;
-                }
-                i--;
-            }
             used[n] = skip + 1;
-            if (found == nil) { continue; }
-            input = input + Dkim.CanonicalHeader(found.rawName, found.value, canon) + _CRLF;
+            let list = Object.TryGet(byName, n, nil);
+            if (list == nil || skip >= len(list)) { continue; }
+            input = input + Dkim.CanonicalHeader(list[skip].rawName, list[skip].value, canon) + _CRLF;
         }
         input = input + Dkim.CanonicalHeader("DKIM-Signature", sigValue, canon);
         return _hexToBlock(Hash.Sha256(input));
@@ -1220,6 +1226,7 @@ class SmtpClient
         let helo = Object.TryGet(_opts, "helo", "localhost");
         let r = this._cmd("EHLO " + helo);
         if (r == nil) { return this._fail(this._kindOfNil(), "no reply to EHLO"); }
+        if (r.code == 0) { return this._fail("protocol", "malformed reply to EHLO: " + r.text); } // not a refusal: no HELO
         if (r.code != 250) {
             r = this._cmd("HELO " + helo);
             if (r == nil) { return this._fail(this._kindOfNil(), "no reply to HELO"); }
@@ -1348,6 +1355,7 @@ class SmtpClient
             let rest = (String.Length(l) > 4) ? String.Substr(l, 4) : "";
             Array.Append(lines, rest);
             if (String.Length(l) < 4 || String.Substr(l, 3, 1) != "-") { break; }
+            if (len(lines) >= _MAX_REPLY_LINES) { return { code: 0, text: "reply longer than " + str(_MAX_REPLY_LINES) + " lines", lines: [] }; }
         }
         return { code: code, text: lines[len(lines) - 1], lines: lines };
     }

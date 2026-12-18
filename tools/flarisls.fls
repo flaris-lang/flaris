@@ -16,11 +16,8 @@
 //   FEATURES    one function per LSP request.
 //   SERVER      the message loop: open buffers are checked 150 ms after the last message, or when a request needs it.
 //
-// LSP lines and characters count from 0, the index's lines and columns from 1. A buffer that does not parse keeps
-// its last index, so positions below an edit can be off until it parses again.
-//
-// shortcut: characters are counted as bytes, which is right on ASCII lines only; count UTF-16 units when a
-// non-ASCII character ahead of a name on its line ever matters.
+// LSP lines and characters count from 0 and in UTF-16 units, the index's lines and columns from 1 and in bytes.
+// A buffer that does not parse keeps its last index, so positions below an edit can be off until it parses again.
 //
 // ==============================================================================================================
 
@@ -127,12 +124,34 @@ fn docFor(uri: string) {
     return doc;
 }
 
-fn lspRange(line: int, col: int, endLine: int, endCol: int) {
-    return { start: { line: line - 1, character: col - 1 }, end: { line: endLine - 1, character: endCol - 1 } };
+// UTF-16 units in the first n bytes of text; a column past its end counts one unit per byte.
+fn units(text: string, n: int): int {
+    let u = Math.Max(0, n - len(text));
+    iter (k from 0 to Math.Min(n, len(text))) {
+        let b = Char.Code(text[k]);
+        if ((b & 0xC0) != 0x80) u += b >= 0xF0 ? 2 : 1;
+    }
+    return u;
+}
+
+// The byte offset of UTF-16 unit u on text, at most its length.
+fn byteOf(text: string, u: int): int {
+    let k = 0;
+    while (k < len(text) && u > 0) {
+        u -= Char.Code(text[k]) >= 0xF0 ? 2 : 1;
+        k++;
+        while (k < len(text) && (Char.Code(text[k]) & 0xC0) == 0x80) k++;
+    }
+    return k;
+}
+
+fn lspRange(doc, line: int, col: int, endLine: int, endCol: int) {
+    return { start: { line: line - 1, character: units(lineOf(doc, line - 1), col - 1) },
+        end: { line: endLine - 1, character: units(lineOf(doc, endLine - 1), endCol - 1) } };
 }
 
 // A syntax error on stderr: "<file>:<line>:<column>: <message>". nil for any other line.
-fn syntaxError(text: string) {
+fn syntaxError(doc, text: string) {
     let at = String.IndexOf(text, _tmp + ":");
     if (at < 0) return nil;
     let rest = String.Substr(text, at + len(_tmp) + 1);
@@ -141,7 +160,7 @@ fn syntaxError(text: string) {
     let line = c1 < 0 ? nil : Convert.ParseInt(String.Substr(rest, 0, c1));
     let col = c2 <= c1 ? nil : Convert.ParseInt(String.Substr(rest, c1 + 1, c2 - c1 - 1));
     if (line == nil || col == nil) return nil;
-    return { severity: 1, range: lspRange(line, col, line, col + 1), source: "flaris", message: String.Trim(String.Substr(rest, c2 + 1)) };
+    return { severity: 1, range: lspRange(doc, line, col, line, col + 1), source: "flaris", message: String.Trim(String.Substr(rest, c2 + 1)) };
 }
 
 // Each declaration's enclosing class or function, as `parent` (nil at the top). Declarations come sorted by
@@ -176,12 +195,12 @@ fn check(doc) {
         foreach (d in j.diagnostics) {
             let endLine = d.endLine ?? d.line;
             let endCol = d.endColumn ?? d.column + 1;
-            Array.Append(diags, { severity: d.severity == "error" ? 1 : 2, range: lspRange(d.line, d.column, endLine, endCol),
+            Array.Append(diags, { severity: d.severity == "error" ? 1 : 2, range: lspRange(doc, d.line, d.column, endLine, endCol),
                 code: "" + d.code + " " + d.name, source: "flaris", message: d.message });
         }
     } else if (r != nil) {
         foreach (line in String.Split(r.Stderr, "\n")) {
-            let e = syntaxError(line);
+            let e = syntaxError(doc, line);
             if (e != nil) Array.Append(diags, e);
         }
     }
@@ -231,7 +250,7 @@ fn lineOf(doc, line: int): string {
 // that precedes it ("" when there is none).
 fn wordAt(doc, pos) {
     let text = lineOf(doc, pos.line);
-    let s = Math.Min(pos.character, len(text));
+    let s = byteOf(text, pos.character);
     let e = s;
     while (s > 0 && isIdent(text[s - 1])) s--;
     while (e < len(text) && isIdent(text[e])) e++;
@@ -261,7 +280,7 @@ fn findWord(text: string, name: string, from: int): int {
 fn nameRange(doc, d) {
     let col = findWord(lineOf(doc, d.line - 1), d.name, d.column);
     if (col == 0) col = d.column;
-    return lspRange(d.line, col, d.line, col + len(d.name));
+    return lspRange(doc, d.line, col, d.line, col + len(d.name));
 }
 
 fn declAt(decls, name: string, line: int, col: int) {
@@ -287,7 +306,7 @@ fn resolve(doc, w) {
 fn usesIn(doc, d) {
     let out = [];
     foreach (r in doc.index.refs) {
-        if (r.name == d.name && r.declLine == d.line && r.declColumn == d.column) Array.Append(out, lspRange(r.line, r.column, r.line, r.column + len(r.name)));
+        if (r.name == d.name && r.declLine == d.line && r.declColumn == d.column) Array.Append(out, lspRange(doc, r.line, r.column, r.line, r.column + len(r.name)));
     }
     return out;
 }
@@ -403,7 +422,7 @@ fn hover(doc, pos) {
         }
     }
     if (text == "") return nil;
-    return { contents: { kind: "markdown", value: text }, range: lspRange(w.line, w.column, w.line, w.end) };
+    return { contents: { kind: "markdown", value: text }, range: lspRange(doc, w.line, w.column, w.line, w.end) };
 }
 
 fn definition(doc, pos) {
@@ -434,7 +453,7 @@ fn documentSymbols(doc) {
     if (doc.index == nil) return top;
     foreach (d in doc.index.decls) {
         if (!isOutlined(d)) continue;
-        let range = d.endLine > 0 ? lspRange(d.line, d.column, d.endLine, d.endColumn) : nameRange(doc, d);
+        let range = d.endLine > 0 ? lspRange(doc, d.line, d.column, d.endLine, d.endColumn) : nameRange(doc, d);
         d.symbol = { name: d.name, detail: d.type, kind: SYMBOL_KIND[role(d)], range: range, selectionRange: nameRange(doc, d), children: [] };
         Array.Append(d.parent == nil ? top : d.parent.symbol.children, d.symbol);
     }
@@ -487,12 +506,13 @@ fn semanticTokens(doc) {
     let toks = [];
     if (doc.index == nil || doc.stale) return { data: toks };
     foreach (d in doc.index.decls) {
-        let col = findWord(lineOf(doc, d.line - 1), d.name, d.column);
-        if (col > 0) Array.Append(toks, { line: d.line - 1, ch: col - 1, len: len(d.name), type: TOKEN_TYPE[role(d)], mods: d.kind == "const" ? 3 : 1 });
+        let text = lineOf(doc, d.line - 1);
+        let col = findWord(text, d.name, d.column);
+        if (col > 0) Array.Append(toks, { line: d.line - 1, ch: units(text, col - 1), len: units(d.name, len(d.name)), type: TOKEN_TYPE[role(d)], mods: d.kind == "const" ? 3 : 1 });
     }
     foreach (r in doc.index.refs) {
         let d = declAt(doc.index.decls, r.name, r.declLine, r.declColumn);
-        if (d != nil) Array.Append(toks, { line: r.line - 1, ch: r.column - 1, len: len(r.name), type: TOKEN_TYPE[role(d)], mods: d.kind == "const" ? 2 : 0 });
+        if (d != nil) Array.Append(toks, { line: r.line - 1, ch: units(lineOf(doc, r.line - 1), r.column - 1), len: units(r.name, len(r.name)), type: TOKEN_TYPE[role(d)], mods: d.kind == "const" ? 2 : 0 });
     }
     Array.SortBy(toks, fn(t) { return t.line * 1000000 + t.ch; });
     let data = [];
@@ -516,7 +536,7 @@ fn formatting(doc, opts) {
     if (opts.insertSpaces == false) Array.Append(argv, "--tabs");
     let r = Os.RunEx(_vm, argv, { Stdin: doc.text, Timeout: 5000 });
     if (r == nil || r.Exit != 0 || r.Stdout == doc.text) return [];
-    return [{ range: lspRange(1, 1, len(doc.lines) + 1, 1), newText: r.Stdout }];
+    return [{ range: lspRange(doc, 1, 1, len(doc.lines) + 1, 1), newText: r.Stdout }];
 }
 
 // ==============================================================================================================

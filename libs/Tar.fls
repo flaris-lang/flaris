@@ -58,7 +58,9 @@
 // contents can be written.
 //
 // Limits: the whole archive is held in memory both ways, so an entry is capped
-// by the 2 GiB block limit, and a .tar.gz decompresses to at most 256 MiB.
+// by the 2 GiB block limit, and a .tar.gz decompresses to at most 256 MiB (the
+// decode briefly holds up to about 2.5 times that). ExtractTo skips a name or
+// link target over TAR_MAX_NAME (4096) bytes: no filesystem takes a longer path.
 // Read, List and ExtractTo take an optional last argument with two limits;
 // over either, they return nil and LastError() says which:
 //   maxBytes   - the most bytes the archive may hold once decompressed; for a
@@ -71,8 +73,10 @@ const TAR_BLOCK  = 512;
 const TAR_RECORD = 10240;            // tar's default 20-block record; archives end on one
 const TAR_OCT7   = 2097151;          // largest value of a 7-digit octal field (uid, gid)
 const TAR_OCT11  = 8589934591;       // largest value of an 11-digit octal field (size, mtime)
+const TAR_MAX_NAME = 4096;           // the longest name or link target ExtractTo writes
 
 global _tarErr = nil;
+global _tarPaxKeys = { path: 1, linkpath: 1, size: 1, mtime: 1, uid: 1, gid: 1, uname: 1, gname: 1 };
 
 // ---------------------------------------------------------------------------
 //  Kernels - typed
@@ -242,7 +246,11 @@ fn _tarPaxParse(text: string, into: object): bool {
         if (rlen == nil || rlen <= sp - p + 1 || p + rlen > n) return false;
         let rec = String.Substr(text, sp + 1, rlen - (sp - p) - 2);   // without the "\n"
         let eq = String.IndexOf(rec, "=");
-        if (eq > 0) { into[String.Substr(rec, 0, eq)] = String.Substr(rec, eq + 1); }
+        // Only the keys this library reads are kept: a header can hold millions of others.
+        if (eq > 0) {
+            let key = String.Substr(rec, 0, eq);
+            if (key in _tarPaxKeys) { into[key] = String.Substr(rec, eq + 1); }
+        }
         p += rlen;
     }
     return true;
@@ -375,7 +383,7 @@ fn _tarParse(input: block, withData: bool, opts): array {
 // ---------------------------------------------------------------------------
 
 fn _tarSafeRel(name: string): string {
-    if (name == nil || len(name) == 0) return nil;
+    if (name == nil || len(name) == 0 || len(name) > TAR_MAX_NAME) return nil;
     // A pax path can carry a NUL; the filesystem would stop there and write a
     // different name from the one listed.
     let nul = Buffer.Create(1, 1);
@@ -693,8 +701,9 @@ class Tar {
                 written++;
             } else if (e.type == "symlink") {
                 let t = e.linkname;
-                let aim = (len(t) == 0 || Path.IsAbsolute(t)) ? nil : Path.Resolve(Path.Combine(parent, t));
-                if (aim == nil || !_tarIsUnder(aim, root) || !_tarClimbsFirst(t)) {
+                let aim = (len(t) == 0 || len(t) > TAR_MAX_NAME || Path.IsAbsolute(t)) ? nil : Path.Resolve(Path.Combine(parent, t));
+                if (aim == nil || !_tarIsUnder(aim, root) || !_tarClimbsFirst(t)
+                    || _tarCrossesSymlink(root, String.Substr(aim, len(root) + 1))) {
                     Array.Append(skipped, e.name);
                     continue;
                 }
@@ -704,7 +713,9 @@ class Tar {
             } else if (e.type == "hardlink") {
                 let trel = _tarSafeRel(e.linkname);
                 let target = (trel == nil) ? nil : Path.Resolve(Path.Combine(root, trel));
-                if (target == nil || !_tarIsUnder(target, root) || _tarCrossesSymlink(root, trel) || !File.Exists(target)) {
+                // link() follows a symlink at the target, and one already on disk can lead anywhere.
+                let tst = (target == nil) ? nil : File.Stat(target);
+                if (tst == nil || tst.IsSymlink || !_tarIsUnder(target, root) || _tarCrossesSymlink(root, trel)) {
                     Array.Append(skipped, e.name);
                     continue;
                 }

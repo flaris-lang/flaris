@@ -32,12 +32,17 @@
 //
 // Limits: a decoded stream is capped at INFLATE_MAX_OUT (256 MiB) - a decoder
 // must not inherit decompression bombs from its input. Every Inflate call takes
-// an optional third argument, maxBytes, that replaces that cap, lower or higher;
-// `expected` never exceeds the cap in force. Encoding falls back to stored
-// blocks whenever compressing would not pay, so incompressible input never
-// grows unboundedly.
+// an optional third argument, maxBytes, that replaces that cap, lower or higher
+// (up to 1 GiB, the most the checksum builtins take);
+// `expected` never exceeds the cap in force. At its peak a decode holds up to
+// about 2.5 times the bytes it returns - the buffer grows by copying and is
+// copied to its exact size at the end - and just those bytes when `expected`
+// gives the size. Encoding falls back to stored blocks whenever compressing
+// would not pay, so incompressible input never grows unboundedly.
 
 const INFLATE_MAX_OUT = 268435456;      // 256 MiB safety cap
+const INFLATE_MAX_LIMIT = 1073741824;   // the highest maxBytes: Hash.Crc32 and Adler32 take at most 1 GiB
+const GZIP_MEMBER_MIN = 4096;           // what a gzip member counts toward maxBytes at least: each costs a decoder start
 
 // Layout of the shared constant array C (built once by _inflateConsts).
 const C_LBASE  = 0;      // 29 length bases
@@ -107,9 +112,10 @@ const S_CNT = 1;         // bits currently in the accumulator
 const S_POS = 2;         // next byte offset in src
 const S_OUT = 3;         // next byte offset in dst
 const S_ERR = 4;         // 0 = ok, negative = error code
-const S_LASTERR = 5;     // why the decode returned nil: -1 truncated, -2 malformed, -3 over the cap
-const S_END = 6;         // input offset just past the stream
-const S_SIZE = 7;
+const S_STOP = 5;        // _inflateFast returns -3 before a symbol once S_OUT passes this
+const S_LASTERR = 6;     // why the decode returned nil: -1 truncated, -2 malformed, -3 over the cap
+const S_END = 7;         // input offset just past the stream
+const S_SIZE = 8;
 
 // Built when the module loads and shared by every call in this VM: no kernel writes into C.
 global _deflateConsts: [int] = nil;
@@ -195,7 +201,8 @@ fn _decodeSym(src: block, sLen: int, S: [int], W: [int], cOff: int, sOff: int): 
 }
 
 // Build canonical count/symbol tables from `n` code lengths at W[lenOff].
-// Returns 0 on success, -1 for an over-subscribed (invalid) code.
+// Returns 0 for a complete code (or none at all), < 0 for an over-subscribed
+// one, > 0 for an incomplete one: the codes left unused, as puff's construct.
 fn _buildHuff(W: [int], cOff: int, sOff: int, lenOff: int, n: int): int {
     iter (i from 0 to 16) { W[cOff + i] = 0; }
     iter (i from 0 to n) { W[cOff + W[lenOff + i]] = W[cOff + W[lenOff + i]] + 1; }
@@ -221,12 +228,12 @@ fn _buildHuff(W: [int], cOff: int, sOff: int, lenOff: int, n: int): int {
             offs[W[lenOff + i]] = offs[W[lenOff + i]] + 1;
         }
     }
-    return 0;
+    return left;
 }
 
 // Build a 9-bit root lookup table for a canonical tree already in
 // count/symbol form. Entry = (symbol << 5) | codeLength, or 0 when the code
-// at that prefix is longer than 9 bits (the caller falls back to _decodeSym).
+// at that prefix is longer than 9 bits (_inflateFast then walks it bit by bit).
 // Deflate reads bits LSB-first while Huffman codes are MSB-first, so each code
 // is bit-reversed before it indexes the table.
 fn _buildFast(W: [int], cOff: int, sOff: int, tOff: int): int {
@@ -265,6 +272,7 @@ fn _inflateFast(src: block, sLen: int, dst: block, dCap: int,
     let out: int = S[S_OUT];
 
     while (true) {
+        if (out > S[S_STOP]) { S[S_BUF] = buf; S[S_CNT] = cnt; S[S_POS] = pos; S[S_OUT] = out; return -3; }
         while (cnt < 24 && pos < sLen) { buf = buf | (src[pos] << cnt); pos++; cnt = cnt + 8; }
 
         let e: int = W[W_LTAB + (buf & 511)];
@@ -393,10 +401,13 @@ fn _readDynamic(src: block, sLen: int, S: [int], W: [int], C: [int]): int {
     }
     if (W[W_LENS + 256] == 0) { return -2; }   // no end-of-block code
 
-    if (_buildHuff(W, W_LCOUNT, W_LSYM, W_LENS, hlit) != 0) { return -2; }
+    // An incomplete code is valid only as a single 1-bit code (puff, zlib).
+    let lc: int = _buildHuff(W, W_LCOUNT, W_LSYM, W_LENS, hlit);
+    if (lc < 0 || (lc > 0 && W[W_LCOUNT] + W[W_LCOUNT + 1] != hlit)) { return -2; }
     // Distance lengths follow the literal ones; shift them to the front.
     iter (k from 0 to hdist) { W[W_LENS + k] = W[W_LENS + hlit + k]; }
-    if (_buildHuff(W, W_DCOUNT, W_DSYM, W_LENS, hdist) != 0) { return -2; }
+    let dc: int = _buildHuff(W, W_DCOUNT, W_DSYM, W_LENS, hdist);
+    if (dc < 0 || (dc > 0 && W[W_DCOUNT] + W[W_DCOUNT + 1] != hdist)) { return -2; }
     return 0;
 }
 
@@ -409,16 +420,18 @@ fn _fixedDist(W: [int]): int {
 global _lastErr: int = 0;
 global _lastEnd: int = 0;     // input offset just past the stream the last decode read
 
-// One decode attempt, from src[start], into a buffer of exactly `cap` bytes.
-// nil on failure, with _lastErr set (-3 means the output buffer was too small).
-fn _inflateOnce(src: block, start: int, sLen: int, cap: int, S: [int]): block {
+// One decode, from src[start], into a buffer of `cap` bytes that grows by
+// copying, up to `most`. nil on failure, with S[S_LASTERR] set (-3: the output
+// needs more than `most`).
+fn _inflateOnce(src: block, start: int, sLen: int, cap: int, most: int, S: [int]): block {
     let C = _deflateConsts;
     if (C == nil) { return nil; }
-    let dst = Buffer.Create(cap, 1);
+    var dst = Buffer.Create(cap, 1);
     let W: [int] = Array.Create(W_SIZE, Type.Int);
     Array.Fill(S, 0);
     S[S_POS] = start;
 
+    var fixedReady = false;     // W holds the fixed codes: only a dynamic block overwrites them
     let done = false;
     while (!done) {
         let final = _bits(src, sLen, S, 1);
@@ -436,29 +449,59 @@ fn _inflateOnce(src: block, start: int, sLen: int, cap: int, S: [int]): block {
             p = p + 4;
             if (p + ln > sLen) { S[S_LASTERR] = -1; return nil; }
             let o = S[S_OUT];
-            if (o + ln > cap) { S[S_LASTERR] = -3; return nil; }
+            if (o + ln > most) { S[S_LASTERR] = -3; return nil; }
+            if (o + ln > len(dst)) { dst = _inflateGrow(dst, o, o + ln, most); }
             Buffer.Copy(src, p, dst, o, ln);
             S[S_OUT] = o + ln;
             S[S_POS] = p + ln;
         } else if (btype == 1 || btype == 2) {
             if (btype == 1) {
-                _fixedLens(W);
-                if (_buildHuff(W, W_LCOUNT, W_LSYM, W_LENS, 288) != 0) { S[S_LASTERR] = -2; return nil; }
-                _fixedDist(W);
-                if (_buildHuff(W, W_DCOUNT, W_DSYM, W_LENS, 30) != 0) { S[S_LASTERR] = -2; return nil; }
+                if (!fixedReady) {
+                    _fixedLens(W);
+                    if (_buildHuff(W, W_LCOUNT, W_LSYM, W_LENS, 288) != 0) { S[S_LASTERR] = -2; return nil; }
+                    _fixedDist(W);
+                    if (_buildHuff(W, W_DCOUNT, W_DSYM, W_LENS, 30) < 0) { S[S_LASTERR] = -2; return nil; } // 30 of 32 codes: incomplete by design
+                    _buildFast(W, W_LCOUNT, W_LSYM, W_LTAB);
+                    _buildFast(W, W_DCOUNT, W_DSYM, W_DTAB);
+                    fixedReady = true;
+                }
             } else {
+                fixedReady = false;
                 let rd = _readDynamic(src, sLen, S, W, C);
                 if (rd != 0) { S[S_LASTERR] = rd; return nil; }
+                _buildFast(W, W_LCOUNT, W_LSYM, W_LTAB);
+                _buildFast(W, W_DCOUNT, W_DSYM, W_DTAB);
             }
-            let rc = _inflateFast(src, sLen, dst, cap, S, W, C);
-            if (rc != 0) { S[S_LASTERR] = rc; return nil; }
+            // Short of `most`, the kernel stops while a longest match still fits, so a
+            // -3 there consumed nothing and the block goes on in a grown buffer.
+            var rc = 1;
+            while (rc != 0) {
+                let room = len(dst) < most;
+                S[S_STOP] = room ? len(dst) - 258 : len(dst);
+                rc = _inflateFast(src, sLen, dst, len(dst), S, W, C);
+                if (rc == -3 && room) { dst = _inflateGrow(dst, S[S_OUT], S[S_OUT] + 258, most); }
+                else if (rc != 0) { S[S_LASTERR] = rc; return nil; }
+            }
         } else {
             S[S_LASTERR] = -2; return nil;
         }
         if (final == 1) { done = true; }
     }
     S[S_END] = S[S_POS] - (S[S_CNT] >> 3);
+    if (S[S_OUT] == len(dst)) { return dst; }
     return Buffer.Slice(dst, 0, S[S_OUT]);
+}
+
+// dst's first `used` bytes in a buffer of at least `need` bytes: four times
+// dst's size, or `most` once that is over half of it - a step to just short of
+// `most` would hold two buffers of nearly that size for the last one.
+fn _inflateGrow(dst: block, used: int, need: int, most: int): block {
+    var cap = len(dst) * 4;
+    if (cap < need) { cap = need; }
+    if (cap > most / 2) { cap = most; }
+    let to = Buffer.Create(cap, 1);
+    Buffer.Copy(dst, 0, to, 0, used);
+    return to;
 }
 
 
@@ -484,28 +527,23 @@ fn _inflateFrom(src: block, start: int, expected, maxBytes): block {
     if (sLen <= start) return nil;
     let limit = _inflateLimit(maxBytes);
 
-    // A known size needs no growth; otherwise start at a modest multiple of
-    // the input and retry on overflow, since the ratio is unknowable up
-    // front and a wrong guess must not truncate the result.
+    // A known size is the whole buffer and the most it may hold. Otherwise the
+    // buffer starts at a multiple of the input and grows as the output needs;
+    // the start is at most 1 MiB, since a gzip member is only part of the input left.
     let exp = (expected == nil || expected <= 0) ? 0 : expected;
-    var cap = exp > 0 ? exp : ((sLen - start) * 4 + 1024);
+    var cap = exp > 0 ? exp : Math.Min((sLen - start) * 4 + 1024, 1048576);
     if (cap > limit) { cap = limit; }
 
     let S: [int] = Array.Create(S_SIZE, Type.Int);
-    while (true) {
-        let got = _inflateOnce(src, start, sLen, cap, S);
-        _lastErr = S[S_LASTERR];
-        _lastEnd = S[S_END];
-        if (got != nil) return got;
-        if (_lastErr != -3 || exp > 0 || cap >= limit) return nil;
-        cap = cap * 4;
-        if (cap > limit) { cap = limit; }
-    }
+    let got = _inflateOnce(src, start, sLen, cap, exp > 0 ? cap : limit, S);
+    _lastErr = S[S_LASTERR];
+    _lastEnd = S[S_END];
+    return got;
 }
 
 // The output cap for one decode: the caller's maxBytes, else INFLATE_MAX_OUT.
 fn _inflateLimit(maxBytes): int {
-    return (maxBytes == nil || maxBytes <= 0) ? INFLATE_MAX_OUT : maxBytes;
+    return (maxBytes == nil || maxBytes <= 0) ? INFLATE_MAX_OUT : Math.Min(maxBytes, INFLATE_MAX_LIMIT);
 }
 
 class Inflate {
@@ -531,6 +569,7 @@ class Inflate {
         let cmf = src[0];
         let flg = src[1];
         if ((cmf & 15) != 8) return nil;                       // not deflate
+        if ((cmf >> 4) > 7) return nil;                        // window over 32 KiB
         if (((cmf << 8) + flg) % 31 != 0) return nil;          // header check
         if ((flg & 32) != 0) return nil;                       // preset dictionary
         let out = _inflateFrom(src, 2, expected, maxBytes);
@@ -544,7 +583,7 @@ class Inflate {
 
     // gzip (RFC 1952) container. Several members one after another decode to
     // their contents concatenated; bytes after the last member that do not
-    // start another one are ignored. maxBytes caps the members together.
+    // start another one are ignored. maxBytes caps the members together, each counted as at least 4 KiB.
     fn static Gzip(input, expected?, maxBytes?): block {
         let src = _asBlock(input);
         if (src == nil || len(src) < 18) return nil;
@@ -552,6 +591,7 @@ class Inflate {
         let limit = _inflateLimit(maxBytes);
         var all = nil;
         var at = 0;
+        var used = 0;      // of the cap: the members' sizes, each at least GZIP_MEMBER_MIN
         while (at + 18 <= n && src[at] == 31 && src[at + 1] == 139) {
             if (src[at + 2] != 8) return nil;
             let flg = src[at + 3];
@@ -562,10 +602,14 @@ class Inflate {
             }
             if ((flg & 8) != 0)  { while (p < n && src[p] != 0) { p++; } p++; }
             if ((flg & 16) != 0) { while (p < n && src[p] != 0) { p++; } p++; }
-            if ((flg & 2) != 0)  { p = p + 2; }                     // FHCRC
+            if ((flg & 2) != 0) {                                   // FHCRC: the header's CRC-32, low 16 bits
+                if (p + 2 > n) return nil;
+                if ((Hash.Crc32(Buffer.Slice(src, at, p - at)) & 0xFFFF) != (src[p] | (src[p+1] << 8))) { _lastErr = -2; return nil; }
+                p = p + 2;
+            }
             if (p >= n - 8) return nil;
             // Each member may only use what the ones before it left of the cap.
-            let left = (all == nil) ? limit : limit - len(all);
+            let left = limit - used;
             if (left <= 0) { _lastErr = -3; return nil; }
             let out = _inflateFrom(src, p, expected, left);
             if (out == nil) return nil;
@@ -573,9 +617,13 @@ class Inflate {
             if (q + 8 > n) { _lastErr = -1; return nil; }
             let want = src[q] | (src[q+1] << 8) | (src[q+2] << 16) | (src[q+3] << 24);
             if ((u32)Hash.Crc32(out) != (u32)want) { _lastErr = -2; return nil; }
+            let size = src[q+4] | (src[q+5] << 8) | (src[q+6] << 16) | (src[q+7] << 24);
+            if ((u32)len(out) != (u32)size) { _lastErr = -2; return nil; }   // ISIZE: the length mod 2^32
             if (all == nil) { all = out; } else { Buffer.Append(all, out); }
+            used = used + Math.Max(len(out), GZIP_MEMBER_MIN);
             at = q + 8;
         }
+        if (at + 2 <= n && src[at] == 31 && src[at + 1] == 139) { _lastErr = -1; return nil; }   // a member cut short
         if (all == nil) return nil;
         return all;
     }

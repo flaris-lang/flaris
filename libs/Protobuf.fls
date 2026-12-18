@@ -291,6 +291,12 @@
 // `[packed = false]` changes behaviour. proto2 - `required`, groups,
 // extensions - and proto editions are reported as errors rather than mis-read.
 //
+// Limits: a dotted name has at most 32 parts and messages nest at most 32 deep.
+// An import is a path under an include root, as protoc has it: no "." or ".."
+// part, no leading "/", "\" or ":". A .proto file is code, so load the ones you
+// trust: parsing holds about 110 bytes per source byte (a 4 MB file peaks near
+// 600 MB), and long names still cost type lookup time.
+//
 // A `service` lands in the same map as the messages, as data rather than a
 // class - it declares calls, it is not one:
 //
@@ -331,6 +337,13 @@
 // Limits: nesting is capped at Pb.MAX_DEPTH (16) levels - a level costs up to
 // three of the 64 call frames a fiber has by default - and a field number must
 // be in 1..536870911; both raise rather than recurse or emit a malformed tag.
+// A message has at most 254 fields. Decode raises (code 2) on a string field
+// that is not valid UTF-8, as protobuf's own decoders do.
+// Each decoded element of a repeated message field is an instance, and each
+// unknown field a block: the VM holds about 4 million live values at its default
+// --slabs, so a 3 MB message of 1.5 million empty submessages raises OutOfMemory
+// (a packed scalar field stays one array). Cap message size for untrusted peers
+// (ReadDelimited's maxBytes), or run with a larger --slabs.
 // =============================================================================
 
 
@@ -729,23 +742,32 @@ class ProtoParser
         else { Accept("+"); }
         let t = Next();
         if (t.type != "number") { Fail("expected a number but found '" + str(t.val) + "'"); }
-        let v:int = int(t.val);
+        if (type(t.val) != Type.Int) { Fail("expected a whole number in the 64-bit range"); }
+        let v:int = t.val;
         return neg ? (0 - v) : v;
     }
 
-    // A dotted type reference: `.pkg.Msg`, `Msg`, `Outer.Inner`.
+    // A dotted type reference: `.pkg.Msg`, `Msg`, `Outer.Inner`. At most 32
+    // parts: resolving a field's type walks every part of its scope.
     fn TypeRef():string {
-        let name:string = "";
-        if (Accept(".")) { name = "."; }
-        name = name + Word();
+        let lead:string = Accept(".") ? "." : "";
+        let parts = [Word()];
         while (Is(".")) {
             // A '.' only continues the reference when a name follows it.
             let after = Peek(1);
             if (after == nil || after.type != "word") { break; }
             _pos++;
-            name = name + "." + Word();
+            if (len(parts) == 32) { Fail("a dotted name has more than 32 parts"); }
+            Array.Append(parts, Word());
         }
-        return name;
+        return lead + String.Join(parts, ".");
+    }
+
+    // name(.name)*, joined once: adding one part at a time is quadratic in a long name.
+    fn _Dotted():string {
+        let parts = [Word()];
+        while (Accept(".")) { Array.Append(parts, Word()); }
+        return String.Join(parts, ".");
     }
 
     // A label word only counts as a label when a type name follows it; proto
@@ -796,7 +818,7 @@ class ProtoParser
                 continue;
             }
             if (Accept("option"))  { _SkipOption(); continue; }
-            if (Accept("message")) { Array.Append(schema.messages, _Message(schema.package)); continue; }
+            if (Accept("message")) { Array.Append(schema.messages, _Message(schema.package, 1)); continue; }
             if (Accept("enum"))    { Array.Append(schema.enums,    _Enum(schema.package));    continue; }
             if (Accept("service")) { Array.Append(schema.services, _Service(schema.package)); continue; }
             if (Is("extend")) { Fail("proto2 extensions are not supported"); }
@@ -812,7 +834,9 @@ class ProtoParser
         return schema;
     }
 
-    fn _Message(prefix:string) {
+    fn _Message(prefix:string, depth:int) {
+        // Parsing and class building recurse per level; past 32 the frames run out.
+        if (depth > 32) { Fail("messages nested deeper than 32"); }
         let name:string = Word();
         let fq:string   = (prefix == "") ? name : (prefix + "." + name);
         Expect("{");
@@ -831,7 +855,7 @@ class ProtoParser
         while (!Accept("}")) {
             if (AtEnd()) { Fail("unterminated message '" + name + "'"); }
             if (Accept(";")) { continue; }
-            if (Accept("message"))  { Array.Append(m.nested, _Message(fq)); continue; }
+            if (Accept("message"))  { Array.Append(m.nested, _Message(fq, depth + 1)); continue; }
             if (Accept("enum"))     { Array.Append(m.enums,  _Enum(fq));    continue; }
             if (Accept("option"))   { _SkipOption(); continue; }
             if (Accept("reserved")) { _Reserved(m.reservedNums, m.reservedNames); continue; }
@@ -960,6 +984,7 @@ class ProtoParser
             let vname:string = Word();
             Expect("=");
             let vnum:int = Int();
+            if (vnum < -2147483648 || vnum > 2147483647) { Fail("enum value " + str(vnum) + " is outside int32"); }
             _FieldOptions();
             Expect(";");
             Array.Append(e.values, { name: vname, num: vnum });
@@ -1074,8 +1099,7 @@ class ProtoParser
                 while (Accept(".")) { Word(); }
                 key = "";
             } else {
-                key = Word();
-                while (Accept(".")) { key = key + "." + Word(); }
+                key = _Dotted();
             }
             Expect("=");
             let v = _OptionValue();
@@ -1099,9 +1123,15 @@ class ProtoParser
         let t = Peek(0);
         if (t == nil) { Fail("expected an option value"); }
         if (t.type == "string") { return Str(); }
-        if (t.type == "number" || t.val == "-" || t.val == "+") { return Int(); }
-        let w:string = Word();
-        while (Accept(".")) { w = w + "." + Word(); }
+        if (t.type == "number" || t.val == "-" || t.val == "+") {
+            // Int or float, nil past int64 (a uint64 bound): option values are parsed, and only packed is used.
+            let neg:bool = Accept("-");
+            if (!neg) { Accept("+"); }
+            let n = Next();
+            if (n.type != "number") { Fail("expected a number"); }
+            return (neg && n.val != nil) ? (0 - n.val) : n.val;
+        }
+        let w:string = _Dotted();
         if (w == "true")  { return true; }
         if (w == "false") { return false; }
         return w;
@@ -1364,6 +1394,7 @@ class Pb
                 // legal fallbacks, so neither is required.
                 jsonName:   spec.jsonName ?? Pb._JsonCamel(fname),
                 enumValues: spec.enumValues,
+                enumNames:  Pb._EnumNames(spec.enumValues),
             };
             Array.Append(fields, e);
             byNum.Set(num, e);
@@ -1856,6 +1887,12 @@ class Pb
         return pos + n;
     }
 
+    // A decoded string field: proto3 requires UTF-8, and protobuf's own decoders reject the rest.
+    fn static _Utf8(s:string):string {
+        if (!String.IsUtf8(s)) { throw(2, "Protobuf: a string field is not valid UTF-8"); }
+        return s;
+    }
+
     // One scalar payload of value code `code` (1..13) at `pos`: value into box[0].
     fn static _ReadAt(buf:block, pos:int, end:int, code:int, box:array):int {
         if (code <= 6 || code >= 12) {
@@ -1869,7 +1906,7 @@ class Pb
                 }
                 if (code == 13)    { box[0] = Buffer.Slice(buf, pos, raw); }
                 else if (raw == 0) { box[0] = ""; }
-                else               { box[0] = Buffer.ToString(buf, pos, raw); }
+                else               { box[0] = Pb._Utf8(Buffer.ToString(buf, pos, raw)); }
                 return pos + raw;
             }
             if (code == 1)      { box[0] = raw; }
@@ -1987,7 +2024,7 @@ class Pb
                 else { pos = Pb._VarintSlow(buf, pos, end, box); sl = box[0]; }
                 if (sl < 0 || sl > end - pos) { throw(2, "Protobuf: truncated string"); }
                 v = "";
-                if (sl > 0) { v = Buffer.ToString(buf, pos, sl); }
+                if (sl > 0) { v = Pb._Utf8(Buffer.ToString(buf, pos, sl)); }
                 pos += sl;
             } else if (code == 14) {
                 // Repeated occurrences of a singular message field merge, per spec.
@@ -2213,6 +2250,13 @@ class Pb
     // A copy on the include path wins over the built-in one, so a project that
     // vendors its own google/protobuf tree keeps using it.
     fn static _FindProto(rel:string, includes:array, fromPath:string) {
+        // protoc's rule: a path under an include root. A "." or ".." part also gave one
+        // file endless spellings, so imports never met in `seen`.
+        let segs:string = "/" + rel + "/";
+        if (String.StartsWith(rel, "/") || String.Contains(rel, "\\") || String.Contains(rel, ":")
+            || String.Contains(segs, "//") || String.Contains(segs, "/./") || String.Contains(segs, "/../")) {
+            throw(1, fromPath + ": import path '" + rel + "' must be relative, without '.', '..', '//', '\\' or ':'");
+        }
         let i:int = 0;
         while (i < len(includes)) {
             let cand:string = Path.Combine(includes[i], rel);
@@ -2651,6 +2695,14 @@ class Pb
         Array.Append(order, t);
     }
 
+    // An enum's number -> name, the first name for an alias, so ToJson does not scan per value.
+    fn static _EnumNames(vals) {
+        if (vals == nil) { return nil; }
+        let names = Collections.HashMap();
+        foreach (num, name in vals) { if (names.Get(num) == nil) { names.Set(num, name); } }
+        return names;
+    }
+
     // proto's relative scoping: innermost enclosing scope outwards. A leading
     // '.' means the reference is already fully qualified.
     fn static _ResolveType(types, ref:string, scope:string) {
@@ -2685,6 +2737,9 @@ class Pb
     fn static _FieldDefaults(t, types) {
         let fields = {};
         let fs:array = t.node.fields;
+        if (len(fs) > 254) { // a class holds 255 fields, and _unknown is one of them
+            throw(1, "Protobuf: '" + t.fqName + "' has " + str(len(fs)) + " fields; at most 254 are supported");
+        }
         let i:int = 0;
         while (i < len(fs)) {
             let f = fs[i];
@@ -2701,6 +2756,9 @@ class Pb
         }
         // Retain fields this schema does not describe, so a partial view of a
         // message still re-encodes losslessly.
+        if (Object.HasKey(fields, "_unknown")) {
+            throw(1, "Protobuf: '" + t.fqName + "' has a field named _unknown, the name its class keeps undeclared fields in");
+        }
         fields["_unknown"] = nil;
         return fields;
     }
@@ -2772,38 +2830,8 @@ class Pb
         if (!String.StartsWith(n, "google.protobuf.")) { return nil; }
         let t:string = String.Substr(n, 16, len(n) - 16);
 
-        if (t == "Timestamp" || t == "Duration") {
-            let msg = Pb._NewMessage(cls);
-            let parts = (t == "Timestamp") ? Pb._ParseTimestamp(Convert.ToString(jv))
-                                           : Pb._ParseDuration(Convert.ToString(jv));
-            Class.SetField(msg, "seconds", parts.seconds);
-            Class.SetField(msg, "nanos",   parts.nanos);
-            return msg;
-        }
-        if (t == "Empty") { return Pb._NewMessage(cls); }
-        if (t == "FieldMask") {
-            let msg = Pb._NewMessage(cls);
-            let raw:string = Convert.ToString(jv);
-            let paths:array = [];
-            if (raw != "") {
-                let segs:array = String.Split(raw, ",");
-                var i:int = 0;
-                while (i < len(segs)) {
-                    // JSON carries camelCase paths; the message stores proto ones.
-                    let dotted:array = String.Split(segs[i], ".");
-                    var outSeg:array = [];
-                    var j:int = 0;
-                    while (j < len(dotted)) {
-                        Array.Append(outSeg, Pb._JsonSnake(dotted[j]));
-                        j++;
-                    }
-                    Array.Append(paths, String.Join(outSeg, "."));
-                    i++;
-                }
-            }
-            Class.SetField(msg, "paths", paths);
-            return msg;
-        }
+        // The ones that nest stay in this frame, which every level of them holds; the rest have their own.
+        if (t != "Struct" && t != "ListValue" && t != "Value" && t != "Any") { return Pb._JsonReadFlat(jv, cls, prep, t, o, depth); }
         // Struct, Value and ListValue refer to each other. Resolve those through
         // this message's own descriptor, never through the global name table:
         // two loaded schemas each define a google.protobuf.Value, and the table
@@ -2831,7 +2859,7 @@ class Pb
         if (t == "Value") {
             let msg = Pb._NewMessage(cls);
             if (jv == nil)                     { Class.SetField(msg, "null_value", 0); }
-            else if (jv == true || jv == false) { Class.SetField(msg, "bool_value", jv); }
+            else if (Type.IsBool(jv))           { Class.SetField(msg, "bool_value", jv); }
             else if (Type.Is(jv, Type.String))  { Class.SetField(msg, "string_value", jv); }
             else if (Type.Is(jv, Type.Array)) {
                 Class.SetField(msg, "list_value",
@@ -2870,6 +2898,46 @@ class Pb
             let msg = Pb._NewMessage(cls);
             Class.SetField(msg, "type_url", url);
             Class.SetField(msg, "value", Pb.Encode(inner));
+            return msg;
+        }
+        return nil;
+    }
+
+    // The well-known types that do not nest: Timestamp, Duration, Empty, FieldMask and the wrappers.
+    fn static _JsonReadFlat(jv, cls, prep, t:string, o, depth:int) {
+        if ((t == "Timestamp" || t == "Duration" || t == "FieldMask") && !Type.IsString(jv)) {
+            throw(1, "Pb.FromJson: a " + t + " is a JSON string");
+        }
+        if (t == "Timestamp" || t == "Duration") {
+            let msg = Pb._NewMessage(cls);
+            let parts = (t == "Timestamp") ? Pb._ParseTimestamp(Convert.ToString(jv))
+                                           : Pb._ParseDuration(Convert.ToString(jv));
+            Class.SetField(msg, "seconds", parts.seconds);
+            Class.SetField(msg, "nanos",   parts.nanos);
+            return msg;
+        }
+        if (t == "Empty") { return Pb._NewMessage(cls); }
+        if (t == "FieldMask") {
+            let msg = Pb._NewMessage(cls);
+            let raw:string = Convert.ToString(jv);
+            let paths:array = [];
+            if (raw != "") {
+                let segs:array = String.Split(raw, ",");
+                var i:int = 0;
+                while (i < len(segs)) {
+                    // JSON carries camelCase paths; the message stores proto ones.
+                    let dotted:array = String.Split(segs[i], ".");
+                    var outSeg:array = [];
+                    var j:int = 0;
+                    while (j < len(dotted)) {
+                        Array.Append(outSeg, Pb._JsonSnake(dotted[j]));
+                        j++;
+                    }
+                    Array.Append(paths, String.Join(outSeg, "."));
+                    i++;
+                }
+            }
+            Class.SetField(msg, "paths", paths);
             return msg;
         }
         if (t == "DoubleValue" || t == "FloatValue" || t == "Int64Value"
@@ -3026,7 +3094,7 @@ class Pb
         // Each kind takes its own JSON type: "yes" is not a bool, 5 not a
         // string, 1.7 not an integer.
         if (kind == Pb.BOOL) {
-            if (jv != true && jv != false) { Pb._JsonBad(e, "true or false"); }
+            if (!Type.IsBool(jv)) { Pb._JsonBad(e, "true or false"); }
             return jv;
         }
         if (kind == Pb.STRING) {
@@ -3352,13 +3420,12 @@ class Pb
 
         if (kind == Pb.ENUM) {
             let n:int = int(v ?? 0);
-            if (!o.useEnumNumbers && e.enumValues != nil) {
+            if (!o.useEnumNumbers && e.enumNames != nil) {
                 // The name, when the descriptor knows it. A number with no name
                 // stays a number - that is what the specification says to do
                 // with a value the schema does not list.
-                foreach (num, name in e.enumValues) {
-                    if (num == n) { Array.Append(out, Json.Stringify(name)); return; }
-                }
+                let name = e.enumNames.Get(n);
+                if (name != nil) { Array.Append(out, Json.Stringify(name)); return; }
             }
             Array.Append(out, Convert.ToString(n));
             return;

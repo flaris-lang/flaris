@@ -1,0 +1,88 @@
+// fibers.fls - Sync and Promise: 20k values through a buffered Channel and 4k through an unbuffered one (producer
+// fibers, the main fiber receiving), 4 fibers taking a Mutex 2k times each, 1k Promise.Run workers joined with
+// Promise.All, and 2k Then chains on resolved promises.
+import { Mutex, Channel } from library("Sync", "1.0");
+import { Promise } from library("Promise", "1.0");
+
+const REPS = 5;
+
+fn channels(): int {
+    let ch = new Channel(64);
+    Fiber.Run(fn() {
+        iter(i from 0 to 19999) { ch.Send(i); }
+        ch.Close();
+    });
+    let h: int = 0;
+    var v = ch.Recv();
+    while (v != nil) {
+        h = (h * 31 + v) & 0xffffff;
+        v = ch.Recv();
+    }
+    let ping = new Channel();
+    let pong = new Channel();
+    Fiber.Run(fn() {
+        var x = ping.Recv();
+        while (x != nil) {
+            pong.Send(x + 1);
+            x = ping.Recv();
+        }
+    });
+    iter(i from 0 to 3999) {
+        ping.Send(i);
+        h = (h * 31 + pong.Recv()) & 0xffffff;
+    }
+    ping.Close();
+    return h;
+}
+
+fn locks(): int {
+    let m = new Mutex();
+    let done = new Channel(4);
+    let total = { n: 0 };
+    iter(f from 0 to 3) {
+        Fiber.Run(fn() {
+            iter(i from 0 to 1999) {
+                m.Lock();
+                total.n = total.n + 1;
+                if (i % 16 == 0) { Fiber.Sleep(0); }
+                m.Unlock();
+            }
+            done.Send(1);
+        });
+    }
+    iter(f from 0 to 3) { done.Recv(); }
+    return total.n;
+}
+
+fn promises(): int {
+    let ps = [];
+    iter(i from 0 to 999) {
+        ps.Append(Promise.Run(fn() {
+            let id = Promise.ReceiveId();
+            Promise.Notify(id, i * 3);
+        }));
+    }
+    let h: int = 0;
+    foreach (v in Promise.All(ps)) { h = (h * 31 + v) & 0xffffff; }
+    iter(i from 0 to 1999) {
+        let p = Promise.Resolved(i).Then(fn(v) { return v * 2; }).Then(fn(v) { return v + 1; });
+        h = (h * 31 + p.Await()) & 0xffffff;
+    }
+    return h;
+}
+
+fn work(): int {
+    return (channels() + locks() * 7 + promises() * 13) & 0xffffff;
+}
+
+fn Main() {
+    let check: int = work();                         // warm-up: the JIT compiles the hot functions here
+    let best: float = 1.0e18;
+    iter(r from 0 to REPS) {
+        let t0 = Time.Ticks();
+        if (work() != check) { Console.WriteLine("fibers: result changed between runs"); return 1; }
+        best = Math.MinF(best, float(Time.TicksToUs(Time.Ticks() - t0)));
+    }
+    Console.WriteLine("fibers " + String.Format("{0:F2}", best / 1000.0) + " " + str(check));
+    return 0;
+}

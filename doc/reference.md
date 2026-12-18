@@ -53,7 +53,7 @@ The Flaris VM binary is `flarisvm`.
 | `flarisvm --help` | Print the usage summary |
 | `flarisvm --compile <input.fls> <output.flx> --bundle [options]` | Compile and bundle every module the program imports (transitively) into a self-contained `.flx` |
 | `flarisvm --compile <input.fls> <output.flx> --bundle='<file1.flx>;...' [options]` | Compile and bundle the named modules into a self-contained `.flx` |
-| `flarisvm --embed <input.fls\|.flx> <output> [options]` | Build a self-contained native executable (program + runtime in one file). See *Self-contained executables* |
+| `flarisvm --embed <input.fls\|.flx> <output> --runtime <file> [options]` | Build a self-contained native executable (program + runtime in one file). See *Self-contained executables* |
 
 ### Formatting
 
@@ -88,7 +88,7 @@ them. Editor setup is in the guide, chapter 11; the source is `tools/flarisls.fl
 |------|--------|
 | `--unsafe` | Enable unsafe code and FFI (raw memory, plain-http imports, FFI) |
 | `--allow-ffi` | Enable `Ffi.*` only, leaving the rest of `--unsafe` refused |
-| `--mem` | Memory report at shutdown: peak RSS, slab footprint, peak/total object counts, heap bytes, block regions, and leak count. Exits non-zero if leaks are detected. |
+| `--mem` | Memory report at shutdown: peak RSS, slab footprint, peak/total object counts, heap bytes, block regions, and leak count. Exits non-zero if leaks are detected. The report is not held to `--max-alloc`: it prints in full when the leaks fill the heap to it. |
 | `--stats` | Print VM statistics after execution (implies `--time`) |
 | `--prof[=hz]` | Sample the running script `hz` times a second (1-10000, default 1000) from a CPU timer and print a per-function table at exit. A sample is charged to the script function running, builtin time included, and to every caller on its stack (`self` / `total`); objects allocated are charged the same way. Lines with `-g`; a per-fiber table when several fibers ran. `flarisvm` only; Windows caps the rate at 1000 |
 | `--time` | Print timing report |
@@ -107,12 +107,12 @@ convention) forces plain output.
 | Code | Meaning |
 | ---- | ------- |
 | 0 | Success |
-| `fn Main` return | A numeric return value from `Main` becomes the process exit code |
+| `fn Main` return | A numeric return value from `Main` becomes the process exit code, whatever its value: only its low byte is kept, on every platform, so `return -1` exits 255 |
 | exception code | An uncaught exception exits with the exception's numeric code - except that a code whose low byte is 0 (`Exception.NullPtr`, or a custom 256) exits with 6 (`RuntimeError`), so an uncaught exception never reports success |
 | 1 | Reserved (a tokenizer error exits with 2) |
 | 2 | Compile error: tokenizer, parser or analyzer, on the CLI or in a compiled unit |
 | 3 | Assert failure (`Assert`/`AssertEq` or an internal invariant) |
-| 4 | File error: missing or unreadable source or bytecode, or a `.flx` refused by validation, signature or trust checks |
+| 4 | File error: missing or unreadable source or bytecode, a `.flx` refused by validation, signature or trust checks, or a program without `fn Main` ("No entry-function declared or defined") |
 | 5 | Debugger quit (`q`) |
 | 6 | Reserved (an analyzer error exits with 2) |
 | 7 | Pin mismatch: an imported module's whole-file SHA-256 differs from the pin given to `library(..., hash)` or `VM.Import` |
@@ -334,22 +334,26 @@ your program and the runtime - one file to distribute, nothing to install on the
 target machine (comparable to Go's static binaries).
 
 ```sh
-# From source, in one step
-flarisvm --embed app.fls myapp
+# From source, in one step, on the runtime the installer put next to flarisvm
+flarisvm --embed app.fls myapp --runtime ~/.flaris/bin/flaris
 ./myapp arg1 arg2            # runs standalone - no flaris on PATH, no --libs
 
 # Statically link every library the program imports into the same binary
-flarisvm --embed app.fls myapp --bundle
+flarisvm --embed app.fls myapp --runtime ~/.flaris/bin/flaris --bundle
 
 # ...or name the exact files to link
-flarisvm --embed app.fls myapp --bundle='./mylib.flx'
+flarisvm --embed app.fls myapp --runtime ~/.flaris/bin/flaris --bundle='./mylib.flx'
 
 # Embed precompiled bytecode directly (embedded as-is; --bundle is refused here)
-flarisvm --embed app.flx myapp
+flarisvm --embed app.flx myapp --runtime ~/.flaris/bin/flaris
+
+# Build for another platform: embed into that platform's runtime
+curl -fsSLo flaris-linux-arm64 https://www.flaris-lang.org/bin/linux_arm64/flaris
+flarisvm --embed app.fls myapp-linux-arm64 --runtime flaris-linux-arm64 --bundle
 ```
 
 **How it works.** The full `flarisvm` compiles the input (or reads the `.flx`
-directly), then appends the bytecode to the compiler-free `flaris` runtime,
+directly), then appends the bytecode to a copy of the runtime `--runtime` names,
 followed by a 32-byte settings block and a fixed 24-byte trailer recording the
 payload's offset and length. On startup any Flaris binary reads that trailer out
 of its own image; if a payload is present it applies the recorded settings, runs
@@ -374,9 +378,16 @@ OS loader ignores it and a plain file copy still works.
   clamping. Settings live in the binary, not the bytecode: `--compile` never
   records them, and the `.flx` payload stays byte-identical whatever settings
   you choose.
-- **Requires the `flaris` runtime stub.** It is resolved next to `flarisvm` first,
-  then on `PATH` (the official installer places both). Only the full `flarisvm`
-  can build embeds; `flaris` itself has no compiler and no `--embed`.
+- **`--runtime <file>` is required** and names the executable to build on: the
+  compiler-free `flaris` the installer places next to `flarisvm`, the `flaris`
+  of another platform (`https://www.flaris-lang.org/bin/<platform>/flaris`, with
+  `<platform>` one of `macos_arm64`, `linux_x86_64`, `linux_arm64`, or
+  `windows/flaris.exe`), a `flaris-slim` built with `make slim` (no JIT, about a
+  quarter smaller), or `flarisvm` itself when the program needs `Eval`. Take it
+  from the same release as the `flarisvm` that builds the binary: a runtime that
+  does not support the bytecode's version refuses it when the binary starts.
+  Only the full `flarisvm` can build embeds; `flaris` itself has no compiler
+  and no `--embed`.
 - The embedded runtime has no compiler and no `eval` - a bundled binary ships
   exactly the bytecode you built.
 - Combine with `--bundle` so the shipped binary needs no `~/.flaris/libs` and no
@@ -433,7 +444,7 @@ flarisvm --compile app.fls app.flx --bundle='./data.flx' --min-version=2.0.0
 flarisvm --disasm app.flx
 
 # Build a single self-contained executable (program + runtime), libs bundled in
-flarisvm --embed app.fls app --bundle
+flarisvm --embed app.fls app --runtime ~/.flaris/bin/flaris --bundle
 ./app
 
 # Read source from stdin, compile and run
@@ -714,6 +725,8 @@ Strings store raw UTF-8 bytes. Characters may occupy 1–4 bytes. The language d
 
 - **Byte index** - position in the raw byte buffer. Used by `foreach`, `String.Utf8CpAt`, `String.Utf8CpNext`. Range `0..string.byteLength`.
 - **Code-point index** - the Nth Unicode scalar value. Used by `String.Utf8GetCharAt`, `String.Utf8Substr`, `String.Utf8ByteIndexOf`. Range `0..String.Utf8Length(s)`.
+
+Every `String.Utf8*` index function decodes by one rule, read from the start of the string: a valid UTF-8 sequence is one code point; any other byte - a stray continuation byte, the lead of a truncated or overlong sequence, an encoded surrogate - is one code point of its own, U+FFFD, one byte wide. `Utf8Length` is therefore exactly the number of steps a `Utf8CpNext` walk from 0 takes, and code point *k* (`Utf8GetCharAt`, `Utf8ByteIndexOf`, `Utf8Substr`) is the *k*-th step of that walk. A byte position inside a valid sequence (`Utf8CpAt`, `Utf8CpNext`) moves on to the code point after it. The transforms (`Utf8ToLower`, `Utf8ToUpper`, `ToAscii`) return `nil` on invalid UTF-8 instead.
 
 Use `String.*` UTF-8 helpers for correct Unicode handling. Standard string indexing (`s[i]`) returns bytes, not characters.
 
@@ -1194,6 +1207,11 @@ A subclass reaches its base class through `super`:
 - `super.method(args)` calls the base class's version of a method statically
   ("invokespecial"), letting an overriding method reach the one it overrides.
 
+`new Name(...)` always names a class: inside a method that is itself called
+`Name`, `new Name()` still constructs the class `Name`, and is error 1003 when
+no such class is in scope. A class has at most 8 base classes
+([R6](#r6--vm-limits)).
+
 A subclass may redeclare an inherited field, for another default, but a typed
 inherited field keeps its type: `class B : A { let s: int = 1; }` over
 `let s: string` in `A` is error 1000 (and a runtime error when `A` comes from
@@ -1530,12 +1548,12 @@ Exposed as **static members of the `Exception` class** (`Exception.RuntimeError`
 | `Exception.InvalidState` | `7` | VM or object in invalid state |
 | `Exception.OutOfMemory` | `8` | Memory allocation failed |
 | `Exception.InvalidMemoryAccess` | `9` | Invalid memory access |
-| `Exception.SizeLimit` | `10` | Container or allocation size limit exceeded |
+| `Exception.SizeLimit` | `10` | Container or allocation size limit exceeded, or a class past 255 fields |
 | `Exception.GuardCheck` | `11` | `guard()` failed - value was nil |
 | `Exception.StackError` | `12` | Stack overflow / underflow / corruption |
 | *(reserved)* | `13` | Intentionally unused |
 | `Exception.UnsafeOperation` | `14` | Unsafe operation blocked (requires `--unsafe`, or `--allow-ffi` for `Ffi.*`) |
-| `Exception.NestingError` | `15` | Excessive recursion or nesting depth |
+| `Exception.NestingError` | `15` | Excessive recursion or nesting depth: more than 24 open `try` blocks, a class chain past 8 base classes |
 | `Exception.IllegalInstruction` | `16` | Invalid bytecode instruction |
 | `Exception.ExecOutOfMemory` | `17` | Out of memory during execution |
 | `Exception.OutOfFibers` | `18` | Fiber limit reached |
@@ -1555,7 +1573,7 @@ Exposed as **static members of the `Exception` class** (`Exception.RuntimeError`
 
 - Exceptions 16, 20 indicate corrupted or hostile bytecode - treated as hard failures.
 - `OutOfMemory` (8) and `ExecOutOfMemory` (17) are separate to enable more precise diagnostics.
-- `OutOfMemory` (8) is catchable when an allocation would pass the heap ceiling (`--max-alloc`), and when the object pool reaches its ceiling (`--slabs`): the exception is always built, at the pool's ceiling in one more slab kept for it. When the `catch` runs, the pool is still at its ceiling, so a handler frees memory before it creates anything: unless unwinding the `try` freed objects, the first object it creates - building a message to log is enough, while printing a fixed string creates none - raises `OutOfMemory` again, outside that `try`. Setting the variable that holds what the `try` built to `nil` frees it; assigning `[]` creates the new array before the old one goes. The variables the `try` declared, and those of the functions it called, are freed before the `catch` runs. A fiber that catches it and keeps allocating until that slab is full as well is stopped with it the way `Interrupted` stops one: every enclosing `finally` runs, no `catch` is offered it, and with nothing awaiting the fiber the run ends with code 8. So is a single built-in call that creates more than that slab holds (about 4,000 objects) after the pool reached its ceiling, such as `Regex.MatchAll` over input with millions of matches: a built-in finishes before its exception can reach a `catch`.
+- `OutOfMemory` (8) is catchable when an allocation would pass the heap ceiling (`--max-alloc`), and when the object pool reaches its ceiling (`--slabs`): the exception is always built, at the pool's ceiling in one more slab kept for it. When the `catch` runs, the pool is still at its ceiling, so a handler frees memory before it creates anything: unless unwinding the `try` freed objects, the first object it creates - building a message to log is enough, while printing a fixed string creates none - raises `OutOfMemory` again, outside that `try`. Setting the variable that holds what the `try` built to `nil` frees it; assigning `[]` creates the new array before the old one goes. The variables the `try` declared, and those of the functions it called, are freed before the `catch` runs. A fiber that catches it and keeps allocating until that slab is full as well is stopped with it the way `Interrupted` stops one: every enclosing `finally` runs, no `catch` is offered it, and with nothing awaiting the fiber the run ends with code 8. A single built-in call that reaches the ceiling, such as `Regex.MatchAll` over input with millions of matches, finishes what it builds before its exception reaches a `catch`, so that call can pass the ceiling by that much, as at `--max-alloc`; the slabs it took past the ceiling go back to the OS at the next loop iteration or function call after the `catch`, at the latest when the fiber ends, so the next such call meets the ceiling again.
 - When an exception fires, the current fiber unwinds to the nearest enclosing error boundary (`try`/`catch`). If a boundary catches it, the fiber resumes there, other fibers continue, and the VM stays alive. If the exception escapes the top of the fiber with no handler, the VM prints the trace and exits the whole process with the exception's code (see R9).
 
 ---
@@ -1697,7 +1715,10 @@ Operators listed from **highest** (evaluated first) to **lowest** (evaluated las
   `Fiber.Run`, `Fiber.Park`, `Event.WaitOne` and `Event.WaitFor` raise
   `RuntimeError`, an `*Async` call runs detached, and `Fiber.Sleep` and a
   synchronous read or write wait in place, pausing every fiber until they finish.
-- `≈` (approximate equality) uses `APPROX_REL_EPS = 1e-2` and `APPROX_ABS_EPS = 1e-9`.
+- `a ≈ b` (approximate equality) on two numbers is `true` when `|a - b| <= 1e-9 + 1e-2 * max(|a|, |b|)`:
+  within 1 % of the larger value, or `1e-9` near zero. `NaN` is never approximately equal to anything;
+  an infinity only to an infinity of the same sign. Two strings are approximately equal when they are
+  equal ignoring ASCII case. Any other operand gives `false`.
 
 ---
 
@@ -1732,7 +1753,7 @@ reached is dropped with a warning, since there is no fiber to raise on.
 | Limit | Default | Maximum | Description |
 | ------- | ------- | ------- | ------------- |
 | Call frames | 128 | 1,024 | Call stack depth; override with `--frames=` |
-| Nested try/catch handlers | 24 | 24 | Maximum nested try/catch handlers |
+| Nested try/catch handlers | 24 | 24 | `try` blocks (and `capture` expressions) open at once on a fiber, across calls. A function whose `try` blocks nest deeper than 24 is a compile error; one more opened at run time - through calls, recursion for instance - raises `Exception.NestingError` |
 | Evaluation stack | 1,024 | 65,535 | VM evaluation stack size per fiber, every call's parameters and locals included; override with `--stack=` |
 
 ### Locals and Arguments
@@ -1795,7 +1816,8 @@ reached is dropped with a warning, since there is no fiber to raise on.
 
 | Limit | Value | Description |
 | --- | --- | --- |
-| Inheritance chain depth | 8 | Maximum class inheritance depth |
+| Inheritance chain depth | 8 | Base classes one class may have, `Exception` counting as one (`class E : Exception {}` has one). A deeper chain is a compile error; one that only grows past 8 through an imported class raises `Exception.NestingError` when the program or module defining it loads |
+| Fields per class | 255 | Fields of one class, inherited ones included; a redeclared inherited field counts once. More is a compile error; past 255 only through an imported base class, every `new` of the class raises `Exception.SizeLimit` |
 | CLI arguments | 128 | Maximum CLI arguments passed to the VM |
 
 #### Special Methods
@@ -1814,8 +1836,10 @@ reached is dropped with a warning, since there is no fiber to raise on.
 
 ### Platform Portability
 
-Flaris targets 64-bit platforms only (x86-64 and ARM64 on Linux, macOS, and
-Windows).
+The released binaries are 64-bit: Linux on x86-64 and ARM64, macOS on ARM64,
+and Windows on x86-64. The VM also builds from source for 32-bit and big-endian targets such
+as MIPS and 32-bit ARM, where `Os.Bits()` returns `32`; integers stay 64-bit
+there. Raw memory access follows the host's byte order (see `Memory.IsLittleEndian()`).
 
 #### Compiled Bytecode (.flx)
 
@@ -1842,7 +1866,7 @@ that produced them and must never be shared or persisted.
 #### Detection
 
 Use `Os.Arch()` and `Os.Name()` to branch on platform at runtime (`Os.Bits()`
-is always `64`):
+is `64` on x86_64 and arm64, `32` on a 32-bit target such as MIPS or 32-bit ARM):
 
 ```js
 if (Os.Arch() == "arm64") {
@@ -2305,7 +2329,7 @@ writes it (`Write*At`, `Fill`, `Fill16`/`32`/`64`, `FillRange`, `FillPattern`,
 | **ReadU16At** | `ReadU16At(buf:block, offset:int, bigEndian?:bool) - int` | Reads 2-byte unsigned integer at `offset`. Optional `bigEndian` defaults to `false` (little-endian). Returns 0 if out of bounds. |
 | **ReadU32At** | `ReadU32At(buf:block, offset:int, bigEndian?:bool) - int` | Reads 4-byte unsigned integer at `offset`. Optional `bigEndian` defaults to `false`. Returns 0 if out of bounds. |
 | **ReadU64At** | `ReadU64At(buf:block, offset:int, bigEndian?:bool) - int` | Reads 8-byte integer at `offset`. Optional `bigEndian` defaults to `false`. Returns 0 if out of bounds. |
-| **Reserve** | `Reserve(buf:block, capacity:int) - bool` | Ensures `buf` holds at least `capacity` **elements** (`capacity × size` bytes). Grows the buffer in-place via `realloc` if needed; the block object is mutated, `len(buf)` reflects the new element count and the new elements are zero. No-op if already large enough; `false` on a non-block, a capacity outside 1..2^32-1, or a failed grow (the block is left untouched). |
+| **Reserve** | `Reserve(buf:block, capacity:int) - bool` | Ensures `buf` holds at least `capacity` **elements** (`capacity × size` bytes). Grows the buffer in place to exactly that size if needed; the block object is mutated, `len(buf)` reflects the new element count and the new elements are zero. No-op if already large enough; `false` on a non-block, a capacity outside 1..2^32-1, or a failed grow (the block is left untouched). |
 | **Slice** | `Slice(buf:block, offset:int, count:int) - block` | Returns new buffer: `count` elements starting at element index `offset`. Raises `OutOfBounds` for a range outside the block. |
 | **StringToArray** | `StringToArray(s:string, arr:array, offset?:int) - int` | Writes the raw UTF-8 bytes of `s` directly into `arr` at `offset` without allocating an intermediate block. Returns the number of bytes written (`len(s)`), or 0 when nothing could be written (not an array, an array whose elements are not ints, a negative `offset`, or an `offset` past the end). A constant array or a copy past 16,777,216 elements raises, as for `CopyBytesToArray`. Optional `offset` defaults to 0. |
 | **ToArray** | `ToArray(buf:block, offset?:int, count?:int) - [int]` | An `[int]` array of the unsigned element values, `count` elements from element `offset` (`offset` defaults to 0, `count` to the rest). A range outside the block raises `OutOfBounds`. |
@@ -2324,7 +2348,7 @@ writes it (`Write*At`, `Fill`, `Fill16`/`32`/`64`, `FillRange`, `FillPattern`,
 | **Reverse** | `Reverse(buf:block) - bool` | Reverses the buffer's elements in place (each element is `size` bytes; a byte buffer is reversed byte-for-byte). `false` on a non-block. |
 | **CopyWithin** | `CopyWithin(buf:block, destOff:int, srcOff:int, length:int) - bool` | Moves `length` bytes within the same buffer from byte `srcOff` to byte `destOff` (memmove; the spans may overlap). Bounds-checked against the byte extent; `false` if out of range. |
 | **Concat** | `Concat(a:block, b:block) - block` | Returns a new byte block (element size 1) holding `a`'s bytes followed by `b`'s bytes (each buffer's full extent). `nil` when either is `nil`. |
-| **Append** | `Append(buf:block, src:block\|string) - int` | Grows `buf` in place and appends `src`'s bytes. Returns the new element count, or `0` on failure (non-block/-src, a byte count that is not a multiple of the element size, or a failed grow — on failure `buf` is left unchanged). |
+| **Append** | `Append(buf:block, src:block\|string) - int` | Grows `buf` in place and appends `src`'s bytes. A full buffer grows to twice its size, so appending in small steps is cheap; the room past `len(buf)` counts in `VM.MemoryStats().BlockBytes`. Returns the new element count, or `0` on failure (non-block/-src, a byte count that is not a multiple of the element size, or a failed grow — on failure `buf` is left unchanged). |
 
 - **ProcessCallback / ProcessEvent** — process a buffer with a worker function
   - You give it a **worker function** `fn(buf, len, blocksize)` that reads and writes the buffer, plus a **`cb(buf, result)`** that runs when the work is finished. Both run on the calling fiber before `ProcessCallback` returns. (`ProcessEvent` is the same but signals an event instead of calling `cb` — see below.)
@@ -2971,11 +2995,11 @@ Types may be unioned with `|`. Zero-argument functions use `fn():return_type`.
 Examples:
 
 ```js
-let fn = Ffi.GetFunction(lib, "add", "fn(int, int):int");
-let fn = Ffi.GetFunction(lib, "process", "fn(string, pointer):bool");
-let fn = Ffi.GetFunction(lib, "compute", "fn(number):float");
-let fn = Ffi.GetFunction(lib, "reset", "fn():nil");
-let fn = Ffi.GetFunction(lib, "anything", "fn(any):any");
+let add = Ffi.GetFunction(lib, "add", "fn(int, int):int");
+let process = Ffi.GetFunction(lib, "process", "fn(string, pointer):bool");
+let compute = Ffi.GetFunction(lib, "compute", "fn(number):float");
+let reset = Ffi.GetFunction(lib, "reset", "fn():nil");
+let anything = Ffi.GetFunction(lib, "anything", "fn(any):any");
 ```
 
 For a complete plugin development guide including helpers, examples, and ownership rules, see `ffi.md`.
@@ -2990,7 +3014,7 @@ Cooperative green-thread creation, communication, and lifecycle management.
 
 | Function | Signature | Description |
 | -------- | --------- | ----------- |
-| **Cancel** | `Cancel(f:fiber) - bool` | Cancel a fiber: `Exception.Cancelled` is raised at the point it is parked, so every `finally` it is inside runs on the way out. No `catch` can see it - a cancelled fiber cannot talk itself out of stopping - and any I/O it was parked on is cancelled. Asynchronous: the fiber does its unwinding on a later scheduler pass, so it is not finished the moment `Cancel` returns, and a `finally` that awaits keeps it alive until that await resolves. Whoever is waiting on `await f` receives `Exception.Cancelled`, and a `Fiber.AwaitAll` that includes `f` raises it - also when `f` never got to run; with nobody waiting it is discarded, because cancelling is not an error. `true` if the fiber was still live, `false` if it had already finished or was already being cancelled. Raises `OutOfFibers`, leaving `f` untouched, when `f` is parked in an unawaited `yield` and the [fiber limit](#fibers-and-scheduling) is reached - it needs a turn to unwind. |
+| **Cancel** | `Cancel(f:fiber) - bool` | Cancel a fiber: `Exception.Cancelled` is raised at the point it is parked, so every `finally` it is inside runs on the way out. A fiber already inside a `finally` - parked in one or running one - runs that `finally` to its end, its waits included, as it runs one the cancellation enters, and the cancellation goes on outward from there. No `catch` can see it - a cancelled fiber cannot talk itself out of stopping - and any I/O it was parked on outside a `finally` is cancelled. Asynchronous: the fiber does its unwinding on a later scheduler pass, so it is not finished the moment `Cancel` returns, and a `finally` that awaits keeps it alive until that await resolves. Whoever is waiting on `await f` receives `Exception.Cancelled`, and a `Fiber.AwaitAll` that includes `f` raises it - also when `f` never got to run; with nobody waiting it is discarded, because cancelling is not an error. `true` if the fiber was still live, `false` if it had already finished or was already being cancelled. Raises `OutOfFibers`, leaving `f` untouched, when `f` is parked in an unawaited `yield` and the [fiber limit](#fibers-and-scheduling) is reached - it needs a turn to unwind. |
 | **CancelIo** | `CancelIo(f:fiber) - bool` | Abandon `f`'s pending async I/O **without** killing the fiber: it wakes from its `await` with `nil` and `Stream.LastError()` reporting `7` (cancelled), then carries on running. Bytes a cancelled `Stream.ReadAsync` or `Stream.ReadLineAsync` had already received go back to the stream, so the next read sees them. `Stream.ConnectAsync` and `Stream.ConnectTlsAsync` cannot be cancelled; they end at their own `timeoutMs`. Use it to drop a stalled read while still answering the client — `Cancel` by contrast stops the fiber for good. `false` if `f` was not waiting on I/O. |
 | **FromId** | `FromId(id:int) - fiber\|nil` | Returns the live fiber with that integer ID, or `nil` when none matches (it finished, or the ID was never used). Inside a host application a script only finds fibers of its own context. |
 | **GetMessage** | `GetMessage(f:fiber) - any` | Consume and return the oldest queued message (FIFO), or `nil` if the mailbox is empty. |
@@ -2998,7 +3022,7 @@ Cooperative green-thread creation, communication, and lifecycle management.
 | **Id** | `Id() - int` | Returns current fiber's integer ID. |
 | **MessageCount** | `MessageCount(f:fiber) - int` | Number of messages currently queued in `f`'s mailbox. |
 | **IsDone** | `IsDone(f:fiber) - bool` | `true` once the fiber has finished - returned, raised, or finished unwinding after `Cancel` (which is asynchronous). |
-| **Await** | `Await(x:any) - any` | The `await` operator as a call, so a plain (non-`async`) function can wait too. Parks the calling fiber until fiber `x` finishes and returns its value; an exception that escaped `x` is raised here instead. Any number of fibers can wait on the same fiber and each receives its value (or its exception). A fiber that has already finished returns its value at once, or raises the exception that ended it, as often as it is awaited; one that has not started yet (an `async` call, `Fiber.New`) is started. Passing the `nil` that an `*Async` builtin returns waits for that operation's result, so `Fiber.Await(Stream.ReadLineAsync(s))` reads a line without `await`. Any other value is returned as it is, as `await 5` gives `5`. Waiting on the current fiber raises. |
+| **Await** | `Await(x:any) - any` | The `await` operator as a call, so a plain (non-`async`) function can wait too. Parks the calling fiber until fiber `x` finishes and returns its value; an exception that escaped `x` is raised here instead. Any number of fibers can wait on the same fiber and each receives its value (or its exception). A fiber that has already finished - attached or detached - returns its value at once, or raises the exception that ended it, as often as it is awaited; one that has not started yet (an `async` call, `Fiber.New`) is started. Passing the `nil` that an `*Async` builtin returns waits for that operation's result, so `Fiber.Await(Stream.ReadLineAsync(s))` reads a line without `await`. Any other value is returned as it is, as `await 5` gives `5`. Waiting on the current fiber raises. |
 | **AwaitAll** | `AwaitAll(fibers:array) - array` | Start every fiber in `fibers` that has not started yet, so they all run at once, then park until every one has finished and return their values in array order. A fiber that has already finished contributes the value it returned; the same fiber may appear more than once. If any of them ended with an unhandled exception, the first one in array order is raised here once all have finished - a failing fiber does not end the program while it is part of an `AwaitAll`. A fiber that yields runs on until it returns, as with `await`. The array is copied, so changing it meanwhile has no effect. An element that is not a fiber, or is the calling fiber, raises `InvalidArguments` before anything starts. An empty array returns `[]`. |
 | **New** | `New(func:fn ) - fiber` | Create a new fiber (not yet started). |
 | **Park** | `Park(timeoutMs?:int) - nil` | Suspend the current fiber until another fiber calls `Unpark` on it, or until `timeoutMs` has passed (at most an hour); without `timeoutMs` only `Unpark` wakes it. `Park` may also return early - a message arriving, a cancel - so call it in a loop that re-checks what you are waiting for. A parked fiber uses no CPU. |
@@ -3129,11 +3153,11 @@ Default mode (no mode argument, or no recognized token) is `"write,create,delete
 
 ```js
 var id = FileWatch.Open("./config.json", fn(ev, id) {
-    Console.WriteLine(ev.event + " " + ev.name)
-})
+    Console.WriteLine(ev.event + " " + ev.name);
+});
 
-Fiber.Sleep(30_000)
-FileWatch.Close(id)
+Fiber.Sleep(30_000);
+FileWatch.Close(id);
 ```
 
 ---
@@ -3728,7 +3752,7 @@ Process, environment, and system interface. None of it needs `--unsafe`: an embe
 | ---------- | ----------- | ------------- |
 | **Arch** | `Arch() - string` | Returns the CPU architecture: `"x86_64"`, `"x86"`, `"mips"`, `"arm64"`, `"arm"`, or `"unknown"`. |
 | **Args** | `Args() - array` | Returns the argument strings passed to the script: those after the script name on the command line, every argument of a self-contained executable, or what an embedding host set. |
-| **Bits** | `Bits() - int` | Returns the pointer width of the platform in bits. Flaris ships 64-bit-only, so this always returns `64`. |
+| **Bits** | `Bits() - int` | Returns the pointer width of the platform in bits: `64` on x86_64 and arm64, `32` on a 32-bit target such as MIPS or 32-bit ARM. |
 | **Chdir** | `Chdir(path:string) - bool` | Change working directory. Process-global - affects every fiber. |
 | **GetCwd** | `GetCwd() - string` | Returns the current working directory, or `nil` if it cannot be read (e.g. the directory was removed, or its path exceeds 4096 bytes). Pairs with `Chdir`. |
 | **Exec** | `Exec(path:string, args?:array) - nil` | Replace the current process image with `path` via `execvp` (searched on `PATH`). Buffered output is flushed first. Only returns on error. Does not require `--unsafe`. |
@@ -4444,6 +4468,7 @@ A `nil` argument in a string position never crashes and follows one policy: tran
 | **IsNullOrEmpty** | `IsNullOrEmpty(s:string) - bool` | `true` if `s` is `nil` or `""`. |
 | **IsNullOrWhitespace** | `IsNullOrWhitespace(s:string) - bool` | `true` if `s` is `nil`, `""`, or only whitespace - the same answer as `s == nil \|\| Trim(s) == ""`, without allocating. Whitespace is the ASCII set `Trim` strips (space, `\t`, `\n`, `\v`, `\f`, `\r`); a non-breaking space (U+00A0) is not whitespace. |
 | **IsNumeric** | `IsNumeric(s:string) - bool` | `true` if all characters are numeric digits. `false` for `""`. |
+| **IsUtf8** | `IsUtf8(s:string) - bool` | `true` if `s` is valid UTF-8 throughout - the strings `Utf8ToLower` and `ToAscii` take: no stray continuation byte, truncated or overlong sequence, encoded surrogate or code point past U+10FFFF. `true` for `""`, `false` for `nil`. Allocates nothing, so it is the check for bytes from outside (`Buffer.ToString` keeps any byte). |
 | **IsWhitespace** | `IsWhitespace(s:string) - bool` | `true` if all characters are whitespace. `false` for `""`; `IsNullOrWhitespace` counts it as blank. |
 | **Join** | `Join(arr:array, sep:str\|char) - string` | Concatenate array elements with separator. Raises `SizeLimit` when the result would pass the string size limit. |
 | **JsonPretty** | `JsonPretty(json:string) - string` | Pretty-print JSON with 2-space indent (same as `Json.Format(json)`); input that is not valid JSON is returned unchanged. |
@@ -4482,7 +4507,7 @@ A `nil` argument in a string position never crashes and follows one policy: tran
 | **Utf8CpAt** | `Utf8CpAt(s:string, bytePos:int) - char` | Codepoint at byte position `bytePos`: `'\0'` outside the string, U+FFFD for an invalid byte. |
 | **Utf8CpNext** | `Utf8CpNext(s:string, bytePos:int) - int` | Byte offset of the codepoint after the one at `bytePos`: the length at the end, `0` for a negative `bytePos`. An invalid byte is one codepoint wide, so a walk from `0` takes exactly `Utf8Length` steps. |
 | **Utf8GetCharAt** | `Utf8GetCharAt(s:string, cpIndex:int) - char` | Character at codepoint index `cpIndex`: `'\0'` outside the string, U+FFFD for an invalid byte. |
-| **Utf8Length** | `Utf8Length(s:string) - int` | Number of Unicode codepoints; an invalid byte counts as one (U+FFFD). |
+| **Utf8Length** | `Utf8Length(s:string) - int` | Number of Unicode codepoints; an invalid byte, a stray continuation byte too, counts as one (U+FFFD). |
 | **Utf8Substr** | `Utf8Substr(s:string, cpStart:int, cpLen:int) - string` | Substring by codepoint indices. `nil` when the range falls outside the string (unlike the clamping `Substr`). Codepoints are counted as `Utf8Length` counts them, so invalid UTF-8 does not make it `nil`. |
 | **Utf8ToLower** | `Utf8ToLower(s:string) - string` | Unicode-aware lowercase: `Utf8ToLower("ÅÄÖ")` is `"åäö"`, where the ASCII-only `ToLower` leaves it unchanged. Uses the same tables as `Char.ToLower`; uncased codepoints pass through. Returns `nil` on invalid UTF-8. |
 | **Utf8ToUpper** | `Utf8ToUpper(s:string) - string` | Unicode-aware uppercase: `Utf8ToUpper("åäö")` is `"ÅÄÖ"`. Returns `nil` on invalid UTF-8. |
@@ -4522,7 +4547,7 @@ system cannot place.
 | **Month** | `Month(t:int) - int` | Month (1–12). |
 | **Now** | `Now() - int` | Current Unix timestamp in seconds. |
 | **NowMillis** | `NowMillis() - int` | Current Unix time in whole milliseconds (wall clock). `FromMillis(NowMillis()) == Now()`. |
-| **Parse** | `Parse(s:string, fmt?:string) - int\|nil` | Parse timestamp string (UTC). Named aliases: `"ISO"` (default, `%Y-%m-%dT%H:%M:%S`), `"RFC"` (`%a, %d %b %Y %H:%M:%S`), `"DATE_ONLY"` (`%Y-%m-%d`). Custom strptime patterns also accepted; a pattern without a date part anchors at 1900-01-01. `%z` reads a numeric offset (`+hhmm`) and yields the UTC instant; `%Z` matches `UTC` or `GMT`. `Parse(Format(t, fmt), fmt) == t` for a pattern that carries every field. Returns `nil` on failure. |
+| **Parse** | `Parse(s:string, fmt?:string) - int\|nil` | Parse timestamp string (UTC). Named aliases: `"ISO"` (default, `%Y-%m-%dT%H:%M:%S`), `"RFC"` (`%a, %d %b %Y %H:%M:%S`), `"DATE_ONLY"` (`%Y-%m-%d`). Custom strptime patterns also accepted; a pattern without a date part anchors at 1900-01-01. `%z` reads a numeric offset (`+hhmm`) and yields the UTC instant; `%Z` matches `UTC` or `GMT`. `Parse(Format(t, fmt), fmt) == t` for a pattern that carries every field. Returns `nil` on failure: input the pattern does not match, input left over after it (`Parse("2025-01-02T03:04:05.5Z")` is `nil`: `"ISO"` reads no fraction or offset, only a final `Z`), or a day its month does not have (`"2025-02-29"`, `"2025-04-31"`). |
 | **Second** | `Second(t:int) - int` | Second (0–59). |
 | **Ticks** | `Ticks() - int` | Monotonic nanosecond counter. The epoch is undefined; use only for deltas with `TicksToMs`/`TicksToUs`. |
 | **TicksToMs** | `TicksToMs(ticks:int) - float` | Convert a nanosecond tick delta to milliseconds. Example: `Time.TicksToMs(Time.Ticks() - t0)` - `1.234` |
@@ -4572,7 +4597,7 @@ Virtual machine introspection and control.
 | **GetModuleInfo** | `GetModuleInfo(name:string) - object\|nil` | Return an object describing a built-in module. `Members` array contains `{Name, Signature}` per function; `Constants` array contains `{Name, Type, Value}` per constant. Returns `nil` if the module name is not found. |
 | **GetStartTimeMs** | `GetStartTimeMs() - int` | VM start time in milliseconds since epoch. |
 | **Import** | `VM.Import(name:string, version:string, fingerprint?:string)` | Load or return cached module by name and version requirement. `version` uses the same syntax as `library()`: `"1.0"`, `">=1.2 <2.0"`, etc. Optional `fingerprint` is the whole-file SHA-256 (== `sha256sum`; a `sha256:` prefix is accepted) - if provided and mismatched, the program stops with exit code 7 (under an embedding host the call raises `RuntimeError`), regardless of `--no-verify`. `let m = VM.Import("jwt", "1.0");`. See version syntax table in Guide §6. |
-| **MemoryStats** | `MemoryStats() - object` | Snapshot of allocator counters: `Current` (live objects), `Peak` (high-water live objects), `HeapBytes` (bytes this VM's heap holds now, the count `--max-alloc` bounds), `BlockRegions`/`BlockBytes` (live block allocations and their size). A superset of `CurrentAllocations`/`PeakAllocations` for tooling and leak checks. |
+| **MemoryStats** | `MemoryStats() - object` | Snapshot of allocator counters: `Current` (live objects), `Peak` (high-water live objects), `HeapBytes` (bytes this VM's heap holds now, the count `--max-alloc` bounds), `BlockRegions`/`BlockBytes` (live block allocations and their size, with the room `Buffer.Append` keeps past a buffer's length). A superset of `CurrentAllocations`/`PeakAllocations` for tooling and leak checks. |
 | **OnSignal** | `OnSignal(signum:int, handler:fn) - bool` | Register a signal handler and return `true`. Only signals the VM installs an OS handler for are accepted: SIGHUP, SIGINT, SIGUSR1, SIGUSR2, SIGTERM (numbers are platform-specific). Any other signal - including the uncatchable SIGKILL/SIGSTOP, which could never be delivered - or a handler that is not a script function (a bound method or a builtin) returns `false`; wrap one in `fn(s) { ... }`. A signal that was ignored when the VM started (`nohup`, a shell's background job) stays ignored until a handler is registered for it. |
 | **NotifyHost** | `NotifyHost(code:int, payload?:any) - bool` | Hand `code` (and optionally a value) to the embedding host application. Returns `true` when a host handler ran, `false` when nothing is listening - which is what the `flarisvm` command and any host that does not install a handler report, so a script using this runs unchanged everywhere. One-way and COOPERATIVE: it fires only where the script calls it, so a host cannot use it to interrupt a script that never returns. See the Embedding guide §11. |
 | **PatchFunction** | `PatchFunction(original:fn, replacement:fn) - bool` | Replace function at runtime. Requires running unsafe-mode `--unsafe`. The replacement may be a Flaris-function, a builtin-function or a FFI-function. Pass `nil` as replacement to remove the patch. Caveats: call sites the compiler inlined (trivial single-`return` functions) bypass the patch; self-recursive calls inside the original body also keep calling the original. |
@@ -5125,9 +5150,9 @@ while (i < count) {
 }
 
 // With caching - direct call, no lookup
-let fn = obj.process;
+let process = obj.process;
 while (i < count) {
-    fn(data[i]);
+    process(data[i]);
     i++;
 }
 ```
@@ -5361,61 +5386,59 @@ compiler output.
 Errors cannot be suppressed; the **Name** column is what appears in JSON
 diagnostics.
 
-| Code | Name | Symbol | Meaning |
-| ---- | ---- | ------ | ------- |
-| 1000 | `type-error` | `TYPE_ERROR` | Operand, assignment or argument type mismatch |
-| 1001 | `arg-count` | `ARG_COUNT` | Wrong number of arguments to a function, method or constructor |
-| 1002 | `invalid-return` | `INVALID_RETURN` | A path can finish without returning a declared value, or `return;` where a value is required |
-| 1003 | `undefined-symbol` | `UNDEFINED_SYMBOL` | Name does not resolve - undefined variable, function, export or base class, or a member a built-in module does not have (`Math.Flor` suggests `Floor`; a read reports the same as a call). Also a local read above the `let` or `const` that declares it, in its own function or a lambda inside it |
-| 1004 | `redeclaration` | `REDECLARATION` | Name already declared in this scope |
-| 1005 | `const-assign` | `CONST_ASSIGN` | Write to a `const` binding, or to one of its properties or elements; or assignment to a name declared with `fn` (calls are bound to the declaration - hold a function value in a `let`); or `s[i] = ch` into a string literal, directly or through a local whose only value is one |
-| 1006 | `invalid-control-flow` | `INVALID_CONTROL_FLOW` | `break`/`continue` outside a loop or switch, `return` outside a function, or control leaving a `finally` |
-| 1007 | `invalid-throw` | `INVALID_THROW` | Thrown value is not an `Exception` (or subclass) instance |
-| 1008 | — | `INVALID_CAST` | *Reserved* - a cast is an assertion and is not checked |
-| 1009 | `import-resolution` | `IMPORT_RESOLUTION` | An imported name is not among the exports of a library whose compiled `.flx` was found - see [Reserved codes](#reserved-codes) for what is deliberately left to the loader |
-| 1010 | `class-this-usage` | `CLASS_THIS_USAGE` | `this` used outside an instance method |
-| 1011 | `async-await-misuse` | `ASYNC_AWAIT_MISUSE` | `await` outside an `async` function |
-| 1012 | `missing-entry` | `MISSING_ENTRY` | The program has neither `fn Main` nor any `export` |
-| 1013 | `invalid-assign` | `INVALID_ASSIGN` | Assignment used as an `if`/`while`/`for` condition (e.g. `if (x = 1)`) - almost always a typo for `==` |
-| 1014 | `undeclared-field` | `UNDECLARED_FIELD` | Member is not declared on a sealed instance or its class - unknown field or method |
-| 1015 | `circular-inheritance` | `CIRCULAR_INHERITANCE` | A class extends itself through its base chain |
-| 1016 | `missing-receiver` | `MISSING_RECEIVER` | An instance method is called through the class name - call it on an instance, or declare it `fn static` |
-| 1017 | `division-by-zero` | `DIVISION_BY_ZERO` | `/` or `%` whose right operand is the literal `0` or `0.0` - both lanes raise at runtime, so the expression can never complete. A zero held in a variable is a runtime matter and is not reported |
+| Code | Name | Meaning |
+| ---- | ---- | ------- |
+| 1000 | `type-error` | Operand, assignment or argument type mismatch |
+| 1001 | `arg-count` | Wrong number of arguments to a function, method or constructor |
+| 1002 | `invalid-return` | A path can finish without returning a declared value, or `return;` where a value is required |
+| 1003 | `undefined-symbol` | Name does not resolve - undefined variable, function, export, base class or class a `new` names (a method of that name is no class), or a member a built-in module does not have (`Math.Flor` suggests `Floor`; a read reports the same as a call). Also a local read above the `let` or `const` that declares it, in its own function or a lambda inside it |
+| 1004 | `redeclaration` | Name already declared in this scope |
+| 1005 | `const-assign` | Write to a `const` binding, or to one of its properties or elements; or assignment to a name declared with `fn` (calls are bound to the declaration - hold a function value in a `let`); or `s[i] = ch` into a string literal, directly or through a local whose only value is one |
+| 1006 | `invalid-control-flow` | `break`/`continue` outside a loop or switch, `return` outside a function, or control leaving a `finally` |
+| 1007 | `invalid-throw` | Thrown value is not an `Exception` (or subclass) instance |
+| 1008 | — | *Reserved* - a cast is an assertion and is not checked |
+| 1009 | `import-resolution` | An imported name is not among the exports of a library whose compiled `.flx` was found - see [Reserved codes](#reserved-codes) for what is deliberately left to the loader |
+| 1010 | `class-this-usage` | `this` used outside an instance method |
+| 1011 | `async-await-misuse` | `await` outside an `async` function |
+| 1012 | `missing-entry` | The program has neither `fn Main` nor any `export` |
+| 1013 | `invalid-assign` | Assignment used as an `if`/`while`/`for` condition (e.g. `if (x = 1)`) - almost always a typo for `==` |
+| 1014 | `undeclared-field` | Member is not declared on a sealed instance or its class - unknown field or method |
+| 1015 | `circular-inheritance` | A class extends itself through its base chain |
+| 1016 | `missing-receiver` | An instance method is called through the class name - call it on an instance, or declare it `fn static` |
+| 1017 | `division-by-zero` | `/` or `%` whose right operand is the literal `0` or `0.0` - both lanes raise at runtime, so the expression can never complete. A zero held in a variable is a runtime matter and is not reported |
 
 ### Warning codes (2000+)
 
 The **Name** column is the exact spelling accepted by `-Wno-<name>` and
-`// flaris-ignore[<name>]`, and the one emitted in JSON diagnostics. It is not
-always a mechanical kebab-casing of the symbol - `2002` and `2003`
-differ - so copy it from this column rather than deriving it.
+`// flaris-ignore[<name>]`, and the one emitted in JSON diagnostics.
 
-| Code | Name | Symbol | Meaning |
-| ---- | ---- | ------ | ------- |
-| 2000 | `unused-symbol` | `UNUSED_SYMBOL` | Declared but never read - local, parameter, global or import |
-| 2001 | `possible-nil-flow` | `POSSIBLE_NIL_FLOW` | A `guard` expression can only be nil, so the guard always raises. A value that *may* be nil is what `guard` is for and is not reported |
-| 2002 | `float-eq` | `FLOAT_EQ_SUGGEST_APPROX` | Exact `==`/`!=` on two floats; use the approximate operator `≈` |
-| 2003 | `oob-index` | `OOB_INDEX_POSSIBLE` | Constant index outside the bounds of an array literal |
-| 2004 | `infinite-loop` | `INFINITE_LOOP` | Constant-true loop with no `break`, `return` or `throw` |
-| 2005 | — | `RECURSION_NO_BASE` | *Reserved* - no recursion analysis is implemented |
-| 2006 | `unreachable-code` | `UNREACHABLE_CODE` | Statement after a `return`, `throw`, `break` or `continue` |
-| 2007 | — | `STYLE` | *Reserved* - no style rules are implemented |
-| 2008 | `shadowed-variable` | `SHADOWED_VARIABLE` | Declaration hides one in an enclosing scope |
-| 2009 | `empty-block` | `EMPTY_BLOCK` | Empty function, `if`, `else`, loop, `try`, `catch` or `finally` body |
-| 2010 | — | `TYPE_ERROR` | *Reserved* - a store outside a variable's declared type is error 1000 |
-| 2011 | `no-effect` | `NO_EFFECT` | Expression statement that only computes a value: a literal, a name, an operator, member, index or conditional expression, or an array/object literal built from such parts. A call is never reported, whatever its purity - a pure function may still raise, and `Type.Assert(v, "int");` is a call made for exactly that |
-| 2012 | — | `CLASS_RESERVED_NAME` | *Reserved* - instances have no built-in properties, so no method name is reserved |
-| 2013 | `duplicate-key` | `DUPLICATE_KEY` | Repeated key in an object literal - the last value wins, and the key keeps its first position |
-| 2014 | `duplicate-case` | `DUPLICATE_CASE` | Repeated `case` value, or a `case Class:` after a case for the same class or one of its bases - only the first match runs |
-| 2015 | `override-mismatch` | `OVERRIDE_MISMATCH` | An override takes a different number of parameters than the method it replaces |
-| 2016 | `class-shadows-module` | `CLASS_SHADOWS_MODULE` | A non-static method is named after a built-in namespace *and* the class calls that namespace - the call resolves to the method and yields `nil` |
-| 2017 | `nil-argument` | `NIL_ARGUMENT` | A literal `nil` passed to a required parameter of a user-declared function typed `int`, `float`, `char` or `bool` - the function receives `nil`, which its declared type does not admit; declare the parameter `T\|nil` to accept it. Only the literal is reported (a variable holding nil may be a `let x = nil;` awaiting its store); a parameter of any other type holds `nil` as a value, and builtins are nil-safe, so neither is reported |
-| 2018 | `mismatched-compare` | `MISMATCHED_COMPARE` | `==`, `!=` or an ordering between values that can never be equal: the numeric types (int, float, char, bool) compare with each other by value, `nil` with `nil`, and every other type only with its own kind - so `"5" == 5` is always false and `"5" != 5` always true. Only reported when both operand types are known; a comparison with `nil` is left to the nil rules |
-| 2019 | `self-assign` | `SELF_ASSIGN` | `x = x`, or the same member chain on both sides (`this.a = this.a`); compound stores (`x += x`) are not reported |
-| 2020 | `self-compare` | `SELF_COMPARE` | A name compared with itself (`x == x`, `x < x`) - the result is fixed. A float operand is not reported, because `f != f` is the NaN test |
-| 2021 | `switch-not-exhaustive` | `SWITCH_NOT_EXHAUSTIVE` | A `switch` with no `default` whose every `case` label is a member of one enum, and some member is not handled - a value of that member matches nothing. Members sharing a value are covered together. A switch with a `default` (even an empty one) or with any label that is not a member of that enum is not reported, and neither is an enum imported from a library |
-| 2022 | `is-not-class` | `IS_NOT_CLASS` | `x is T` where `T` names a type without being a class - a conversion function (`int`), a built-in module (`String`) or a `Type.*` code. `is` tests for an instance of a class and otherwise compares identity, so this is not a type test; use `Type.IsInt(x)` and the other `Type.Is*` functions. `is` with a class, and identity tests such as `x is nil`, are not reported |
-| 2023 | `no-such-member` | `NO_SUCH_MEMBER` | A member read (not a call) on a value proven to be a string, char, array, fiber or stream, naming no function of its module: such values have no properties, so the read is always `nil` - `arr.length` is usually meant as `len(arr)`. Calling such a name is error 1003 |
-| 2024 | `async-discarded` | `ASYNC_DISCARDED` | A call to an `async` function or method used as a statement. The call only creates the fiber, and its body runs when the fiber is awaited, so a discarded fiber never runs. `await` the call, or keep the fiber and await it later |
+| Code | Name | Meaning |
+| ---- | ---- | ------- |
+| 2000 | `unused-symbol` | Declared but never read - local, parameter, global or import |
+| 2001 | `possible-nil-flow` | A `guard` expression can only be nil, so the guard always raises. A value that *may* be nil is what `guard` is for and is not reported |
+| 2002 | `float-eq` | Exact `==`/`!=` on two floats; use the approximate operator `≈` |
+| 2003 | `oob-index` | Constant index outside the bounds of an array literal |
+| 2004 | `infinite-loop` | Constant-true loop with no `break`, `return` or `throw` |
+| 2005 | — | *Reserved* - no recursion analysis is implemented |
+| 2006 | `unreachable-code` | Statement after a `return`, `throw`, `break` or `continue` |
+| 2007 | — | *Reserved* - no style rules are implemented |
+| 2008 | `shadowed-variable` | Declaration hides one in an enclosing scope |
+| 2009 | `empty-block` | Empty function, `if`, `else`, loop, `try`, `catch` or `finally` body |
+| 2010 | — | *Reserved* - a store outside a variable's declared type is error 1000 |
+| 2011 | `no-effect` | Expression statement that only computes a value: a literal, a name, an operator, member, index or conditional expression, or an array/object literal built from such parts. A call is never reported, whatever its purity - a pure function may still raise, and `Type.Assert(v, "int");` is a call made for exactly that |
+| 2012 | — | *Reserved* - instances have no built-in properties, so no method name is reserved |
+| 2013 | `duplicate-key` | Repeated key in an object literal - the last value wins, and the key keeps its first position |
+| 2014 | `duplicate-case` | Repeated `case` value, or a `case Class:` after a case for the same class or one of its bases - only the first match runs |
+| 2015 | `override-mismatch` | An override takes a different number of parameters than the method it replaces |
+| 2016 | `class-shadows-module` | A non-static method is named after a built-in namespace *and* the class calls that namespace - the call resolves to the method and yields `nil` |
+| 2017 | `nil-argument` | A literal `nil` passed to a required parameter of a user-declared function typed `int`, `float`, `char` or `bool` - the function receives `nil`, which its declared type does not admit; declare the parameter `T\|nil` to accept it. Only the literal is reported (a variable holding nil may be a `let x = nil;` awaiting its store); a parameter of any other type holds `nil` as a value, and builtins are nil-safe, so neither is reported |
+| 2018 | `mismatched-compare` | `==`, `!=` or an ordering between values that can never be equal: the numeric types (int, float, char, bool) compare with each other by value, `nil` with `nil`, and every other type only with its own kind - so `"5" == 5` is always false and `"5" != 5` always true. Only reported when both operand types are known; a comparison with `nil` is left to the nil rules |
+| 2019 | `self-assign` | `x = x`, or the same member chain on both sides (`this.a = this.a`); compound stores (`x += x`) are not reported |
+| 2020 | `self-compare` | A name compared with itself (`x == x`, `x < x`) - the result is fixed. A float operand is not reported, because `f != f` is the NaN test |
+| 2021 | `switch-not-exhaustive` | A `switch` with no `default` whose every `case` label is a member of one enum, and some member is not handled - a value of that member matches nothing. Members sharing a value are covered together. A switch with a `default` (even an empty one) or with any label that is not a member of that enum is not reported, and neither is an enum imported from a library |
+| 2022 | `is-not-class` | `x is T` where `T` names a type without being a class - a conversion function (`int`), a built-in module (`String`) or a `Type.*` code. `is` tests for an instance of a class and otherwise compares identity, so this is not a type test; use `Type.IsInt(x)` and the other `Type.Is*` functions. `is` with a class, and identity tests such as `x is nil`, are not reported |
+| 2023 | `no-such-member` | A member read (not a call) on a value proven to be a string, char, array, fiber or stream, naming no function of its module: such values have no properties, so the read is always `nil` - `arr.length` is usually meant as `len(arr)`. Calling such a name is error 1003 |
+| 2024 | `async-discarded` | A call to an `async` function or method used as a statement. The call only creates the fiber, and its body runs when the fiber is awaited, so a discarded fiber never runs. `await` the call, or keep the fiber and await it later |
 
 Every warning above (the *Reserved* codes excepted) is suppressible; **no error
 is**. A raw number works anywhere a name does, e.g. `-Wno-2000`.

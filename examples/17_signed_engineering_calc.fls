@@ -1,0 +1,258 @@
+// 17_signed_engineering_calc.fls
+// A structural calculation that can be handed over and trusted: a steel floor beam checked against EN 1993-1-1,
+// written up as a PDF report, and signed.
+//
+//   flarisvm --libs=./libs examples/17_signed_engineering_calc.fls
+//
+// The beam is checked for bending and shear (ultimate limit state), deflection (serviceability) and footfall
+// vibration (its first natural frequency). The checks use the textbook formulas; the report also works two of them
+// out numerically, the way a beam that is not textbook would have to be, and shows they agree:
+//   - the deflection line from the beam equation EI w'' = -M(x), integrated with Numerics' Runge-Kutta;
+//   - the natural frequency as the smallest eigenvalue of the finite-difference beam, with LinAlg.EigenSym.
+//
+// The report is built twice to show the bytes are reproducible (the creation date is part of the input), its SHA-256
+// is signed with Ed25519, and the signature is written next to it. Anyone with the public key can check the PDF they
+// were sent is the one that was signed. The key here is made for the run; an engineer's office keeps one.
+
+import { Numerics, LinAlg } from library("Numerics", "1.0");
+import { PdfWriter, PdfLayout } from library("Pdf", "1.0");
+
+// The beam: IPE 300 in S355, simply supported, carrying a 2.5 m wide strip of office floor.
+const L = 6.0;               // span, m
+const BAY = 2.5;             // beam spacing, m
+const E = 210.0e9;           // Pa
+const FY = 355.0e6;          // Pa
+const GAMMA_M0 = 1.0;
+const I_Y = 8.356e-5;        // m^4
+const W_EL = 5.57e-4;        // m^3, elastic: no plastic reserve is counted
+const A_V = 25.68e-4;        // shear area, m^2
+const MASS = 42.2;           // kg/m
+const FLOOR_G = 3.0;         // kN/m^2: slab, screed, finishes
+const FLOOR_Q = 3.0;         // kN/m^2: offices (category B)
+const PSI_FREQ = 0.1;        // share of the imposed load that moves with the floor
+const F_MIN = 3.0;           // Hz, the lowest first frequency accepted for an office floor
+const REPORT_TIME = 1796893200;   // 2026-12-10 09:00 UTC, the date on the report
+
+// ---------------------------------------------------------------------------------------------------------------------
+//  The two numerical methods
+
+// EI w'' = -M(x) with M = w x (L - x) / 2; y = [w, w']. Downward deflection is positive.
+global gLoad = 0.0;          // N/m, for sag()
+
+fn sag(x: float, y: array): array {
+    return [y[1], -gLoad * x * (L - x) / 2.0 / (E * I_Y)];
+}
+
+// Shooting: the beam equation is linear, so the slope at the left support that ends the line at w(L) = 0 follows
+// from one trial run started level.
+fn deflectionLine(nm: Numerics, wLoad: float, steps: int): object {
+    gLoad = wLoad;
+    let trial = nm.OdeRk4(sag, 0.0, [0.0, 0.0], L, steps);
+    let slope: float = -trial.y[steps][0] / L;
+    return nm.OdeRk4(sag, 0.0, [0.0, slope], L, steps);
+}
+
+// EI w'''' = m ω² w on n interior points, both ends pinned (w = w'' = 0): the stiffness matrix is the square of the
+// second difference, rows [1 -4 6 -4 1] with 5 in the corners. Its smallest eigenvalue times EI / (m h^4) is ω².
+fn firstFrequency(la: LinAlg, massPerM: float, n: int): float {
+    let K: [float] = Array.Create(n * n, Type.Float);
+    iter(i from 0 to n) {
+        K[i * n + i] = (i == 0 || i == n - 1) ? 5.0 : 6.0;
+        if (i + 1 < n) { K[i * n + i + 1] = -4.0; K[(i + 1) * n + i] = -4.0; }
+        if (i + 2 < n) { K[i * n + i + 2] = 1.0;  K[(i + 2) * n + i] = 1.0; }
+    }
+    let h: float = L / float(n + 1);
+    let values = la.EigenSym(K, n).values;
+    let omega2: float = values[n - 1] * E * I_Y / (massPerM * h * h * h * h);
+    return Math.Sqrt(omega2) / (2.0 * Math.PI);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+//  The report
+
+fn f2(x: float): string { return String.Format("{0:F2}", x); }
+fn f3(x: float): string { return String.Format("{0:F3}", x); }
+
+fn verdict(util: float): string { return util <= 1.0 ? "OK" : "FAIL"; }
+
+// The deflection line, drawn to scale against the L/250 limit (sag goes down the page, as it does in the beam).
+fn plot(pdf: PdfWriter, doc: PdfLayout, line: object, limitMm: float) {
+    let w: float = doc.ContentWidth();
+    let hgt: float = 32.0;
+    doc.EnsureSpace(hgt + 12.0);
+    let x0: float = doc.Left();
+    let y0: float = doc.Y() + 4.0;
+    let sx: float = w / L;
+    let sy: float = (hgt - 6.0) / limitMm;              // mm of page per mm of deflection
+    let style = pdf.SaveStyle();
+
+    pdf.SetStroke(0x999999);
+    pdf.SetThickness(0.3);
+    pdf.Line(x0, y0, x0 + w, y0);                       // the unloaded beam
+    pdf.SetStroke(0xC0392B);
+    pdf.SetDash(1.5, 1.0);
+    pdf.Line(x0, y0 + limitMm * sy, x0 + w, y0 + limitMm * sy);
+    pdf.SetDash();
+    pdf.SetStroke(0x1F4E79);
+    pdf.SetThickness(0.6);
+    let pts = [];
+    let k: int = 0;
+    while (k < len(line.t)) {
+        Array.Append(pts, x0 + line.t[k] * sx);
+        Array.Append(pts, y0 + line.y[k][0] * 1000.0 * sy);
+        k = k + 4;
+    }
+    pdf.Polyline(pts);
+
+    pdf.SetFont("Helvetica", 8);
+    pdf.SetTextColor(0xC0392B);
+    pdf.DrawTextRight(x0 + w, y0 + limitMm * sy + 1.0, "limit L/250 = " + f2(limitMm) + " mm");
+    pdf.SetTextColor(0x1F4E79);
+    let mid: float = line.y[len(line.t) / 2][0] * 1000.0;
+    pdf.DrawTextCenter(x0 + w / 2.0, y0 + mid * sy + 1.5, "max " + f2(mid) + " mm at midspan");
+    pdf.RestoreStyle(style);
+    doc.SetY(y0 + hgt + 4.0);
+}
+
+fn buildReport(r: object, line: object): block {
+    let pdf = new PdfWriter({ size: "A4", unit: "mm" });
+    pdf.SetInfo({ title: "Floor beam B12 - design check", author: "Flaris example 17", created: REPORT_TIME });
+    let doc = new PdfLayout(pdf, {
+        margins: [25, 18, 22, 18],
+        header: { left: "Floor beam B12", right: "EN 1993-1-1 design check", rule: true },
+        footer: { center: "Page {page} of {pages}" }
+    });
+
+    doc.Heading("Floor beam B12: design check");
+    doc.Paragraph("IPE 300 in S355, simply supported over " + f2(L) + " m, carrying a " + f2(BAY) +
+                  " m wide strip of office floor. The slab restrains the top flange, so lateral-torsional buckling" +
+                  " does not govern. Bending uses the elastic modulus; the plastic reserve of the class 1 section is" +
+                  " not counted.");
+
+    doc.Heading("Input", 2);
+    doc.Table([{ title: "Quantity" }, { title: "Value", width: 30, align: "right" }, { title: "Unit", width: 22 }], [
+        ["Span L", f2(L), "m"],
+        ["Second moment of area Iy", "8356", "cm^4"],
+        ["Elastic section modulus Wel,y", "557", "cm^3"],
+        ["Shear area Av", "25.68", "cm^2"],
+        ["Young's modulus E", "210", "GPa"],
+        ["Yield strength fy", "355", "MPa"],
+        ["Permanent load gk (floor + self-weight)", f3(r.gk / 1000.0), "kN/m"],
+        ["Imposed load qk", f3(r.qk / 1000.0), "kN/m"]
+    ], { zebra: 0xF5F7FA, size: 9 });
+
+    doc.Heading("Results", 2);
+    doc.Table([{ title: "Check" }, { title: "Design value", width: 30, align: "right" },
+               { title: "Resistance / limit", width: 38, align: "right" }, { title: "Utilization", width: 26, align: "right" },
+               { title: "", width: 14, align: "center" }], [
+        ["Bending, 1.35 gk + 1.5 qk", f2(r.mEd / 1000.0) + " kNm", f2(r.mRd / 1000.0) + " kNm", f2(r.uM), verdict(r.uM)],
+        ["Shear, 1.35 gk + 1.5 qk", f2(r.vEd / 1000.0) + " kN", f2(r.vRd / 1000.0) + " kN", f2(r.uV), verdict(r.uV)],
+        ["Deflection, gk + qk", f2(r.dMm) + " mm", f2(r.dLim) + " mm", f2(r.uD), verdict(r.uD)],
+        ["First frequency, gk + " + f2(PSI_FREQ) + " qk", f2(r.f) + " Hz", "≥ " + f2(F_MIN) + " Hz", f2(r.uF), verdict(r.uF)],
+        { cells: ["Governing", "", "", f2(r.uMax), verdict(r.uMax)], style: "bold", fill: 0xDDE5F0 }
+    ], { zebra: 0xF5F7FA, size: 9 });
+
+    doc.Heading("Deflection line under gk + qk", 2);
+    plot(pdf, doc, line, r.dLim);
+
+    doc.Heading("Verification of the numerical work", 2);
+    doc.Table([{ title: "Quantity" }, { title: "Numerical", width: 28, align: "right" },
+               { title: "Closed form", width: 28, align: "right" }, { title: "Agree", width: 16, align: "center" }], [
+        ["Midspan deflection: Runge-Kutta on EI w'' = -M(x), shooting", f3(r.dMmOde) + " mm", f3(r.dMm) + " mm",
+         r.dAgree ? "yes" : "NO"],
+        ["First frequency: eigenvalue of the finite-difference beam, n = " + str(r.n), f3(r.fFd) + " Hz",
+         f3(r.f) + " Hz", r.fAgree ? "yes" : "NO"]
+    ], { size: 9 });
+    doc.Paragraph("Closed forms: 5wL^4 / 384EI and (pi / 2L^2) √(EI / m). The finite-difference frequency converges" +
+                  " as h^2; at h = " + f2(L / float(r.n + 1)) + " m it is within 0.1 %.", { size: 9 });
+    doc.Finish();
+    return pdf.ToBlock();
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+
+fn Main() {
+    let nm = new Numerics();
+    let la = new LinAlg();
+
+    // Loads, N/m
+    let gk: float = FLOOR_G * 1000.0 * BAY + MASS * 9.81;
+    let qk: float = FLOOR_Q * 1000.0 * BAY;
+    let wUls: float = 1.35 * gk + 1.5 * qk;
+    let wSls: float = gk + qk;
+    let mass: float = (gk + PSI_FREQ * qk) / 9.81;
+
+    // The checks, by formula
+    let r = { gk: gk, qk: qk };
+    r.mEd = wUls * L * L / 8.0;
+    r.mRd = W_EL * FY / GAMMA_M0;
+    r.vEd = wUls * L / 2.0;
+    r.vRd = A_V * FY / (Math.Sqrt(3.0) * GAMMA_M0);
+    r.dMm = 5.0 * wSls * L * L * L * L / (384.0 * E * I_Y) * 1000.0;
+    r.dLim = L * 1000.0 / 250.0;
+    r.f = Math.PI / (2.0 * L * L) * Math.Sqrt(E * I_Y / mass);
+    r.uM = r.mEd / r.mRd;
+    r.uV = r.vEd / r.vRd;
+    r.uD = r.dMm / r.dLim;
+    r.uF = F_MIN / r.f;
+    r.uMax = Math.MaxF(Math.MaxF(r.uM, r.uV), Math.MaxF(r.uD, r.uF));
+
+    // The same two, numerically
+    let steps = 240;
+    let line = deflectionLine(nm, wSls, steps);
+    r.dMmOde = line.y[steps / 2][0] * 1000.0;
+    r.dAgree = line.ok && Math.AbsF(r.dMmOde - r.dMm) < 1e-6 * r.dMm;
+    r.n = 59;
+    r.fFd = firstFrequency(la, mass, r.n);
+    r.fAgree = Math.AbsF(r.fFd - r.f) < 1e-3 * r.f;
+
+    Console.WriteLine("Floor beam B12: IPE 300, S355, " + f2(L) + " m simply supported, " + f2(BAY) + " m bays");
+    Console.WriteLine("");
+    Console.WriteLine(String.Format("{0,-28}{1,14}{2,16}{3,8}", "check", "design", "limit", "util"));
+    Console.WriteLine(String.Format("{0,-28}{1,10:F2} kNm{2,12:F2} kNm{3,8:F2}  {4}", "bending (ULS)",
+                                    r.mEd / 1000.0, r.mRd / 1000.0, r.uM, verdict(r.uM)));
+    Console.WriteLine(String.Format("{0,-28}{1,10:F2} kN {2,12:F2} kN {3,8:F2}  {4}", "shear (ULS)",
+                                    r.vEd / 1000.0, r.vRd / 1000.0, r.uV, verdict(r.uV)));
+    Console.WriteLine(String.Format("{0,-28}{1,10:F2} mm {2,12:F2} mm {3,8:F2}  {4}", "deflection (SLS)",
+                                    r.dMm, r.dLim, r.uD, verdict(r.uD)));
+    Console.WriteLine(String.Format("{0,-28}{1,10:F2} Hz {2,12:F2} Hz {3,8:F2}  {4}", "first frequency (>= limit)",
+                                    r.f, F_MIN, r.uF, verdict(r.uF)));
+    Console.WriteLine("");
+    Console.WriteLine("Runge-Kutta deflection " + f3(r.dMmOde) + " mm vs 5wL^4/384EI " + f3(r.dMm) + " mm: " +
+                      (r.dAgree ? "agree" : "DISAGREE"));
+    Console.WriteLine("Finite-difference frequency " + f3(r.fFd) + " Hz vs closed form " + f3(r.f) + " Hz: " +
+                      (r.fAgree ? "agree" : "DISAGREE"));
+
+    // Build, rebuild, compare
+    let pdf: block = buildReport(r, line);
+    let digest: string = Hash.Sha256(pdf);
+    let again: string = Hash.Sha256(buildReport(r, line));
+    let path: string = Os.TempDir() + "beam_report.pdf";
+    File.WriteAllBytes(path, pdf);
+    Console.WriteLine("");
+    Console.WriteLine("Report: " + path + ", " + str(len(pdf)) + " bytes");
+    Console.WriteLine("Rebuilt from the same input: " + (again == digest ? "identical bytes" : "DIFFERENT bytes"));
+    Console.WriteLine("SHA-256 " + digest);
+
+    // Sign the digest; the signature travels beside the PDF.
+    let key = Crypto.Ed25519KeyPair();
+    let signed: string = "sha256:" + digest;
+    let sig = { file: "beam_report.pdf", sha256: digest, alg: "Ed25519", publicKey: key.PublicKey,
+                signature: Crypto.Ed25519Sign(key.SecretKey, signed) };
+    File.WriteText(path + ".sig", Json.Stringify(sig));
+    Console.WriteLine("Signed: " + path + ".sig");
+
+    // What the recipient does: hash the PDF they have, check it against the signature.
+    let check = Json.Parse(File.ReadText(path + ".sig"));
+    let received: block = File.ReadAllBytes(path);
+    let ok: bool = Crypto.Ed25519Verify(check.signature, check.publicKey, "sha256:" + Hash.Sha256(received));
+    Console.WriteLine("Recipient's check of the PDF: " + (ok ? "signature valid" : "INVALID"));
+
+    let tampered: block = Buffer.Slice(received, 0, len(received));
+    tampered[len(tampered) / 2] = tampered[len(tampered) / 2] ^ 1;
+    let bad: bool = Crypto.Ed25519Verify(check.signature, check.publicKey, "sha256:" + Hash.Sha256(tampered));
+    Console.WriteLine("Same check, one bit changed: " + (bad ? "ACCEPTED" : "rejected"));
+
+    if (!r.dAgree || !r.fAgree || again != digest || !ok || bad) { return 1; }
+    return 0;
+}

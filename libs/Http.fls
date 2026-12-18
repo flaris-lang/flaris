@@ -91,10 +91,12 @@
 //   maxBodyBytes - the largest response body accepted, after decompression
 //                as well; a larger one fails the request (nil) and closes
 //                its connection. Default 64 MiB for Request and the verbs,
-//                none for Open (a stream holds only a chunk at a time);
+//                none for Open (Chunk holds one piece at a time; Line and
+//                Event hold one line or event, which fails the stream past
+//                maxBodyBytes, or past 64 MiB without one);
 //                0 for no limit
-// A response head of more than 1000 lines fails the request (nil), and so
-// does a gzip or deflate body that does not decode.
+// A response head of more than 1000 lines or 1 MiB fails the request (nil),
+// and so does a gzip or deflate body that does not decode.
 //   follow     - true (default) follows redirects; false returns every 3xx
 //                as the response; a function is called with the absolute
 //                URL of each hop Http would follow, and false from it
@@ -229,6 +231,8 @@ global ContentType = {
 
 const HTTP_MAX_BODY  = 67108864;   // default maxBodyBytes of a buffered response: 64 MiB
 const HTTP_MAX_LINES = 1000;       // status and header lines in one response head
+const HTTP_MAX_HEAD  = 1048576;    // bytes of those lines: 1 MiB, between HttpServer's 64 KiB and Go's 10 MB
+const HTTP_TOKEN     = """^[-!#$%&'*+.^_`|~0-9A-Za-z]+$""";   // RFC 9110 token: a request method
 
 // --------------------------------------------------------
 //  Pluggable transport
@@ -281,7 +285,8 @@ class Http {
     // --------------------------------------------------------
 
     // Parse a hex chunk-size line (e.g. "1a" -> 26); a ";ext" after the digits
-    // is ignored. -1 when the line does not start with a hex digit.
+    // is ignored. -1 when the line does not start with a hex digit, or has
+    // more than 15 of them.
     // Uses s[i] byte indexing (returns int) to avoid char/string type issues.
     fn static _parseHexSize(line: string) {
         let n = 0;
@@ -293,6 +298,7 @@ class Http {
             else if (b >= 97 && b <= 102) { d = b - 87; }  // 'a'-'f'
             else if (b >= 65 && b <= 70)  { d = b - 55; }  // 'A'-'F'
             if (d < 0) { break; }
+            if (i == 15) { return -1; }   // a 16th digit could wrap the 64-bit size to 0 or a small one
             n = n * 16 + d;
             i++;
         }
@@ -476,13 +482,16 @@ class Http {
 
     // Build the full request (headers + body): a string, or a block when the
     // body is a block. nil if any component carries a CR/LF that would inject a
-    // header or split the request. `close` asks the server to close the
-    // connection after this response, unless the caller set Connection itself;
+    // header or split the request, or the method is not an RFC 9110 token.
+    // `close` asks the server to close the connection after this response,
+    // unless the caller set Connection itself;
     // `gzip` asks for a compressed body, unless the caller set Accept-Encoding;
     // `extra` is header lines of the engine's own, CRLF-terminated.
     fn static _buildRequestStr(method, path, host, body, contentType, userHeaders, close: bool, gzip: bool, extra: string) {
         if (String.Contains(path, '\r') || String.Contains(path, '\n') ||
-            String.Contains(host, '\r') || String.Contains(host, '\n')) {
+            String.Contains(host, '\r') || String.Contains(host, '\n') ||
+            !Regex.IsMatch(method, HTTP_TOKEN) ||
+            (contentType != nil && (String.Contains(contentType, '\r') || String.Contains(contentType, '\n')))) {
             return nil;
         }
         if (userHeaders != nil) {
@@ -991,12 +1000,13 @@ class Http {
     // Status line and header block. Interim 1xx responses, and empty lines
     // before a status line, are read past. nil when the connection ends first,
     // the status line is malformed or the head runs past HTTP_MAX_LINES lines
-    // (interim responses included); x.quiet then tells whether the
-    // connection ended before a single response byte.
+    // or HTTP_MAX_HEAD bytes (interim responses included); x.quiet then tells
+    // whether the connection ended before a single response byte.
     fn static _head(x) {
         x.quiet = false;
         var any = false;
         var lines = 0;
+        var bytes = 0;
         while (true) {
             lines++;
             if (lines > HTTP_MAX_LINES) { return nil; }
@@ -1006,6 +1016,8 @@ class Http {
                 x.quiet = !any && why != 1 && why != 7;
                 return nil;
             }
+            bytes += len(statusLine);
+            if (bytes > HTTP_MAX_HEAD) { return nil; }
             if (len(statusLine) == 0) { continue; }
             any = true;
             let sp = String.IndexOf(statusLine, ' ');
@@ -1019,12 +1031,18 @@ class Http {
             let setCookies = [];
             var line = Http._line(x);
             var last = nil;
+            var folded = nil;   // last's value and fold lines, joined once rather than re-copied per line
             while (line != nil && len(line) > 0) {
                 let c = String.IndexOf(line, ':');
                 if (line[0] == ' ' || line[0] == '\t') {
                     // obs-fold (RFC 9112 5.2): the line goes on the value before it, after a space.
-                    if (last != nil) { hdrs[last] = String.Trim(hdrs[last] + " " + String.Trim(line)); }
+                    let more = String.Trim(line);
+                    if (last != nil && len(more) > 0) {
+                        if (folded == nil) { folded = [hdrs[last]]; }
+                        Array.Append(folded, more);
+                    }
                 } else if (c > 0) {
+                    if (folded != nil) { hdrs[last] = String.Trim(String.Join(folded, " ")); folded = nil; }
                     let k = String.ToLower(String.Left(line, c));
                     let v = String.Trim(String.Substr(line, c + 1));
                     hdrs[k] = v;
@@ -1032,9 +1050,11 @@ class Http {
                     if (k == "set-cookie") { Array.Append(setCookies, v); }
                 }
                 lines++;
-                if (lines > HTTP_MAX_LINES) { return nil; }
+                bytes += len(line);
+                if (lines > HTTP_MAX_LINES || bytes > HTTP_MAX_HEAD) { return nil; }
                 line = Http._line(x);
             }
+            if (folded != nil) { hdrs[last] = String.Trim(String.Join(folded, " ")); }
             if (line == nil) { x.cut = true; }
             if (status >= 200 || status == 101) {
                 return { status: status, version: String.Left(statusLine, sp),
@@ -1784,7 +1804,8 @@ class Http {
 //                           line may have no terminator
 //   Event() -> object|nil   the next server-sent event (see SseParser)
 //   ReadAll() -> string|nil the rest of the body
-// One stream is read one way: Line and Event keep what they have read ahead.
+// One stream is read one way: Line and Event keep what they have read ahead,
+// one line or event at most maxBodyBytes long (64 MiB without it).
 // The body is not decompressed - Open does not ask for gzip. Each read waits
 // at most the read timeout (readTimeoutMs, else timeoutMs; 0 waits as long
 // as it takes), and the request's deadlineMs covers the whole body.
@@ -1793,7 +1814,8 @@ class Http {
 //   IsDone() -> bool        the body has been read to its end, or failed
 //   Error()  -> string|nil  why the body ended early: "timeout", "deadline",
 //                           "closed" (the connection ended first),
-//                           "malformed" or "too large" (past maxBodyBytes);
+//                           "malformed" or "too large" (past maxBodyBytes,
+//                           or a line or event past 64 MiB without it);
 //                           nil while all is well
 //   Retry()  -> int|nil     the reconnection time the event stream asked for
 // =============================================================================
@@ -1909,15 +1931,29 @@ class HttpStream
         return this._finish();
     }
 
+    // A line or event still open past HTTP_MAX_BODY fails the stream; with a
+    // maxBodyBytes, Chunk has already held the whole body to it.
+    fn _overLong(n: int): bool {
+        if (n <= HTTP_MAX_BODY || _x == nil || _x.cap > 0) { return false; }
+        this._fail("too large");
+        return true;
+    }
+
     fn Line() {
+        var from = _pos;   // _buf holds no line end between _pos and here
         while (true) {
-            let nl = String.IndexOfFrom(_buf, "\n", _pos);
+            let nl = String.IndexOfFrom(_buf, "\n", from);
             if (nl >= 0) {
                 var end = nl;
                 if (end > _pos && _buf[end - 1] == 13) { end--; }
                 let line = String.Substr(_buf, _pos, end - _pos);
                 _pos = nl + 1;
                 return line;
+            }
+            if (this._overLong(len(_buf) - _pos)) {
+                _buf = "";
+                _pos = 0;
+                return nil;
             }
             let more = this.Chunk();
             if (more == nil) {
@@ -1926,8 +1962,13 @@ class HttpStream
                 _pos = 0;
                 return rest;
             }
-            _buf = (_pos < len(_buf) ? String.Substr(_buf, _pos) : "") + more;
-            _pos = 0;
+            // Drop the lines handed out once they are half of _buf; the rest grows in place.
+            if (_pos * 2 > len(_buf)) {
+                _buf = String.Substr(_buf, _pos);
+                _pos = 0;
+            }
+            from = len(_buf);
+            _buf += more;
         }
     }
 
@@ -1941,6 +1982,7 @@ class HttpStream
             if (more == nil) { return nil; }
             _events = _sse.Feed(more);
             _next = 0;
+            if (len(_events) == 0 && this._overLong(len(_sse._buf) + len(_sse._data))) { return nil; }
         }
         let ev = _events[_next];
         _next++;
@@ -1996,38 +2038,37 @@ class SseParser
 
     fn Feed(text: string): array {
         let out = [];
-        var s = _buf + text;
-        _buf = "";
+        var pos = 0;
+        var from = len(_buf);   // the text kept from the last piece holds no line end
+        _buf += text;           // in place: a long line arriving in pieces is not re-copied per piece
         if (!_started) {
             // Wait for three bytes: a byte order mark can arrive in pieces.
-            if (len(s) < 3 && String.StartsWith("\uFEFF", s)) {
-                _buf = s;
-                return out;
-            }
+            if (len(_buf) < 3 && String.StartsWith("\uFEFF", _buf)) { return out; }
             _started = true;
-            if (String.StartsWith(s, "\uFEFF")) { s = String.Substr(s, 3); }
+            if (String.StartsWith(_buf, "\uFEFF")) { pos = 3; }
+            from = pos;
         }
-        let n = len(s);
-        var pos = 0;
+        let n = len(_buf);
         if (_cr && n > 0) {
-            if (s[0] == 10) { pos = 1; }
+            if (_buf[0] == 10) { pos = 1; }
             _cr = false;
         }
         while (pos < n) {
-            let e = String.IndexOfAnyFrom(s, "\r\n", pos);
+            let e = String.IndexOfAnyFrom(_buf, "\r\n", pos > from ? pos : from);
             if (e < 0) { break; }
-            let line = String.Substr(s, pos, e - pos);
+            let line = String.Substr(_buf, pos, e - pos);
             pos = e + 1;
-            if (s[e] == 13) {
+            if (_buf[e] == 13) {
                 if (pos < n) {
-                    if (s[pos] == 10) { pos++; }
+                    if (_buf[pos] == 10) { pos++; }
                 } else {
                     _cr = true;
                 }
             }
             this._line(line, out);
         }
-        if (pos < n) { _buf = String.Substr(s, pos); }
+        if (pos >= n) { _buf = ""; }
+        else if (pos > 0) { _buf = String.Substr(_buf, pos); }
         return out;
     }
 

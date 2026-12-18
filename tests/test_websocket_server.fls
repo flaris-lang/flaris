@@ -27,8 +27,9 @@ fn checkEq(actual, expected, msg) {
     }
 }
 
-fn buildServer() {
-    let srv = new HttpServer({ port: 0, idleTimeoutMs: 1000, readTimeoutMs: 3000 });
+// `tls`: AcceptTls options for wss://, nil for ws://.
+fn buildServer(tls) {
+    let srv = new HttpServer({ port: 0, idleTimeoutMs: 1000, readTimeoutMs: 3000, tls: tls });
 
     // Still an ordinary HTTP server alongside the upgrade route.
     srv.Get("/plain", fn(_req, res) { res.Text("http"); });
@@ -66,6 +67,18 @@ fn buildServer() {
         let bad = Buffer.Create(4, 1);
         bad[0] = 0xC1; bad[1] = 0x02; bad[2] = 104; bad[3] = 105;
         Stream.WriteAll(sock, bad);
+        Fiber.Sleep(500);
+        if (Stream.IsOpen(sock)) { Stream.Close(sock); }
+    });
+    // A well-formed text frame "hi", but masked: a server never masks (RFC 6455 5.1).
+    srv.Get("/ws-masked", fn(req, res) {
+        let sock = res.Hijack();
+        let ws = Ws.Accept(sock, req.headers);
+        if (ws == nil) { return; }
+        let masked = Buffer.Create(8, 1);
+        masked[0] = 0x81; masked[1] = 0x82; masked[2] = 1; masked[3] = 2; masked[4] = 3; masked[5] = 4;
+        masked[6] = 104 ^ 1; masked[7] = 105 ^ 2;
+        Stream.WriteAll(sock, masked);
         Fiber.Sleep(500);
         if (Stream.IsOpen(sock)) { Stream.Close(sock); }
     });
@@ -198,6 +211,12 @@ fn test_idle_and_protocol_errors() {
     check(threw, "a frame with RSV bits raises");
     checkEq(wb.IsOpen(), false, "... and the connection is closed");
     checkEq(wb.CloseCode(), 1002, "... with 1002, protocol error");
+
+    let wm = WebSocket.Connect("127.0.0.1", gPort, "/ws-masked", nil, false);
+    threw = false;
+    try { wm.Receive(); } catch (_e) { threw = true; }
+    check(threw, "a masked frame from the server raises");
+    checkEq(wm.CloseCode(), 1002, "... with 1002, protocol error");
     return 0;
 }
 
@@ -315,9 +334,59 @@ fn test_abrupt_disconnect() {
     return 0;
 }
 
+// A self-signed certificate for localhost as a PKCS#12 bundle (password
+// "pw"), or nil when openssl is missing or this build cannot serve TLS.
+fn tlsFixture() {
+    if (!Stream.TlsServerAvailable() || Os.Which("openssl") == nil) { return nil; }
+    let dir = Path.Combine(Os.TempDir(), "flaris-ws-tls-" + str(Os.Pid()));
+    Directory.Create(dir);
+    let f = { dir: dir, key: Path.Combine(dir, "key.pem"), cert: Path.Combine(dir, "cert.pem"), p12: Path.Combine(dir, "server.p12") };
+    let req = Os.RunEx("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-keyout", f.key, "-out", f.cert, "-days", "2", "-nodes",
+                                   "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"]);
+    let p12 = (req != nil && req.Exit == 0) ? Os.RunEx("openssl", ["pkcs12", "-export", "-out", f.p12, "-inkey", f.key, "-in", f.cert, "-passout", "pass:pw"]) : nil;
+    if (p12 == nil || p12.Exit != 0) { tlsCleanup(f); return nil; }
+    return f;
+}
+
+fn tlsCleanup(f) {
+    foreach (p in [f.key, f.cert, f.p12]) { if (File.Exists(p)) { File.Delete(p); } }
+    Directory.Delete(f.dir);
+}
+
+fn test_wss() {
+    Console.WriteLine("== wss:// ==");
+    let f = tlsFixture();
+    if (f == nil) { Console.WriteLine("  skipped: no openssl, or no TLS server in this build"); return 0; }
+    let srv = buildServer({ pkcs12File: f.p12, password: "pw", handshakeTimeoutMs: 3000 });
+    let port = srv.ListenAsync();
+
+    var refused = false;
+    try { WebSocket.Connect("127.0.0.1", port, "/ws", nil, true); } catch (_e) { refused = true; }
+    check(refused, "a self-signed certificate is refused by default");
+
+    var ws = nil;
+    try { ws = WebSocket.Connect("127.0.0.1", port, "/ws", nil, { insecure: true, timeoutMs: 5000 }); }
+    catch (e) { Console.Error("  ", e); }
+    check(ws != nil && ws.IsOpen(), "connects with Stream.ConnectTls options as `secure`");
+    if (ws != nil) {
+        ws.SendText("over tls");
+        let m = ws.ReceiveWhenReady(4000);
+        checkEq(m == nil ? nil : m.Text, "echo:over tls", "text echoed over TLS");
+        let b = Buffer.Create(70001, 1);
+        iter (i from 0 to 70001) { b[i] = (i * 31 + 7) & 255; }
+        ws.SendBinary(b);
+        let mb = ws.ReceiveWhenReady(4000);
+        check(mb != nil && Buffer.Equals(mb.Payload, b), "a 70001-byte binary frame round-trips over TLS");
+        ws.Close(1000, "done");
+    }
+    srv.Stop();
+    tlsCleanup(f);
+    return 0;
+}
+
 fn Main() {
     Console.WriteLine("=== WebSocket server tests ===");
-    let srv = buildServer();
+    let srv = buildServer(nil);
     gPort = srv.ListenAsync();
 
     test_handshake_and_echo();
@@ -327,6 +396,7 @@ fn Main() {
     test_idle_and_protocol_errors();
     test_message_limit();
     test_abrupt_disconnect();
+    test_wss();
 
     Console.WriteLine("==============================");
     Console.WriteLine("Tests run:", testsRun, " failed:", testsFailed);

@@ -190,8 +190,9 @@ fn greeting() {
                   msg("K", [be32(GREETING_PID), be32(GREETING_SECRET)]), ready("I")]);
 }
 
-// The server side of SCRAM-SHA-256: true when the client proved the password.
-fn scramServer(c, password: string, badSignature: bool): bool {
+// The server side of SCRAM-SHA-256: true when the client proved the password. mode "scram-badsig" sends a wrong
+// server signature, "scram-nofinal" none (AuthenticationOk straight after the client's proof).
+fn scramServer(c, password: string, mode: string): bool {
     Stream.WriteAll(c, msg("R", [be32(10), cstr("SCRAM-SHA-256"), 0]));
     let init = readTyped(c);
     if (init == nil) { return false; }
@@ -218,14 +219,15 @@ fn scramServer(c, password: string, badSignature: bool): bool {
         Stream.WriteAll(c, errorResp({ S: "FATAL", C: "28P01", M: "password authentication failed for user \"app\"" }));
         return false;
     }
+    if (mode == "scram-nofinal") { return true; }
     let serverSig = Crypto.HmacSha256(Crypto.HmacSha256(salted, "Server Key", true), authMessage, true);
-    if (badSignature) { serverSig[0] = serverSig[0] ^ 1; }
+    if (mode == "scram-badsig") { serverSig[0] = serverSig[0] ^ 1; }
     Stream.WriteAll(c, msg("R", [be32(12), "v=" + Util.Base64Encode(serverSig)]));
     return true;
 }
 
 // A scripted PostgreSQL. opts: ssl ("N", "S" or nil: no SSLRequest expected),
-// auth ("trust", "cleartext", "md5", "scram", "scram-badsig", "gss",
+// auth ("trust", "cleartext", "md5", "scram", "scram-badsig", "scram-nofinal", "gss",
 // "reject"), steps. Each step reads frontend messages up to a Query, Sync
 // or Terminate, then sends: a block, an array of blocks written 15 ms apart,
 // "close", or { send, pause, split, close } (split: write in pieces of that
@@ -270,8 +272,8 @@ fn fakePg(opts): int {
             Stream.WriteAll(c, (auth == "md5") ? msg("R", [be32(5), "salt"]) : msg("R", [be32(3)]));
             let pw = readTyped(c);
             if (pw == nil) { Stream.Close(c); return; }
-        } else if (auth == "scram" || auth == "scram-badsig") {
-            ok = scramServer(c, FAKE_PASSWORD, auth == "scram-badsig");
+        } else if (String.StartsWith(auth, "scram")) {
+            ok = scramServer(c, FAKE_PASSWORD, auth);
         } else if (auth == "gss") {
             Stream.WriteAll(c, msg("R", [be32(7)]));
             ok = false;
@@ -279,7 +281,10 @@ fn fakePg(opts): int {
             Stream.WriteAll(c, errorResp({ S: "FATAL", V: "FATAL", C: "28P01", M: "password authentication failed for user \"app\"" }));
             ok = false;
         }
-        if (ok) { Stream.WriteAll(c, greeting()); }
+        if (ok && Object.TryGet(opts, "trickle", false) == true) {          // the greeting a byte every 20 ms
+            let g = greeting();
+            iter (i from 0 to len(g)) { if (Stream.WriteAll(c, Buffer.Slice(g, i, 1)) != true) { break; } Fiber.Sleep(20); }
+        } else if (ok) { Stream.WriteAll(c, greeting()); }
         else { Fiber.Sleep(100); Stream.Close(c); return; }
         foreach (step in Object.TryGet(opts, "steps", [])) {
             var done = false;
@@ -380,6 +385,15 @@ fn test_startup() {
     let bad = raised(fn() { PgWire.Connect(connTo(fakePg({ auth: "scram-badsig" }), nil)); });
     checkEq(kindOf(bad), "auth", "a server that cannot prove the password: auth");
     check(bad != nil && String.Contains(bad.Error, "signature"), "named as a signature mismatch");
+    let skip = raised(fn() { PgWire.Connect(connTo(fakePg({ auth: "scram-nofinal" }), nil)); });
+    checkEq(kindOf(skip), "protocol", "AuthenticationOk without the SCRAM server signature: protocol");
+    let t0 = Time.Millis();
+    let slow = raised(fn() { PgWire.Connect(connTo(fakePg({ trickle: true }), { connectTimeoutMs: 200 })); });
+    checkEq(kindOf(slow), "timeout", "a greeting trickled a byte every 20 ms: timeout");
+    check(Time.Millis() - t0 < 600, "after connectTimeoutMs, not when the last byte arrives");
+    let unlimited = PgWire.Connect(connTo(fakePg({}), { connectTimeoutMs: 0 }));
+    checkEq(unlimited.ServerParameter("server_version"), "16.0-fake", "connectTimeoutMs 0: no limit");
+    unlimited.Close();
     let rej = raised(fn() { PgWire.Connect(connTo(fakePg({ auth: "reject" }), nil)); });
     checkEq([kindOf(rej), rej.SqlState, rej.Severity], ["auth", "28P01", "FATAL"], "an ErrorResponse at login: auth with SQLSTATE");
     checkEq(kindOf(raised(fn() { PgWire.Connect(connTo(fakePg({ auth: "gss" }), nil)); })), "auth", "GSSAPI: unsupported, auth");
@@ -392,6 +406,10 @@ fn test_startup() {
     c4.Close();
     let e5 = raised(fn() { PgWire.Connect(connTo(fakePg({ ssl: "N" }), { sslmode: "require" })); });
     checkEq(kindOf(e5), "tls", "require and a server without TLS: tls");
+    _fe = [];
+    let e6 = raised(fn() { PgWire.Connect(connTo(fakePg({ ssl: "N", auth: "cleartext" }), { sslmode: "prefer" })); });
+    checkEq(kindOf(e6), "auth", "prefer, refused TLS, then a cleartext password request: auth");
+    checkEq(len(feOf("p")), 0, "... and the password is not sent");
     checkEq(kindOf(raised(fn() { PgWire.Connect(connTo(1, { sslmode: "sometimes" })); })), "connect", "an unknown sslmode");
     let lp = listenLoopback();
     Stream.Close(lp[0]);
@@ -556,6 +574,24 @@ fn test_failures() {
     }
 }
 
+// Values no PostgreSQL sends come back as their text instead of raising: an array deeper than its 6 dimensions,
+// json past Json.Parse's size cap.
+fn test_hostile_values() {
+    Console.WriteLine("== fake server: values that do not decode ==");
+    let six = String.Repeat("{", 6) + "1" + String.Repeat("}", 6);
+    let seven = String.Repeat("{", 7) + "1" + String.Repeat("}", 7);
+    let huge = "[" + String.Repeat("0,", 4200000) + "0]";
+    let p = fakePg({ steps: [bytes([rowDesc([["six", 1007], ["seven", 1007], ["deep", 1009], ["js", 114]]),
+                                    dataRow([six, seven, String.Repeat("{", 100000), huge]), complete("SELECT 1"), ready("I")])] });
+    let db = PgWire.Connect(connTo(p, nil));
+    let row = db.Query("SELECT 1")[0];
+    checkEq(row.six[0][0][0][0][0][0], 1, "an int[] of 6 dimensions decodes");
+    checkEq(row.seven, seven, "7 dimensions: the text");
+    checkEq(len(row.deep), 100000, "100000 open braces: the text");
+    checkEq(len(row.js), len(huge), "json past the parser's size cap: the text");
+    db.Close();
+}
+
 fn test_sharing() {
     Console.WriteLine("== fake server: one connection, several fibers ==");
     let one = fn(v) { return bytes([rowDesc([["v", 23]]), dataRow([v]), complete("SELECT 1"), ready("I")]); };
@@ -621,6 +657,9 @@ fn test_tls() {
     let p2 = PgWire.Connect(connTo(fakePg({ ssl: "S", p12: f.p12, steps: [one] }), { sslmode: "prefer", timeoutMs: 2000 }));
     checkEq(p2.IsEncrypted(), true, "prefer takes TLS when offered");
     p2.Close();
+    let p3 = PgWire.Connect(connTo(fakePg({ ssl: "S", p12: f.p12, auth: "cleartext", steps: [one] }), { sslmode: "prefer", timeoutMs: 2000 }));
+    checkEq(p3.QueryValue("SELECT 'over tls'"), "over tls", "a cleartext password goes through TLS");
+    p3.Close();
     let strict = raised(fn() { PgWire.Connect(connTo(fakePg({ ssl: "S", p12: f.p12 }), { sslmode: "verify-full", timeoutMs: 2000 })); });
     checkEq(kindOf(strict), "tls", "verify-full refuses a self-signed certificate");
     tlsCleanup(f);
@@ -877,6 +916,7 @@ fn async Main() {
     test_extended_wire();
     test_errors();
     test_failures();
+    test_hostile_values();
     test_sharing();
     test_tls();
     let url = liveUrl();

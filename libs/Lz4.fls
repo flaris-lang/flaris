@@ -1,0 +1,377 @@
+// Lz4.fls - LZ4 compression and decompression in pure Flaris: the frame format (`lz4` CLI, Kafka, ClickHouse),
+//   the raw block format, skippable frames and the legacy frame of the Linux kernel (`lz4 -l`). Class: Lz4.
+// Version: 1.0
+// Category: zip
+// Keywords: compress decompress lz4 frame block legacy xxhash kafka clickhouse
+//
+// LZ4 trades ratio for speed: byte-aligned literals and back-references, no
+// entropy coder. Written from lz4_Block_format.md and lz4_Frame_format.md;
+// checksums are xxHash32 (Hash.Xxhash32 with seed 0).
+//
+// Usage:
+//   import { Lz4 } from library("Lz4", "1.0");
+//
+//   let z    = Lz4.Compress(data);                 // one LZ4 frame: what `lz4 -d` reads
+//   let back = Lz4.Decompress(z);                  // block, or nil
+//   let some = Lz4.Decompress(z, 1048576);         // nil when the output would pass 1 MiB
+//
+//   let raw  = Lz4.CompressBlock(data);            // bare block: store len(data) yourself
+//   let orig = Lz4.DecompressBlock(raw, len(data));
+//
+// API (data: a string, or a block - a block with multi-byte elements is read
+// as its raw bytes, so Buffer.Create(8, 4) is 32 bytes, as in Deflate):
+//   Lz4.Compress(data)              -> block: one frame. Fixed choices, no options: independent blocks of
+//                                      at most 4 MiB (BD = 7), content size in the header, content checksum
+//                                      on, no block checksums; a block that does not shrink is stored raw.
+//   Lz4.Decompress(data, maxBytes?) -> block: every frame in order, contents concatenated. Reads LZ4 frames
+//                                      with any block size, linked or independent blocks, block and content
+//                                      checksums (verified), content size (must match), raw blocks; skips
+//                                      skippable frames (magic 0x184D2A50..5F); reads legacy frames (magic
+//                                      0x184C2102, ended by end of input, the next frame's magic, or a zero
+//                                      block size as the kernel writes). maxBytes replaces the output cap.
+//   Lz4.CompressBlock(data)         -> block in the raw block format (no header, no sizes).
+//   Lz4.DecompressBlock(data, size) -> block of exactly `size` bytes.
+//
+// Error contract: nothing raises. Every call returns nil for a wrong argument
+// type and for input over the limits; Decompress and DecompressBlock return
+// nil for malformed, truncated or unsupported input: a bad magic, version,
+// reserved bit or header checksum, a Dictionary_ID (not supported), a block
+// over its frame's block size, a checksum or content-size mismatch, bytes
+// after the last frame that do not start another one, an offset of 0 or
+// before the start of the output (or of the block, for independent blocks),
+// a block that does not end right after a literal run. DecompressBlock also
+// returns nil when the block does not decode to exactly `size` bytes. Empty
+// input is not a frame (nil); a stream of only skippable frames decodes to an
+// empty block. The empty raw block is the one byte 0x00.
+//
+// Limits: one-shot input of at most 2^28 bytes (256 MiB) to every call.
+// Decompress caps its output at 256 MiB; maxBytes (an int > 0) replaces the
+// cap, lower or higher, but counts as 1 GiB above that (Hash.Xxhash32, which
+// checks the content, takes at most 1 GiB); nil or <= 0 keeps the default.
+// DecompressBlock's size must be an int in 0..2^28. A frame's content size of
+// 2^32 or more is refused. The encoder is greedy, single-pass, with one hash
+// table keyed by 5 bytes, matching 4 or more (LZ4's fast mode, acceleration 1);
+// it keeps the block format's end rules (the last 5 bytes are literals, the last
+// match starts at least 12 bytes before the end of the block). Its output is
+// 0-4% larger than `lz4 -1` (lz4 1.11, measured on text, binary and mixed data);
+// there is no high-compression mode and no dictionary support.
+
+const LZ4_MAGIC = 0x184D2204;
+const LZ4_LEGACY = 0x184C2102;
+const LZ4_SKIP = 0x184D2A50;         // skippable frames: the low 4 bits are free
+const LZ4_MAX_IN = 268435456;        // 2^28: input to one call; DecompressBlock's largest size
+const LZ4_MAX_OUT = 268435456;       // Decompress's default output cap
+const LZ4_BLOCK = 4194304;           // Compress's block size (BD = 7)
+const LZ4_LEGACY_BLOCK = 8388608;    // a legacy block decodes to at most 8 MiB
+const LZ4_LEGACY_CMAX = 8421520;     // and is at most compressBound(8 MiB) = 8 MiB + 8 MiB / 255 + 16 bytes
+const LZ4_HBITS = 14;                // encoder hash table: 2^14 entries
+const LZ4_HMUL = 0x9E3779B;          // < 2^28, so a 32-bit sequence times it stays below 2^60 (unboxed)
+const LZ4_HMUL5 = 0x2F5B;            // spreads the 5th byte: a 4-byte key keeps only the latest, often short, repeat
+
+// A string or block as a byte block, or nil (wrong type, over LZ4_MAX_IN).
+// The first element's string form gives the element size without copying
+// the whole block.
+fn _lz4Bytes(x) {
+    if (type(x) == Type.String) { return len(x) > LZ4_MAX_IN ? nil : Buffer.FromString(x); }
+    if (type(x) != Type.Block) { return nil; }
+    if (len(x) == 0) { return x; }
+    let es = len(Buffer.ToString(x, 0, 1));
+    if (len(x) * es > LZ4_MAX_IN) { return nil; }
+    if (es == 1) { return x; }
+    return Buffer.FromString(Buffer.ToString(x));
+}
+
+// ---------------------------------------------------------------------------
+//  Kernels (typed LEAF functions: the JIT compiles them)
+// ---------------------------------------------------------------------------
+
+// Compress src[s0, s0+n) as one block into dst from d0. Returns the offset
+// just past the block, or -1 when it would pass dCap (a conservative bound per
+// sequence). H holds position+1 per hash; entries before s0 are stale and
+// ignored, so one table serves consecutive independent blocks.
+fn _lz4Pack(src: block, s0: int, n: int, dst: block, d0: int, dCap: int, H: [int]): int {
+    let end: int = s0 + n;
+    let out: int = d0;
+    let anchor: int = s0;
+    let mask: int = (1 << LZ4_HBITS) - 1;
+    let sh: int = 36 - LZ4_HBITS;
+    if (n >= 13) {
+        let mfLimit: int = end - 12;     // a match starts at or before this
+        let mEnd: int = end - 5;         // and ends at or before this
+        H[(((Buffer.ReadU32At(src, s0) * LZ4_HMUL) >> sh) ^ (src[s0 + 4] * LZ4_HMUL5)) & mask] = s0 + 1;
+        let i: int = s0 + 1;
+        let miss: int = 0;
+        while (i <= mfLimit) {
+            let v: int = Buffer.ReadU32At(src, i);
+            let h: int = (((v * LZ4_HMUL) >> sh) ^ (src[i + 4] * LZ4_HMUL5)) & mask;   // 5 bytes, as LZ4 on 64-bit
+            let cand: int = H[h] - 1;
+            H[h] = i + 1;
+            if (cand >= s0 && i - cand <= 65535 && Buffer.ReadU32At(src, cand) == v) {
+                while (i > anchor && cand > s0 && src[i - 1] == src[cand - 1]) { i--; cand--; }
+                let m: int = 4;
+                while (i + m + 4 <= mEnd && Buffer.ReadU32At(src, cand + m) == Buffer.ReadU32At(src, i + m)) { m = m + 4; }
+                while (i + m < mEnd && src[cand + m] == src[i + m]) { m++; }
+                let lit: int = i - anchor;
+                if (out + lit + lit / 255 + m / 255 + 6 > dCap) { return -1; }
+                let ml: int = m - 4;
+                dst[out] = ((lit >= 15 ? 15 : lit) << 4) | (ml >= 15 ? 15 : ml);
+                out++;
+                if (lit >= 15) {
+                    let r: int = lit - 15;
+                    while (r >= 255) { dst[out] = 255; out++; r = r - 255; }
+                    dst[out] = r; out++;
+                }
+                if (lit > 16) { Buffer.Copy(src, anchor, dst, out, lit); }
+                else { iter (k from 0 to lit) { dst[out + k] = src[anchor + k]; } }
+                out = out + lit;
+                let off: int = i - cand;
+                dst[out] = off; dst[out + 1] = off >> 8;
+                out = out + 2;
+                if (ml >= 15) {
+                    let r2: int = ml - 15;
+                    while (r2 >= 255) { dst[out] = 255; out++; r2 = r2 - 255; }
+                    dst[out] = r2; out++;
+                }
+                i = i + m;
+                anchor = i;
+                // Two bytes back, as LZ4 does: the next match often starts inside this one's tail.
+                H[(((Buffer.ReadU32At(src, i - 2) * LZ4_HMUL) >> sh) ^ (src[i + 2] * LZ4_HMUL5)) & mask] = i - 1;
+                miss = 0;
+            } else {
+                i = i + 1 + (miss >> 6);         // acceleration: after 64 misses, skip ahead
+                miss++;
+            }
+        }
+    }
+    let last: int = end - anchor;
+    if (out + last + last / 255 + 2 > dCap) { return -1; }
+    dst[out] = (last >= 15 ? 15 : last) << 4;
+    out++;
+    if (last >= 15) {
+        let r3: int = last - 15;
+        while (r3 >= 255) { dst[out] = 255; out++; r3 = r3 - 255; }
+        dst[out] = r3; out++;
+    }
+    if (last > 0) { Buffer.Copy(src, anchor, dst, out, last); }
+    return out + last;
+}
+
+// Decode the block src[sp, send) into dst from `out`, never writing at or past
+// dEnd nor copying from before `low`. Returns the offset just past the output,
+// or -1 for a malformed block or one that would pass dEnd.
+fn _lz4Unpack(src: block, sp: int, send: int, dst: block, out: int, dEnd: int, low: int): int {
+    while (true) {
+        if (sp >= send) { return -1; }
+        let tok: int = src[sp];
+        sp++;
+        let lit: int = tok >> 4;
+        if (lit == 15) {
+            let b: int = 255;
+            while (b == 255) {
+                if (sp >= send) { return -1; }
+                b = src[sp]; sp++;
+                lit = lit + b;
+            }
+        }
+        if (lit > send - sp || lit > dEnd - out) { return -1; }
+        if (lit > 16) { Buffer.Copy(src, sp, dst, out, lit); }
+        else { iter (k from 0 to lit) { dst[out + k] = src[sp + k]; } }
+        sp = sp + lit;
+        out = out + lit;
+        if (sp == send) { return out; }
+        if (send - sp < 2) { return -1; }
+        let off: int = src[sp] | (src[sp + 1] << 8);
+        sp = sp + 2;
+        if (off == 0 || off > out - low) { return -1; }
+        let ml: int = (tok & 15) + 4;
+        if (ml == 19) {
+            let b2: int = 255;
+            while (b2 == 255) {
+                if (sp >= send) { return -1; }
+                b2 = src[sp]; sp++;
+                ml = ml + b2;
+            }
+        }
+        if (ml > dEnd - out) { return -1; }
+        let from: int = out - off;
+        if (off >= ml && ml > 16) { Buffer.Copy(dst, from, dst, out, ml); }
+        else { iter (k from 0 to ml) { dst[out + k] = dst[from + k]; } }
+        out = out + ml;
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Framing (cold: once per block or frame)
+// ---------------------------------------------------------------------------
+
+// dst, or a copy of its first `used` bytes in a block of at least `need`
+// bytes (doubling, but never past `limit`).
+fn _lz4Room(dst: block, used: int, need: int, limit: int): block {
+    if (need <= len(dst)) { return dst; }
+    let cap = len(dst) * 2;
+    if (cap > limit) { cap = limit; }
+    if (cap < need) { cap = need; }
+    let nb = Buffer.Create(cap, 1);
+    if (used > 0) { Buffer.Copy(dst, 0, nb, 0, used); }
+    return nb;
+}
+
+// Every frame of src, contents concatenated, at most `limit` bytes; nil on
+// any error. dst grows per block, to what that block can decode to at most.
+fn _lz4Frames(src: block, limit: int) {
+    let n = len(src);
+    if (n == 0) { return nil; }
+    var dst = Buffer.Create(0, 1);
+    var out = 0;
+    var at = 0;
+    while (at < n) {
+        if (at + 4 > n) { return nil; }
+        let magic = Buffer.ReadU32At(src, at);
+        if ((magic & 0xFFFFFFF0) == LZ4_SKIP) {
+            if (at + 8 > n || Buffer.ReadU32At(src, at + 4) > n - at - 8) { return nil; }
+            at = at + 8 + Buffer.ReadU32At(src, at + 4);
+        } else if (magic == LZ4_LEGACY) {
+            at = at + 4;
+            while (at < n) {
+                if (at + 4 > n) { return nil; }
+                let cs = Buffer.ReadU32At(src, at);
+                if (cs == LZ4_MAGIC || cs == LZ4_LEGACY || (cs & 0xFFFFFFF0) == LZ4_SKIP) { break; }
+                at = at + 4;
+                if (cs == 0) { break; }
+                if (cs > LZ4_LEGACY_CMAX || cs > n - at) { return nil; }
+                let dEnd = Math.Min(out + Math.Min(LZ4_LEGACY_BLOCK, cs * 255), limit);
+                dst = _lz4Room(dst, out, dEnd, limit);
+                out = _lz4Unpack(src, at, at + cs, dst, out, dEnd, out);
+                if (out < 0) { return nil; }
+                at = at + cs;
+            }
+        } else if (magic == LZ4_MAGIC) {
+            if (at + 7 > n) { return nil; }
+            let flg = src[at + 4];
+            let bd = src[at + 5];
+            // Version 01; reserved bits 0; bit 0 is a Dictionary_ID, not supported.
+            if ((flg >> 6) != 1 || (flg & 3) != 0 || (bd & 0x8F) != 0 || bd < 0x40) { return nil; }
+            let blockMax = 1 << (8 + 2 * (bd >> 4));
+            let dlen = (flg & 8) != 0 ? 10 : 2;
+            var p = at + 4 + dlen;
+            if (p >= n || ((Hash.Xxhash32(Buffer.Slice(src, at + 4, dlen), 0) >> 8) & 255) != src[p]) { return nil; }
+            p++;
+            let fStart = out;
+            var fEnd = limit;
+            if ((flg & 8) != 0) {
+                if (Buffer.ReadU32At(src, at + 10) != 0) { return nil; }
+                let size = Buffer.ReadU32At(src, at + 6);
+                if (size > limit - out) { return nil; }
+                fEnd = out + size;
+                if (size <= (n - p) * 255) { dst = _lz4Room(dst, out, fEnd, limit); }   // sized once, unless it lies
+            }
+            let bsum = (flg & 16) != 0 ? 4 : 0;
+            let linked = (flg & 32) == 0;
+            while (true) {
+                if (p + 4 > n) { return nil; }
+                let bs = Buffer.ReadU32At(src, p);
+                p = p + 4;
+                if (bs == 0) { break; }
+                let sz = bs & 0x7FFFFFFF;
+                if (sz > blockMax || sz + bsum > n - p) { return nil; }
+                if (bsum > 0 && Hash.Xxhash32(Buffer.Slice(src, p, sz), 0) != Buffer.ReadU32At(src, p + sz)) { return nil; }
+                let raw = sz != bs;
+                let dEnd = Math.Min(out + (raw ? sz : Math.Min(blockMax, sz * 255)), fEnd);
+                dst = _lz4Room(dst, out, dEnd, limit);
+                if (raw) {
+                    if (out + sz > dEnd) { return nil; }
+                    Buffer.Copy(src, p, dst, out, sz);
+                    out = out + sz;
+                } else {
+                    out = _lz4Unpack(src, p, p + sz, dst, out, dEnd, linked ? fStart : out);
+                    if (out < 0) { return nil; }
+                }
+                p = p + sz + bsum;
+            }
+            if ((flg & 8) != 0 && out != fEnd) { return nil; }
+            if ((flg & 4) != 0) {
+                if (p + 4 > n || Hash.Xxhash32(Buffer.Slice(dst, fStart, out - fStart), 0) != Buffer.ReadU32At(src, p)) { return nil; }
+                p = p + 4;
+            }
+            at = p;
+        } else {
+            return nil;
+        }
+    }
+    if (out == len(dst)) { return dst; }
+    return Buffer.Slice(dst, 0, out);
+}
+
+class Lz4 {
+
+    // One LZ4 frame holding `data`: independent 4 MiB blocks, content size,
+    // content checksum. nil for a wrong type or over 2^28 bytes.
+    fn static Compress(data): block {
+        let src = _lz4Bytes(data);
+        if (src == nil) { return nil; }
+        let n = len(src);
+        let dst = Buffer.Create(15 + (n / LZ4_BLOCK + 1) * 4 + n + 8, 1);
+        Buffer.WriteU32At(dst, 0, LZ4_MAGIC);
+        dst[4] = 0x6C;                          // version 01, independent blocks, content size, content checksum
+        dst[5] = 0x70;                          // block max size 4 MiB
+        Buffer.WriteU32At(dst, 6, n);
+        Buffer.WriteU32At(dst, 10, 0);
+        dst[14] = Hash.Xxhash32(Buffer.Slice(dst, 4, 10), 0) >> 8;
+        let H: [int] = Array.Create(1 << LZ4_HBITS, Type.Int);
+        var p = 15;
+        var off = 0;
+        while (off < n) {
+            let c = Math.Min(n - off, LZ4_BLOCK);
+            let e = _lz4Pack(src, off, c, dst, p + 4, p + 3 + c, H);
+            if (e < 0) {                        // did not shrink: store it raw
+                Buffer.WriteU32At(dst, p, c | 0x80000000);
+                Buffer.Copy(src, off, dst, p + 4, c);
+                p = p + 4 + c;
+            } else {
+                Buffer.WriteU32At(dst, p, e - p - 4);
+                p = e;
+            }
+            off = off + c;
+        }
+        Buffer.WriteU32At(dst, p, 0);
+        Buffer.WriteU32At(dst, p + 4, Hash.Xxhash32(src, 0));
+        return Buffer.Slice(dst, 0, p + 8);
+    }
+
+    // The contents of every frame in `data`, concatenated; nil on malformed,
+    // truncated, unsupported or over-limit input (see the header).
+    fn static Decompress(data, maxBytes?): block {
+        var limit = LZ4_MAX_OUT;
+        if (maxBytes != nil) {
+            if (type(maxBytes) != Type.Int) { return nil; }
+            if (maxBytes > 0) { limit = Math.Min(maxBytes, 1073741824); }   // Hash.Xxhash32 takes at most 1 GiB
+        }
+        let src = _lz4Bytes(data);
+        if (src == nil) { return nil; }
+        return _lz4Frames(src, limit);
+    }
+
+    // `data` as one raw LZ4 block (no header; the caller keeps the size).
+    fn static CompressBlock(data): block {
+        let src = _lz4Bytes(data);
+        if (src == nil) { return nil; }
+        let n = len(src);
+        let cap = n + n / 255 + 16;             // LZ4's compressBound: _lz4Pack never needs more
+        let dst = Buffer.Create(cap, 1);
+        let e = _lz4Pack(src, 0, n, dst, 0, cap, Array.Create(1 << LZ4_HBITS, Type.Int));
+        if (e < 0) { return nil; }
+        return Buffer.Slice(dst, 0, e);
+    }
+
+    // The raw block `data` decoded to exactly `size` bytes, or nil.
+    fn static DecompressBlock(data, size): block {
+        if (type(size) != Type.Int || size < 0 || size > LZ4_MAX_IN) { return nil; }
+        let src = _lz4Bytes(data);
+        if (src == nil) { return nil; }
+        let dst = Buffer.Create(size, 1);
+        if (_lz4Unpack(src, 0, len(src), dst, 0, size, 0) != size) { return nil; }
+        return dst;
+    }
+}
+
+export { Lz4 };

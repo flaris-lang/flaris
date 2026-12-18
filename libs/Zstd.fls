@@ -1,0 +1,853 @@
+// Zstd.fls - Zstandard decompression (RFC 8878) in pure Flaris: every frame of the input, raw, RLE and
+//   compressed blocks, Huffman literals, FSE sequences, the content checksum verified. Decode only.
+// Version: 1.0
+// Category: zip
+// Keywords: zst zstandard tar.zst content-encoding decompress
+//
+// Decodes Zstandard data as the zstd CLI, HTTP `Content-Encoding: zstd`,
+// .tar.zst archives and log pipelines produce it. There is no encoder.
+//
+// Exported class:
+//   Zstd - Decompress
+//
+// Usage:
+//   import { Zstd } from library("Zstd", "1.0");
+//   let data = Zstd.Decompress(File.ReadAllBytes("logs.zst"));   // block, or nil
+//   if (data == nil) { Console.WriteLine("not zstd, damaged or too big"); return 1; }
+//   Console.WriteLine(Buffer.ToString(data));
+//   let small = Zstd.Decompress(body, 1048576);       // refuse more than 1 MiB of output
+//
+// API:
+//   Zstd.Decompress(input, maxBytes?) -> block of 1-byte elements, or nil
+//     input     a string or a block (a block with multi-byte elements is read as
+//               its raw bytes, as Deflate does)
+//     maxBytes  an int that replaces the 256 MiB output cap, lower or higher;
+//               nil or <= 0 keeps the default; above 1 GiB it counts as
+//               1 GiB, the most Hash.Xxhash64 checks
+//   Every frame in the input is decoded in order and the results concatenated
+//   (RFC 8878 section 3.1); skippable frames (magic 0x184D2A50..5F) are skipped.
+//
+// Error contract: Decompress never raises. It returns nil when the input is not
+// a string or block, when maxBytes is not nil or an int, and when the data is
+// malformed, truncated, unsupported or over a limit:
+//   - no Zstandard frame at all (an empty input, or only skippable frames),
+//     bytes after the last frame that do not start another one
+//   - anything RFC 8878 calls corrupt: the reserved header bit or block type,
+//     FSE accuracy logs above their maxima (9 literal and match lengths, 8
+//     offsets, 6 Huffman weights), Huffman codes longer than 11 bits or
+//     incomplete, Repeat_Mode or a treeless literals block with no table to
+//     repeat, an offset of 0 or reaching before the start of the frame's output,
+//     a bitstream that does not end exactly on its padding bit (stricter than
+//     zstd 1.5.7, which accepts such a Huffman literal stream), literal or
+//     sequence counts that do not fit the block, a block over Block_Maximum_Size
+//   - Content_Checksum present and not the low 32 bits of XXH64 (seed 0) of the
+//     frame's output; Frame_Content_Size present and not the decoded length
+//   - a nonzero Dictionary_ID: dictionaries are not supported
+//
+// Limits:
+//   - Output is capped at 256 MiB (ZSTD_MAX_OUT) unless maxBytes says otherwise:
+//     a decoder must not inherit decompression bombs from its input. Output past
+//     the cap is never produced; the call returns nil instead.
+//   - Window_Size above 1 GiB -> nil. The whole output stays in memory (one
+//     block, so at most 2 GiB), and back-references read it directly: no
+//     separate window buffer is needed.
+//   - Offset codes up to 31 (the reference decoder's limit).
+//
+// Hot loops are top-level typed LEAF kernels (_zHuffStream, _zSequences) with
+// state in small [int] arrays, as in Deflate. Every block indexed here has
+// 1-byte elements. The backward bit reader keeps its container below 2^56 so
+// all arithmetic stays on unboxed ints.
+
+const ZSTD_MAX_OUT    = 268435456;      // 256 MiB default output cap
+const ZSTD_MAX_LIMIT  = 1073741824;     // the highest maxBytes: Hash.Xxhash64 takes at most 1 GiB
+const ZSTD_MAX_WINDOW = 1073741824;     // 1 GiB
+const ZSTD_BLOCK_MAX  = 131072;         // 128 KiB, the largest block (RFC 8878 3.1.1.2.4)
+const ZSTD_MAGIC      = 0xFD2FB528;
+
+// Decoder state S.
+const S_OUT    = 0;      // next output offset
+const S_FSTART = 1;      // output offset where the current frame began
+const S_REP1   = 2;
+const S_REP2   = 3;
+const S_REP3   = 4;
+const S_HUFLOG = 5;      // Max_Number_of_Bits of the current Huffman table, 0 = none yet
+const S_LLLOG  = 6;      // accuracy logs of the current sequence tables, -1 = none yet
+const S_OFLOG  = 7;
+const S_MLLOG  = 8;
+const S_LITN   = 9;      // literals decoded for the current block
+const S_DCAP   = 10;     // output may not pass this offset in the current block
+const S_NSEQ   = 11;
+const S_AL     = 12;     // _zFseRead results: accuracy log, symbol count
+const S_NSYM   = 13;
+const S_BMAX   = 14;     // Block_Maximum_Size of the current frame
+const S_SIZE   = 15;
+
+// Tables and scratch T.
+const T_HUF  = 0;        // 2048 Huffman entries by the top Max_Number_of_Bits bits: (symbol << 4) | bits
+const T_LLV  = 2048;     // 512 literal-length states: (baseline value << 6) | extra bits
+const T_LLT  = 2560;     // 512 literal-length transitions: (next-state base << 5) | state bits
+const T_MLV  = 3072;     // 512 match-length values
+const T_MLT  = 3584;     // 512 match-length transitions
+const T_OFV  = 4096;     // 256 offset values
+const T_OFT  = 4352;     // 256 offset transitions
+const T_HWS  = 4608;     // 64 Huffman-weight FSE symbols
+const T_HWT  = 4672;     // 64 Huffman-weight FSE transitions
+const T_NORM = 4736;     // 256 normalized counts read by _zFseRead
+const T_NEXT = 4992;     // 256 FSE build scratch
+const T_W    = 5248;     // 256 Huffman weights
+const T_RANK = 5504;     // 16 Huffman build scratch
+const T_SIZE = 5520;
+
+// Constants C.
+const C_LLVAL = 0;       // 36 literal-length codes: (baseline << 6) | extra bits
+const C_MLVAL = 36;      // 53 match-length codes
+const C_LLDEF = 89;      // 36 default distributions (RFC 8878 3.1.1.3.2.2)
+const C_MLDEF = 125;     // 53
+const C_OFDEF = 178;     // 29
+const C_SIZE  = 207;
+
+global _zConsts: [int] = nil;
+
+fn _zMakeConsts(): array {
+    if (_zConsts != nil) { return _zConsts; }
+    let c: [int] = Array.Create(C_SIZE, Type.Int);
+    // Extra bits per code (RFC 8878 tables 16 and 17); each baseline is the one
+    // before it plus the range that code covers, so the bases are derived.
+    let llb = [1,1,1,1,2,2,3,3,4,6,7,8,9,10,11,12,13,14,15,16];
+    let mlb = [1,1,1,1,2,2,3,3,4,4,5,7,8,9,10,11,12,13,14,15,16];
+    let base = 0;
+    iter (i from 0 to 36) {
+        let b = i < 16 ? 0 : llb[i - 16];
+        c[C_LLVAL + i] = (base << 6) | b;
+        base = base + (1 << b);
+    }
+    base = 3;
+    iter (i from 0 to 53) {
+        let b = i < 32 ? 0 : mlb[i - 32];
+        c[C_MLVAL + i] = (base << 6) | b;
+        base = base + (1 << b);
+    }
+    let lld = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1];
+    let mld = [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+               1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1];
+    let ofd = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1];
+    iter (i from 0 to 36) { c[C_LLDEF + i] = lld[i]; }
+    iter (i from 0 to 53) { c[C_MLDEF + i] = mld[i]; }
+    iter (i from 0 to 29) { c[C_OFDEF + i] = ofd[i]; }
+    _zConsts = c;
+    return c;
+}
+
+// ---------------------------------------------------------------------------
+//  Hot kernels (typed leaves)
+// ---------------------------------------------------------------------------
+
+// Decode n literals from one backward Huffman stream src[beg..end) into
+// lit[at..]. 0, or -2 when the stream is corrupt or not consumed exactly.
+fn _zHuffStream(src: block, beg: int, end: int, lit: block, at: int, n: int, T: [int], mb: int): int {
+    if (end <= beg) { return -2; }
+    let last: int = src[end - 1];
+    if (last == 0) { return -2; }
+    let hb: int = 7;
+    while ((last >> hb) == 0) { hb--; }
+    let acc: int = last & ((1 << hb) - 1);
+    let bits: int = hb;
+    let lo: int = end - 1;
+    let mask: int = (1 << mb) - 1;
+    let i: int = 0;
+    while (i < n) {
+        while (bits <= 48 && lo > beg) { lo--; acc = (acc << 8) | src[lo]; bits = bits + 8; }
+        let idx: int = 0;
+        if (bits >= mb) { idx = acc >> (bits - mb); }
+        else { idx = (acc << (mb - bits)) & mask; }
+        let e: int = T[T_HUF + idx];
+        bits = bits - (e & 15);
+        if (bits < 0) { return -2; }
+        acc = acc & ((1 << bits) - 1);
+        lit[at + i] = e >> 4;
+        i++;
+    }
+    if (bits != 0 || lo != beg) { return -2; }
+    return 0;
+}
+
+// Decode and execute the S[S_NSEQ] sequences of the backward bitstream
+// src[beg..end), copying literals from lit and matches from dst itself.
+// 0, -2 corrupt, -3 output past S[S_DCAP].
+fn _zSequences(src: block, beg: int, end: int, dst: block, lit: block, S: [int], T: [int]): int {
+    let nseq: int = S[S_NSEQ];
+    let out: int = S[S_OUT];
+    let dCap: int = S[S_DCAP];
+    let fStart: int = S[S_FSTART];
+    let litN: int = S[S_LITN];
+    let r1: int = S[S_REP1];
+    let r2: int = S[S_REP2];
+    let r3: int = S[S_REP3];
+    if (end <= beg) { return -2; }
+    let last: int = src[end - 1];
+    if (last == 0) { return -2; }
+    let hb: int = 7;
+    while ((last >> hb) == 0) { hb--; }
+    let acc: int = last & ((1 << hb) - 1);
+    let bits: int = hb;
+    let lo: int = end - 1;
+
+    // Initial states: literal lengths, offsets, match lengths.
+    while (bits <= 48 && lo > beg) { lo--; acc = (acc << 8) | src[lo]; bits = bits + 8; }
+    let nb: int = S[S_LLLOG];
+    if (bits < nb) { return -2; }
+    bits = bits - nb;
+    let llState: int = acc >> bits;
+    acc = acc & ((1 << bits) - 1);
+    nb = S[S_OFLOG];
+    if (bits < nb) { return -2; }
+    bits = bits - nb;
+    let ofState: int = acc >> bits;
+    acc = acc & ((1 << bits) - 1);
+    nb = S[S_MLLOG];
+    if (bits < nb) { return -2; }
+    bits = bits - nb;
+    let mlState: int = acc >> bits;
+    acc = acc & ((1 << bits) - 1);
+
+    let litPos: int = 0;
+    let s: int = 0;
+    while (s < nseq) {
+        while (bits <= 48 && lo > beg) { lo--; acc = (acc << 8) | src[lo]; bits = bits + 8; }
+        let v: int = T[T_OFV + ofState];
+        nb = v & 63;
+        if (bits < nb) { return -2; }
+        bits = bits - nb;
+        let ofv: int = (v >> 6) + (acc >> bits);
+        acc = acc & ((1 << bits) - 1);
+
+        while (bits <= 48 && lo > beg) { lo--; acc = (acc << 8) | src[lo]; bits = bits + 8; }
+        v = T[T_MLV + mlState];
+        nb = v & 63;
+        if (bits < nb) { return -2; }
+        bits = bits - nb;
+        let ml: int = (v >> 6) + (acc >> bits);
+        acc = acc & ((1 << bits) - 1);
+        v = T[T_LLV + llState];
+        nb = v & 63;
+        if (bits < nb) { return -2; }
+        bits = bits - nb;
+        let ll: int = (v >> 6) + (acc >> bits);
+        acc = acc & ((1 << bits) - 1);
+
+        // Offset_Value -> offset, keeping the three repeat offsets (RFC 8878 3.1.1.5).
+        let off: int = 0;
+        if (ofv > 3) {
+            off = ofv - 3;
+            r3 = r2; r2 = r1; r1 = off;
+        } else {
+            let k: int = ll == 0 ? ofv + 1 : ofv;
+            if (k == 1) { off = r1; }
+            else if (k == 2) { off = r2; r2 = r1; r1 = off; }
+            else if (k == 3) { off = r3; r3 = r2; r2 = r1; r1 = off; }
+            else { off = r1 - 1; r3 = r2; r2 = r1; r1 = off; }
+        }
+
+        if (litPos + ll > litN) { return -2; }
+        if (out + ll + ml > dCap) { return -3; }
+        let j: int = 0;
+        while (j < ll) { dst[out + j] = lit[litPos + j]; j++; }
+        out = out + ll;
+        litPos = litPos + ll;
+        if (off < 1 || off > out - fStart) { return -2; }
+        let from: int = out - off;
+        j = 0;
+        while (j < ml) { dst[out + j] = dst[from + j]; j++; }
+        out = out + ml;
+
+        s++;
+        if (s < nseq) {
+            while (bits <= 48 && lo > beg) { lo--; acc = (acc << 8) | src[lo]; bits = bits + 8; }
+            v = T[T_LLT + llState];
+            nb = v & 31;
+            if (bits < nb) { return -2; }
+            bits = bits - nb;
+            llState = (v >> 5) + (acc >> bits);
+            acc = acc & ((1 << bits) - 1);
+            v = T[T_MLT + mlState];
+            nb = v & 31;
+            if (bits < nb) { return -2; }
+            bits = bits - nb;
+            mlState = (v >> 5) + (acc >> bits);
+            acc = acc & ((1 << bits) - 1);
+            v = T[T_OFT + ofState];
+            nb = v & 31;
+            if (bits < nb) { return -2; }
+            bits = bits - nb;
+            ofState = (v >> 5) + (acc >> bits);
+            acc = acc & ((1 << bits) - 1);
+        }
+    }
+    if (bits != 0 || lo != beg) { return -2; }
+
+    // Literals left after the last sequence end the block.
+    let rest: int = litN - litPos;
+    if (out + rest > dCap) { return -3; }
+    let j2: int = 0;
+    while (j2 < rest) { dst[out + j2] = lit[litPos + j2]; j2++; }
+    S[S_OUT] = out + rest;
+    S[S_REP1] = r1; S[S_REP2] = r2; S[S_REP3] = r3;
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+//  Tables (once per block)
+// ---------------------------------------------------------------------------
+
+// Read an FSE table description (RFC 8878 4.1.1) forward from src[p..end) into
+// T[T_NORM..]: S[S_AL] = accuracy log, S[S_NSYM] = symbols described. Returns
+// the bytes it used, or -2 when corrupt, over maxAL or past maxSym.
+fn _zFseRead(src: block, p: int, end: int, S: [int], T: [int], maxAL: int, maxSym: int): int {
+    let acc: int = 0;       // bits not yet consumed, LSB first
+    let cnt: int = 0;
+    let pos: int = p;
+    let used: int = 0;      // bits consumed
+    while (cnt <= 48) { if (pos < end) { acc = acc | (src[pos] << cnt); } pos++; cnt = cnt + 8; }
+    let al: int = (acc & 15) + 5;
+    acc = acc >> 4; cnt = cnt - 4; used = 4;
+    if (al > maxAL) { return -2; }
+    let size: int = 1 << al;
+    let remaining: int = size + 1;
+    let threshold: int = size;
+    let nbits: int = al + 1;
+    let sym: int = 0;
+    while (remaining > 1) {
+        if (sym > maxSym) { return -2; }
+        while (cnt <= 48) { if (pos < end) { acc = acc | (src[pos] << cnt); } pos++; cnt = cnt + 8; }
+        let max: int = (2 * threshold - 1) - remaining;
+        let count: int = acc & (threshold - 1);
+        if (count < max) {
+            acc = acc >> (nbits - 1); cnt = cnt - (nbits - 1); used = used + nbits - 1;
+        } else {
+            count = acc & (2 * threshold - 1);
+            if (count >= threshold) { count = count - max; }
+            acc = acc >> nbits; cnt = cnt - nbits; used = used + nbits;
+        }
+        count--;
+        remaining = remaining - (count < 0 ? -count : count);
+        T[T_NORM + sym] = count;
+        sym++;
+        if (count == 0) {
+            let rep: int = 3;
+            while (rep == 3) {
+                while (cnt <= 48) { if (pos < end) { acc = acc | (src[pos] << cnt); } pos++; cnt = cnt + 8; }
+                rep = acc & 3;
+                acc = acc >> 2; cnt = cnt - 2; used = used + 2;
+                if (sym + rep > maxSym + 1) { return -2; }
+                iter (z from 0 to rep) { T[T_NORM + sym + z] = 0; }
+                sym = sym + rep;
+            }
+        }
+        while (remaining < threshold) { nbits--; threshold = threshold >> 1; }
+    }
+    if (remaining != 1) { return -2; }
+    let bytes: int = (used + 7) >> 3;
+    if (p + bytes > end) { return -2; }
+    S[S_AL] = al;
+    S[S_NSYM] = sym;
+    return bytes;
+}
+
+// Build an FSE decoding table (RFC 8878 4.1.1) from the counts at T[T_NORM..]:
+// symbols to T[symOff..], (next-state base << 5) | bits to T[trOff..].
+// 0, or -2 when the counts do not fill the table.
+fn _zFseBuild(T: [int], nsym: int, al: int, symOff: int, trOff: int): int {
+    let size: int = 1 << al;
+    let high: int = size - 1;
+    iter (s from 0 to nsym) {
+        let c: int = T[T_NORM + s];
+        if (c == -1) { T[symOff + high] = s; high--; T[T_NEXT + s] = 1; }
+        else { T[T_NEXT + s] = c; }
+    }
+    let pos: int = 0;
+    let step: int = (size >> 1) + (size >> 3) + 3;
+    let mask: int = size - 1;
+    iter (s from 0 to nsym) {
+        let c: int = T[T_NORM + s];
+        iter (i from 0 to c) {
+            T[symOff + pos] = s;
+            pos = (pos + step) & mask;
+            while (pos > high) { pos = (pos + step) & mask; }
+        }
+    }
+    if (pos != 0) { return -2; }
+    iter (u from 0 to size) {
+        let s: int = T[symOff + u];
+        let x: int = T[T_NEXT + s];
+        T[T_NEXT + s] = x + 1;
+        let hb: int = 0;
+        while ((x >> (hb + 1)) != 0) { hb++; }
+        let nb: int = al - hb;
+        T[trOff + u] = (((x << nb) - size) << 5) | nb;
+    }
+    return 0;
+}
+
+// Huffman weights compressed with FSE (RFC 8878 4.2.1.2) in src[p..end) into
+// T[T_W..]. Returns how many weights, or -2.
+fn _zHuffWeightsFse(src: block, p: int, end: int, S: [int], T: [int]): int {
+    let used = _zFseRead(src, p, end, S, T, 6, 15);
+    if (used < 0) { return -2; }
+    let al = S[S_AL];
+    if (_zFseBuild(T, S[S_NSYM], al, T_HWS, T_HWT) != 0) { return -2; }
+    let beg = p + used;
+    if (end <= beg) { return -2; }
+    let last = src[end - 1];
+    if (last == 0) { return -2; }
+    var hb = 7;
+    while ((last >> hb) == 0) { hb--; }
+    let st = [last & ((1 << hb) - 1), hb, end - 1];   // acc, bits (negative once past the start), lo
+    let s1 = _zBackBits(src, beg, st, al);
+    let s2 = _zBackBits(src, beg, st, al);
+    if (st[1] < 0) { return -2; }
+    var n = 0;
+    // The two states take turns; the stream ends when an update reads past its start.
+    while (true) {
+        if (n >= 255) { return -2; }
+        T[T_W + n] = T[T_HWS + s1]; n++;
+        let t1 = T[T_HWT + s1];
+        s1 = (t1 >> 5) + _zBackBits(src, beg, st, t1 & 31);
+        if (st[1] < 0) {
+            if (n >= 255) { return -2; }
+            T[T_W + n] = T[T_HWS + s2]; n++;
+            return n;
+        }
+        if (n >= 255) { return -2; }
+        T[T_W + n] = T[T_HWS + s2]; n++;
+        let t2 = T[T_HWT + s2];
+        s2 = (t2 >> 5) + _zBackBits(src, beg, st, t2 & 31);
+        if (st[1] < 0) {
+            if (n >= 255) { return -2; }
+            T[T_W + n] = T[T_HWS + s1]; n++;
+            return n;
+        }
+    }
+}
+
+// k bits from a backward stream whose state st = [acc, bits, lo] is over
+// src[beg..]; bits past the start read as zeros and drive st[1] negative.
+fn _zBackBits(src: block, beg: int, st: array, k: int): int {
+    var acc = st[0];
+    var bits = st[1];
+    var lo = st[2];
+    while (bits <= 48 && bits >= 0 && lo > beg) { lo--; acc = (acc << 8) | src[lo]; bits = bits + 8; }
+    var v = 0;
+    if (bits >= k) {
+        bits = bits - k;
+        v = acc >> bits;
+        acc = acc & ((1 << bits) - 1);
+    } else {
+        if (bits > 0) { v = (acc << (k - bits)) & ((1 << k) - 1); }
+        bits = bits - k;
+        acc = 0;
+    }
+    st[0] = acc; st[1] = bits; st[2] = lo;
+    return v;
+}
+
+// Huffman_Tree_Description at src[p..end) -> T[T_HUF..], S[S_HUFLOG]. Returns
+// the bytes it used, or -2.
+fn _zHuffTree(src: block, p: int, end: int, S: [int], T: [int]): int {
+    if (p >= end) { return -2; }
+    let hdr = src[p];
+    var n = 0;
+    var used = 0;
+    if (hdr >= 128) {
+        n = hdr - 127;
+        used = 1 + ((n + 1) >> 1);
+        if (p + used > end) { return -2; }
+        iter (i from 0 to n) {
+            let b = src[p + 1 + (i >> 1)];
+            T[T_W + i] = (i & 1) == 0 ? (b >> 4) : (b & 15);
+        }
+    } else {
+        used = 1 + hdr;
+        if (p + used > end) { return -2; }
+        n = _zHuffWeightsFse(src, p + 1, p + used, S, T);
+        if (n < 0) { return -2; }
+    }
+
+    // The last weight completes the sum of 2^(w-1) to a power of two.
+    var total = 0;
+    iter (i from 0 to n) {
+        let w = T[T_W + i];
+        if (w > 11) { return -2; }
+        if (w > 0) { total = total + (1 << (w - 1)); }
+    }
+    if (total == 0) { return -2; }
+    var mb = 0;
+    while ((total >> mb) != 0) { mb++; }            // highest bit + 1
+    if (mb > 11) { return -2; }
+    let rest = (1 << mb) - total;
+    if ((rest & (rest - 1)) != 0) { return -2; }
+    var lw = 1;
+    while ((1 << (lw - 1)) < rest) { lw++; }
+    T[T_W + n] = lw;
+    n++;
+
+    // Lower weights take the lower codes, symbols in order within a weight.
+    iter (w from 0 to 13) { T[T_RANK + w] = 0; }
+    iter (i from 0 to n) { let w = T[T_W + i]; if (w > 0) { T[T_RANK + w] = T[T_RANK + w] + 1; } }
+    var start = 0;
+    iter (w from 1 to 12) {
+        let c = T[T_RANK + w];
+        T[T_RANK + w] = start;
+        start = start + (c << (w - 1));
+    }
+    iter (i from 0 to n) {
+        let w = T[T_W + i];
+        if (w > 0) {
+            let at = T[T_RANK + w];
+            let len = 1 << (w - 1);
+            let e = (i << 4) | (mb + 1 - w);
+            iter (k from 0 to len) { T[T_HUF + at + k] = e; }
+            T[T_RANK + w] = at + len;
+        }
+    }
+    S[S_HUFLOG] = mb;
+    return used;
+}
+
+// One sequence table (RFC 8878 3.1.1.3.2.1) in the given mode, read from
+// src[p..end). Returns the bytes it used, or -2.
+fn _zSeqTable(src: block, p: int, end: int, S: [int], T: [int], C: [int], mode: int, kind: int): int {
+    // kind 0 literal lengths, 1 offsets, 2 match lengths
+    let maxSym = kind == 0 ? 35 : (kind == 1 ? 31 : 52);
+    let maxAL = kind == 1 ? 8 : 9;
+    let vOff = kind == 0 ? T_LLV : (kind == 1 ? T_OFV : T_MLV);
+    let tOff = kind == 0 ? T_LLT : (kind == 1 ? T_OFT : T_MLT);
+    let logSlot = kind == 0 ? S_LLLOG : (kind == 1 ? S_OFLOG : S_MLLOG);
+    var used = 0;
+    var al = 0;
+    var nsym = 0;
+    if (mode == 3) {
+        return S[logSlot] < 0 ? -2 : 0;               // Repeat_Mode: keep the table
+    } else if (mode == 1) {
+        if (p >= end) { return -2; }
+        let sym = src[p];
+        if (sym > maxSym) { return -2; }
+        T[vOff] = sym;
+        T[tOff] = 0;
+        used = 1;
+    } else {
+        if (mode == 0) {
+            let dOff = kind == 0 ? C_LLDEF : (kind == 1 ? C_OFDEF : C_MLDEF);
+            nsym = kind == 0 ? 36 : (kind == 1 ? 29 : 53);
+            al = kind == 1 ? 5 : 6;
+            iter (i from 0 to nsym) { T[T_NORM + i] = C[dOff + i]; }
+        } else {
+            used = _zFseRead(src, p, end, S, T, maxAL, maxSym);
+            if (used < 0) { return -2; }
+            al = S[S_AL];
+            nsym = S[S_NSYM];
+        }
+        if (_zFseBuild(T, nsym, al, vOff, tOff) != 0) { return -2; }
+    }
+    // Symbols -> (baseline << 6) | extra bits.
+    let size = 1 << al;
+    iter (u from 0 to size) {
+        let sym = T[vOff + u];
+        if (kind == 0) { T[vOff + u] = C[C_LLVAL + sym]; }
+        else if (kind == 1) { T[vOff + u] = ((1 << sym) << 6) | sym; }
+        else { T[vOff + u] = C[C_MLVAL + sym]; }
+    }
+    S[logSlot] = al;
+    return used;
+}
+
+// ---------------------------------------------------------------------------
+//  Blocks and frames
+// ---------------------------------------------------------------------------
+
+// Literals section at src[p..end) into lit. Returns where it ends, or -2.
+fn _zLiterals(src: block, p: int, end: int, lit: block, S: [int], T: [int]): int {
+    if (p >= end) { return -2; }
+    let b0 = src[p];
+    let ltype = b0 & 3;
+    let sf = (b0 >> 2) & 3;
+    let bmax = S[S_BMAX];
+    if (ltype <= 1) {
+        var regen = 0;
+        var hdr = 1;
+        if (sf == 0 || sf == 2) { regen = b0 >> 3; }
+        else if (sf == 1) { hdr = 2; }
+        else { hdr = 3; }
+        if (p + hdr > end) { return -2; }
+        if (sf == 1) { regen = (b0 >> 4) + (src[p + 1] << 4); }
+        if (sf == 3) { regen = (b0 >> 4) + (src[p + 1] << 4) + (src[p + 2] << 12); }
+        if (regen > bmax) { return -2; }
+        var q = p + hdr;
+        if (ltype == 0) {
+            if (q + regen > end) { return -2; }
+            if (regen > 0) { Buffer.Copy(src, q, lit, 0, regen); }
+            q = q + regen;
+        } else {
+            if (q + 1 > end) { return -2; }
+            if (regen > 0) { Buffer.FillRange(lit, 0, regen, src[q]); }
+            q = q + 1;
+        }
+        S[S_LITN] = regen;
+        return q;
+    }
+
+    let hdr = sf <= 1 ? 3 : sf + 2;
+    if (p + hdr > end) { return -2; }
+    var h = 0;
+    iter (i from 0 to hdr) { h = h | (src[p + i] << (8 * i)); }
+    let fbits = sf <= 1 ? 10 : (sf == 2 ? 14 : 18);
+    let fmask = (1 << fbits) - 1;
+    let regen = (h >> 4) & fmask;
+    let csize = (h >> (4 + fbits)) & fmask;
+    if (regen > bmax) { return -2; }
+    let q = p + hdr;
+    let qEnd = q + csize;
+    if (qEnd > end) { return -2; }
+    var s = q;
+    if (ltype == 2) {
+        let used = _zHuffTree(src, q, qEnd, S, T);
+        if (used < 0) { return -2; }
+        s = q + used;
+    } else if (S[S_HUFLOG] == 0) {
+        return -2;                                    // treeless with no tree yet
+    }
+    let mb = S[S_HUFLOG];
+    if (sf == 0) {
+        if (_zHuffStream(src, s, qEnd, lit, 0, regen, T, mb) != 0) { return -2; }
+    } else {
+        if (s + 6 > qEnd) { return -2; }
+        let z1 = src[s] | (src[s + 1] << 8);
+        let z2 = src[s + 2] | (src[s + 3] << 8);
+        let z3 = src[s + 4] | (src[s + 5] << 8);
+        let b1 = s + 6;
+        let b2 = b1 + z1;
+        let b3 = b2 + z2;
+        let b4 = b3 + z3;
+        if (b4 > qEnd) { return -2; }
+        let seg = (regen + 3) >> 2;
+        let lastN = regen - 3 * seg;
+        if (lastN < 0) { return -2; }
+        if (_zHuffStream(src, b1, b2, lit, 0, seg, T, mb) != 0) { return -2; }
+        if (_zHuffStream(src, b2, b3, lit, seg, seg, T, mb) != 0) { return -2; }
+        if (_zHuffStream(src, b3, b4, lit, 2 * seg, seg, T, mb) != 0) { return -2; }
+        if (_zHuffStream(src, b4, qEnd, lit, 3 * seg, lastN, T, mb) != 0) { return -2; }
+    }
+    S[S_LITN] = regen;
+    return qEnd;
+}
+
+// One Compressed_Block at src[p..end) into dst. 0 or negative.
+fn _zBlock(src: block, p: int, end: int, dst: block, lit: block, S: [int], T: [int], C: [int]): int {
+    let q0 = _zLiterals(src, p, end, lit, S, T);
+    if (q0 < 0) { return -2; }
+    var q = q0;
+    if (q >= end) { return -2; }
+    let b0 = src[q];
+    var nseq = 0;
+    if (b0 < 128) { nseq = b0; q = q + 1; }
+    else if (b0 < 255) {
+        if (q + 2 > end) { return -2; }
+        nseq = ((b0 - 128) << 8) + src[q + 1]; q = q + 2;
+    } else {
+        if (q + 3 > end) { return -2; }
+        nseq = src[q + 1] + (src[q + 2] << 8) + 0x7F00; q = q + 3;
+    }
+    if (nseq == 0) {
+        // Literals only; nothing may follow, and the repeat tables stay as they were.
+        if (q != end) { return -2; }
+        let out = S[S_OUT];
+        let n = S[S_LITN];
+        if (out + n > S[S_DCAP]) { return -3; }
+        if (n > 0) { Buffer.Copy(lit, 0, dst, out, n); }
+        S[S_OUT] = out + n;
+        return 0;
+    }
+    if (q >= end) { return -2; }
+    let modes = src[q];
+    q = q + 1;
+    if ((modes & 3) != 0) { return -2; }
+    let u1 = _zSeqTable(src, q, end, S, T, C, modes >> 6, 0);
+    if (u1 < 0) { return -2; }
+    q = q + u1;
+    let u2 = _zSeqTable(src, q, end, S, T, C, (modes >> 4) & 3, 1);
+    if (u2 < 0) { return -2; }
+    q = q + u2;
+    let u3 = _zSeqTable(src, q, end, S, T, C, (modes >> 2) & 3, 2);
+    if (u3 < 0) { return -2; }
+    q = q + u3;
+    S[S_NSEQ] = nseq;
+    return _zSequences(src, q, end, dst, lit, S, T);
+}
+
+// Little-endian unsigned field of n bytes at src[p].
+fn _zLE(src: block, p: int, n: int): int {
+    var v = 0;
+    iter (i from 0 to n) { v = v | (src[p + i] << (8 * i)); }
+    return v;
+}
+
+// dst with room for `need` bytes, the first `used` kept: grows by doubling.
+fn _zGrow(dst: block, used: int, need: int): block {
+    if (need <= len(dst)) { return dst; }
+    var cap = len(dst) * 2;
+    if (cap < need) { cap = need; }
+    let nb = Buffer.Create(cap, 1);
+    if (used > 0) { Buffer.Copy(dst, 0, nb, 0, used); }
+    return nb;
+}
+
+// Every frame of src -> block, or nil.
+fn _zDecode(src: block, limit: int): block {
+    let C = _zMakeConsts();
+    let n = len(src);
+    let S: [int] = Array.Create(S_SIZE, Type.Int);
+    let T: [int] = Array.Create(T_SIZE, Type.Int);
+    var dst = Buffer.Create(0, 1);
+    var lit = nil;
+    var p = 0;
+    var frames = 0;
+    while (p < n) {
+        if (p + 4 > n) { return nil; }
+        let magic = _zLE(src, p, 4);
+        if ((magic >> 4) == 0x184D2A5) {
+            if (p + 8 > n) { return nil; }
+            let skip = _zLE(src, p + 4, 4);
+            if (p + 8 + skip > n) { return nil; }
+            p = p + 8 + skip;
+            continue;
+        }
+        if (magic != ZSTD_MAGIC) { return nil; }
+        p = p + 4;
+
+        // Frame header (RFC 8878 3.1.1.1).
+        if (p + 1 > n) { return nil; }
+        let fhd = src[p];
+        p++;
+        if ((fhd & 8) != 0) { return nil; }               // reserved bit
+        let single = (fhd >> 5) & 1;
+        let fcsFlag = fhd >> 6;
+        let didSize = [0, 1, 2, 4][fhd & 3];
+        let fcsSize = fcsFlag == 0 ? single : (1 << fcsFlag);
+        var wsize = 0;
+        if (single == 0) {
+            if (p + 1 > n) { return nil; }
+            let wd = src[p];
+            p++;
+            let wlog = 10 + (wd >> 3);
+            if (wlog > 30) { return nil; }
+            wsize = (1 << wlog) + ((1 << wlog) >> 3) * (wd & 7);
+        }
+        if (p + didSize + fcsSize > n) { return nil; }
+        if (_zLE(src, p, didSize) != 0) { return nil; }   // dictionaries are not supported
+        p = p + didSize;
+        var fcs = -1;
+        if (fcsSize > 0) {
+            fcs = _zLE(src, p, fcsSize);
+            if (fcsSize == 2) { fcs = fcs + 256; }
+            if (fcs < 0) { return nil; }                   // 2^63 and up
+            p = p + fcsSize;
+        }
+        if (single == 1) { wsize = fcs; }
+        if (wsize > ZSTD_MAX_WINDOW) { return nil; }
+        let out0 = S[S_OUT];
+        var frameCap = limit;
+        if (fcs >= 0) {
+            if (out0 + fcs > limit) { return nil; }
+            frameCap = out0 + fcs;
+            dst = _zGrow(dst, out0, frameCap);
+        }
+        S[S_FSTART] = out0;
+        S[S_REP1] = 1; S[S_REP2] = 4; S[S_REP3] = 8;
+        S[S_HUFLOG] = 0;
+        S[S_LLLOG] = -1; S[S_OFLOG] = -1; S[S_MLLOG] = -1;
+        let bmax = wsize < ZSTD_BLOCK_MAX ? wsize : ZSTD_BLOCK_MAX;
+        S[S_BMAX] = bmax;
+
+        // Blocks (RFC 8878 3.1.1.2).
+        var lastBlock = 0;
+        while (lastBlock == 0) {
+            if (p + 3 > n) { return nil; }
+            let bh = _zLE(src, p, 3);
+            p = p + 3;
+            lastBlock = bh & 1;
+            let btype = (bh >> 1) & 3;
+            let bsize = bh >> 3;
+            if (btype == 3 || bsize > bmax) { return nil; }
+            let out = S[S_OUT];
+            if (btype == 0 || btype == 1) {
+                if (out + bsize > frameCap) { return nil; }
+                dst = _zGrow(dst, out, out + bsize);
+                if (btype == 0) {
+                    if (p + bsize > n) { return nil; }
+                    if (bsize > 0) { Buffer.Copy(src, p, dst, out, bsize); }
+                    p = p + bsize;
+                } else {
+                    if (p + 1 > n) { return nil; }
+                    if (bsize > 0) { Buffer.FillRange(dst, out, bsize, src[p]); }
+                    p = p + 1;
+                }
+                S[S_OUT] = out + bsize;
+            } else {
+                if (p + bsize > n) { return nil; }
+                var dcap = out + bmax;
+                if (dcap > frameCap) { dcap = frameCap; }
+                S[S_DCAP] = dcap;
+                dst = _zGrow(dst, out, dcap);
+                if (lit == nil) { lit = Buffer.Create(ZSTD_BLOCK_MAX, 1); }
+                if (_zBlock(src, p, p + bsize, dst, lit, S, T, C) != 0) { return nil; }
+                p = p + bsize;
+            }
+        }
+        let fout = S[S_OUT];
+        if (fcs >= 0 && fout - out0 != fcs) { return nil; }
+        if ((fhd & 4) != 0) {
+            if (p + 4 > n) { return nil; }
+            let want = _zLE(src, p, 4);
+            p = p + 4;
+            let got = Hash.Xxhash64(Buffer.Slice(dst, out0, fout - out0)) & 0xFFFFFFFF;
+            if (got != want) { return nil; }
+        }
+        frames++;
+    }
+    if (frames == 0) { return nil; }
+    let total = S[S_OUT];
+    if (total == len(dst)) { return dst; }
+    return Buffer.Slice(dst, 0, total);
+}
+
+// Normalise input to a byte-oriented block; nil for anything but a string or block.
+fn _zAsBlock(x): block {
+    if (x == nil) return nil;
+    let t = Type.Of(x);
+    if (t == Type.String) { return Buffer.FromString(x); }
+    if (t != Type.Block) { return nil; }
+    let s = Buffer.ToString(x);
+    if (len(s) == len(x)) { return x; }        // already byte-sized
+    return Buffer.FromString(s);
+}
+
+class Zstd {
+
+    // Every frame of `input` (string or block) decoded and concatenated, as a
+    // block of 1-byte elements; nil on malformed, truncated, unsupported or
+    // over-limit input. `maxBytes` replaces the 256 MiB output cap. Never raises.
+    fn static Decompress(input, maxBytes?): block {
+        var limit = ZSTD_MAX_OUT;
+        if (maxBytes != nil) {
+            if (Type.Of(maxBytes) != Type.Int) return nil;
+            if (maxBytes > 0) { limit = Math.Min(maxBytes, ZSTD_MAX_LIMIT); }
+        }
+        let src = _zAsBlock(input);
+        if (src == nil) return nil;
+        return _zDecode(src, limit);
+    }
+}
+
+export { Zstd };
+
+// The constants exist from module load on.
+global _zConstsReady: bool = _zMakeConsts() != nil;

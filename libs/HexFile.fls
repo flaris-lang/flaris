@@ -1,0 +1,625 @@
+// HexFile.fls - Intel HEX and Motorola S-record firmware images, read and write: parse either format
+//   into address-sorted segments of bytes, write an image back in objcopy's layout, place a block at an
+//   address, and flatten an image into one block with a fill byte. Pure Flaris, nil on malformed input.
+// Version: 1.0
+// Category: hw
+// Keywords: ihex srec s19 s28 s37 firmware flash bootloader microcontroller objcopy embedded
+//
+// Usage:
+//   import { HexFile } from library("HexFile", "1.0");
+//
+//   let img = HexFile.Parse(File.ReadText("blink.hex"));     // Intel HEX or S-record, detected
+//   if (img == nil) { Console.WriteLine("not a valid image"); return 1; }
+//   foreach (s in img.segments) {
+//       Console.WriteLine(Convert.ToRadixString(s.address, 16) + " " + str(len(s.data)));
+//   }
+//
+//   // patch a serial number into flash, write it back as S-records
+//   let base  = img.segments[0].address;
+//   let flash = HexFile.Flatten(img, 0xFF);                  // gaps read as erased flash
+//   Buffer.WriteU32At(flash, 0x0800FF00 - base, 123456);
+//   let out = HexFile.FromBlock(flash, base);
+//   out.start = img.start;
+//   File.WriteText("blink.s37", HexFile.ToSrec(out));
+//
+// API:
+//   HexFile.Parse(text)             -> image | nil   Intel HEX (first record ':') or S-record ('S')
+//   HexFile.ToIntelHex(image)       -> string | nil
+//   HexFile.ToSrec(image)           -> string | nil
+//   HexFile.FromBlock(data, addr)   -> image | nil   data: string or byte block; addr + len <= 2^32
+//   HexFile.Flatten(image, fill)    -> block | nil   lowest to highest address, gaps = fill (0..255);
+//                                                    the block starts at image.segments[0].address
+//
+// Image: { segments: [{ address: int, data: block }], start: int | nil, header: string | nil }
+//   segments  sorted by address, never overlapping, each 1+ bytes. Parse merges records that
+//             continue each other into one segment, so two segments always have a gap between them.
+//   start     the entry point: Intel HEX 05 (EIP) or 03 (stored as CS * 16 + IP), S-record S7/S8/S9.
+//             nil when an Intel HEX file has no 03/05. An S-record file always ends with S7/S8/S9, so
+//             its start is always an int (0 when the writer had no entry point; objcopy writes 0).
+//   header    the S0 record's bytes as a string (NUL bytes kept); nil when there is no S0.
+//   The writers and Flatten accept any image of this shape (adjacent segments allowed); a segment's
+//   data must be a block of 1-byte elements. FromBlock keeps the caller's block (no copy).
+//
+// Reading - both formats:
+//   Line ends CR, LF or CRLF; blank lines anywhere; upper- or lower-case hex digits. Nothing else:
+//   no leading or trailing blanks, no comments. nil for a bad checksum, a length field that does not
+//   match the line, a non-hex character, an unknown record type, a record of a known type with the
+//   wrong length, any record after the end record, a missing end record, overlapping data, and an
+//   address past 2^32 - 1. Overlap rule: two records that write the same address make the file
+//   invalid, even when they write the same byte (Python intelhex's default). Records may come in
+//   any address order. A later start or header record replaces an earlier one.
+// Intel HEX (Intel "Hexadecimal Object File Format Specification" rev A):
+//   00 data, 01 end (length 0), 02 extended segment address (length 2: base = SBA * 16),
+//   03 start segment address (length 4: start = CS * 16 + IP), 04 extended linear address
+//   (length 2: base = ULBA << 16), 05 start linear address (length 4). 02 and 04 replace each
+//   other's base. The address field of 01..05 records is ignored.
+//   Under a 02 base the offset wraps inside its 64 KiB segment, as the spec defines
+//   (SBA * 16 + ((offset + i) mod 64K)): a record that crosses offset 0xFFFF continues at the
+//   segment's base. llvm-objcopy does not wrap (it places the bytes linearly past the segment).
+//   Under a 04 base the address runs on linearly; past 2^32 - 1 the file is invalid.
+// S-record: S0 header, S1/S2/S3 data (16/24/32-bit address), S5/S6 count of the S1-S3 records
+//   before it (16/24-bit; a mismatch is invalid), S7/S8/S9 start address and end. S4 is invalid.
+//   S0's address field is ignored; S5-S9 carry no data bytes.
+//
+// Writing (fixed choices, no options): 16 data bytes per record, upper-case hex, LF line ends.
+//   ToIntelHex: records never cross a 64 KiB boundary; an 04 record whenever the upper 16 bits of
+//     the address change from the previous record's (none for an image below 64 KiB); the start
+//     as 03 (CS = bits 16-19 << 12, IP = low 16 bits) when it is at most 0xFFFFF, else 05; then 01.
+//   ToSrec: S0 from `header` when it is a string (at most 252 bytes), S1/S2/S3 data picked by the
+//     highest address of the data and the start (S1 below 64 KiB, S2 below 16 MiB, else S3), S5
+//     with the data record count (S6 above 65,535 records), then the matching S9/S8/S7 with the
+//     start address (0 when start is nil).
+//   Byte-for-byte equal to llvm-objcopy -O ihex / -O srec except: objcopy ends lines with CRLF;
+//   it writes 02 segment records (not 04) for data between 64 KiB and 1 MiB; it writes no 03/05
+//   for a start of 0; its S0 holds the output file name and it writes no S5/S6 count record.
+//   (llvm-objcopy 23 reads an 03 record as the 32-bit value CS << 16 | IP, not CS * 16 + IP, and
+//   refuses it above 0xFFFFF - so it cannot read back its own 03 records when CS is not 0.)
+//
+// Error contract: every public entry point returns nil on bad input (wrong argument type, malformed
+//   text, invalid image, a limit below) and never raises.
+//
+// Limits: text input at most 256 MiB (the VM's string limit); written text at most 256 MiB (an
+//   image of more than about 95 MiB of data -> nil); at most 65,536 segments in an image (a file of
+//   scattered records that do not merge -> nil; each segment costs two heap values); at most
+//   1,048,576 runs of address-contiguous records while parsing (a large file whose records come in
+//   reverse order -> nil); Flatten span at most 256 MiB; an S0 header written at most 252 bytes.
+
+const _HF_MAX_TEXT = 268435456;     // 256 MiB, text in and out
+const _HF_MAX_SPAN = 268435456;     // 256 MiB, Flatten
+const _HF_MAX_SEGS = 65536;
+const _HF_MAX_RUNS = 1048576;
+const _HF_TOP      = 4294967296;    // 2^32: one past the last address
+
+global _hfHex: block = nil;         // "0123456789ABCDEF"
+global _hfVal: block = nil;         // 256-byte nibble table, 255 = not a hex digit
+
+fn _hfTables(): bool {
+    _hfHex = Buffer.FromString("0123456789ABCDEF");
+    _hfVal = Buffer.Create(256, 1);
+    Buffer.Fill(_hfVal, 255);
+    iter (i from 0 to 10) { _hfVal[48 + i] = i; }
+    iter (i from 0 to 6) {
+        _hfVal[65 + i] = 10 + i;
+        _hfVal[97 + i] = 10 + i;
+    }
+    return true;
+}
+
+global _hfReady: bool = _hfTables();
+
+// The byte spelled by the two hex digits at s[q], s[q + 1], or -1. The caller
+// has checked q + 1 < len(s).
+fn _hfByte(s: string, q: int, val: block): int {
+    let hi: int = val[(u8)s[q]];
+    let lo: int = val[(u8)s[q + 1]];
+    if ((hi | lo) > 15) { return -1; }
+    return (hi << 4) | lo;
+}
+
+// Record k data bytes at address a, decoded at out[o..]: extend the last run
+// when it ends exactly here, else start a run (address, offset, length
+// triples). -1 past the run limit.
+fn _hfRun(runs: [int], a: int, o: int, k: int): int {
+    let m: int = len(runs);
+    if (m > 0 && runs[m - 3] + runs[m - 1] == a && runs[m - 2] + runs[m - 1] == o) {
+        runs[m - 1] = runs[m - 1] + k;
+        return 0;
+    }
+    if (m >= 3 * _HF_MAX_RUNS) { return -1; }
+    Array.Append(runs, a);
+    Array.Append(runs, o);
+    Array.Append(runs, k);
+    return 0;
+}
+
+// Is the byte at s[e] a line end (or e the end of the text)?
+fn _hfEol(s: string, n: int, e: int): bool {
+    if (e == n) { return true; }
+    let c: int = (u8)s[e];
+    return c == 10 || c == 13;
+}
+
+// Intel HEX scanner: every record of s, data decoded into out, runs filled.
+// st[0] <- start (-1 = none). Returns the decoded byte count, or -1.
+fn _hfIhex(s: string, n: int, val: block, out: block, runs: [int], st: [int]): int {
+    var i: int = 0;
+    var o: int = 0;
+    var base: int = 0;
+    var wrap: bool = false;
+    var eof: bool = false;
+    var start: int = -1;
+    while (i < n) {
+        let c: int = (u8)s[i];
+        if (c == 10 || c == 13) { i++; continue; }
+        if (eof || c != 58 || i + 11 > n) { return -1; }
+        let ll: int = _hfByte(s, i + 1, val);
+        let ah: int = _hfByte(s, i + 3, val);
+        let al: int = _hfByte(s, i + 5, val);
+        let tt: int = _hfByte(s, i + 7, val);
+        if ((ll | ah | al | tt) < 0) { return -1; }
+        let end: int = i + 11 + 2 * ll;
+        if (end > n || !_hfEol(s, n, end)) { return -1; }
+        var sum: int = ll + ah + al + tt;
+        var q: int = i + 9;
+        iter (j from 0 to ll) {
+            let hi: int = val[(u8)s[q]];
+            let lo: int = val[(u8)s[q + 1]];
+            if ((hi | lo) > 15) { return -1; }
+            let b: int = (hi << 4) | lo;
+            out[o + j] = b;
+            sum += b;
+            q += 2;
+        }
+        let ck: int = _hfByte(s, q, val);
+        if (ck < 0 || ((sum + ck) & 255) != 0) { return -1; }
+        if (tt == 0) {
+            if (ll > 0) {
+                let off: int = (ah << 8) | al;
+                if (wrap && off + ll > 65536) {
+                    let k1: int = 65536 - off;      // the rest wraps to the segment's start
+                    if (_hfRun(runs, base + off, o, k1) < 0) { return -1; }
+                    if (_hfRun(runs, base, o + k1, ll - k1) < 0) { return -1; }
+                } else {
+                    if (base + off + ll > _HF_TOP) { return -1; }
+                    if (_hfRun(runs, base + off, o, ll) < 0) { return -1; }
+                }
+                o += ll;
+            }
+        } else if (tt == 1) {
+            if (ll != 0) { return -1; }
+            eof = true;
+        } else if (tt == 2) {
+            if (ll != 2) { return -1; }
+            base = ((out[o] << 8) | out[o + 1]) << 4;
+            wrap = true;
+        } else if (tt == 3) {
+            if (ll != 4) { return -1; }
+            start = (((out[o] << 8) | out[o + 1]) << 4) + ((out[o + 2] << 8) | out[o + 3]);
+        } else if (tt == 4) {
+            if (ll != 2) { return -1; }
+            base = ((out[o] << 8) | out[o + 1]) << 16;
+            wrap = false;
+        } else if (tt == 5) {
+            if (ll != 4) { return -1; }
+            start = (out[o] << 24) | (out[o + 1] << 16) | (out[o + 2] << 8) | out[o + 3];
+        } else {
+            return -1;
+        }
+        i = end;
+    }
+    if (!eof) { return -1; }
+    st[0] = start;
+    return o;
+}
+
+// S-record scanner, same contract; also st[1], st[2] <- the S0 bytes' offset
+// and length in out (-1 = no S0).
+fn _hfSrec(s: string, n: int, val: block, out: block, runs: [int], st: [int]): int {
+    var i: int = 0;
+    var o: int = 0;
+    var eof: bool = false;
+    var start: int = -1;
+    var count: int = 0;
+    var hOff: int = -1;
+    var hLen: int = -1;
+    while (i < n) {
+        let c: int = (u8)s[i];
+        if (c == 10 || c == 13) { i++; continue; }
+        if (eof || c != 83 || i + 4 > n) { return -1; }
+        let t: int = (u8)s[i + 1] - 48;
+        if (t < 0 || t > 9 || t == 4) { return -1; }
+        let ll: int = _hfByte(s, i + 2, val);
+        if (ll < 0) { return -1; }
+        let end: int = i + 4 + 2 * ll;
+        if (end > n || !_hfEol(s, n, end)) { return -1; }
+        var aw: int = 2;
+        if (t == 2 || t == 6 || t == 8) { aw = 3; }
+        if (t == 3 || t == 7) { aw = 4; }
+        if (ll < aw + 1) { return -1; }
+        var sum: int = ll;
+        var q: int = i + 4;
+        var a: int = 0;
+        iter (j from 0 to aw) {
+            let b: int = _hfByte(s, q, val);
+            if (b < 0) { return -1; }
+            a = (a << 8) | b;
+            sum += b;
+            q += 2;
+        }
+        let k: int = ll - aw - 1;
+        iter (j from 0 to k) {
+            let hi: int = val[(u8)s[q]];
+            let lo: int = val[(u8)s[q + 1]];
+            if ((hi | lo) > 15) { return -1; }
+            let b: int = (hi << 4) | lo;
+            out[o + j] = b;
+            sum += b;
+            q += 2;
+        }
+        let ck: int = _hfByte(s, q, val);
+        if (ck < 0 || ((sum + ck) & 255) != 255) { return -1; }
+        if (t >= 1 && t <= 3) {
+            count++;
+            if (k > 0) {
+                if (a + k > _HF_TOP) { return -1; }
+                if (_hfRun(runs, a, o, k) < 0) { return -1; }
+                o += k;
+            }
+        } else if (t == 0) {
+            hOff = o;
+            hLen = k;
+            o += k;
+        } else if (t == 5 || t == 6) {
+            if (k != 0 || a != count) { return -1; }
+        } else {
+            if (k != 0) { return -1; }
+            start = a;
+            eof = true;
+        }
+        i = end;
+    }
+    if (!eof) { return -1; }
+    st[0] = start;
+    st[1] = hOff;
+    st[2] = hLen;
+    return o;
+}
+
+// Are the nr runs in ascending address order?
+fn _hfSorted(r: [int], nr: int): bool {
+    iter (k from 1 to nr) {
+        if (r[3 * k] < r[3 * k - 3]) { return false; }
+    }
+    return true;
+}
+
+// Runs reordered by address (stable: equal addresses keep file order, which
+// only matters for rejecting them as overlap).
+fn _hfSortRuns(r: [int], nr: int): [int] {
+    let keys = Array.Create(nr, Type.Int);
+    iter (k from 0 to nr) { keys[k] = r[3 * k] * _HF_MAX_RUNS + k; }
+    Array.Sort(keys);
+    let s = Array.Create(3 * nr, Type.Int);
+    iter (k from 0 to nr) {
+        let m: int = keys[k] % _HF_MAX_RUNS;
+        s[3 * k] = r[3 * m];
+        s[3 * k + 1] = r[3 * m + 1];
+        s[3 * k + 2] = r[3 * m + 2];
+    }
+    return s;
+}
+
+// Segments the sorted runs merge into, or -1 when two overlap.
+fn _hfCountSegs(r: [int], nr: int): int {
+    var segs: int = 0;
+    var end: int = -1;
+    iter (k from 0 to nr) {
+        let a: int = r[3 * k];
+        if (a < end) { return -1; }
+        if (a != end) { segs++; }
+        end = a + r[3 * k + 2];
+    }
+    return segs;
+}
+
+// Hex-encode one Intel HEX record: type t at 16-bit offset a16 with the k
+// bytes d[off..]. Returns the new write position.
+fn _hfIhexRec(out: block, p: int, t: int, a16: int, d: block, off: int, k: int, hx: block): int {
+    let ah: int = a16 >> 8;
+    let al: int = a16 & 255;
+    var sum: int = k + ah + al + t;
+    out[p] = 58;
+    out[p + 1] = hx[k >> 4];
+    out[p + 2] = hx[k & 15];
+    out[p + 3] = hx[ah >> 4];
+    out[p + 4] = hx[ah & 15];
+    out[p + 5] = hx[al >> 4];
+    out[p + 6] = hx[al & 15];
+    out[p + 7] = 48;
+    out[p + 8] = hx[t];
+    var q: int = p + 9;
+    iter (j from 0 to k) {
+        let b: int = d[off + j];
+        out[q] = hx[b >> 4];
+        out[q + 1] = hx[b & 15];
+        sum += b;
+        q += 2;
+    }
+    let ck: int = (0 - sum) & 255;
+    out[q] = hx[ck >> 4];
+    out[q + 1] = hx[ck & 15];
+    out[q + 2] = 10;
+    return q + 3;
+}
+
+// One segment as Intel HEX data records, with an 04 record before any record
+// whose upper 16 address bits differ from st[0] (the previous record's).
+fn _hfIhexSeg(out: block, p: int, d: block, n: int, a: int, hx: block, st: [int], tmp: block): int {
+    var off: int = 0;
+    var w: int = p;
+    while (off < n) {
+        let addr: int = a + off;
+        let up: int = addr >> 16;
+        if (up != st[0]) {
+            st[0] = up;
+            tmp[0] = up >> 8;
+            tmp[1] = up & 255;
+            w = _hfIhexRec(out, w, 4, 0, tmp, 0, 2, hx);
+        }
+        let lo: int = addr & 65535;
+        var k: int = n - off;
+        if (k > 16) { k = 16; }
+        if (k > 65536 - lo) { k = 65536 - lo; }
+        w = _hfIhexRec(out, w, 0, lo, d, off, k, hx);
+        off += k;
+    }
+    return w;
+}
+
+// Hex-encode one S-record: type t, an aw-byte address a, the k bytes d[off..].
+fn _hfSrecRec(out: block, p: int, t: int, aw: int, a: int, d: block, off: int, k: int, hx: block): int {
+    let ll: int = aw + k + 1;
+    var sum: int = ll;
+    out[p] = 83;
+    out[p + 1] = 48 + t;
+    out[p + 2] = hx[ll >> 4];
+    out[p + 3] = hx[ll & 15];
+    var q: int = p + 4;
+    var sh: int = 8 * (aw - 1);
+    while (sh >= 0) {
+        let b: int = (a >> sh) & 255;
+        out[q] = hx[b >> 4];
+        out[q + 1] = hx[b & 15];
+        sum += b;
+        q += 2;
+        sh -= 8;
+    }
+    iter (j from 0 to k) {
+        let b: int = d[off + j];
+        out[q] = hx[b >> 4];
+        out[q + 1] = hx[b & 15];
+        sum += b;
+        q += 2;
+    }
+    let ck: int = (sum & 255) ^ 255;
+    out[q] = hx[ck >> 4];
+    out[q + 1] = hx[ck & 15];
+    out[q + 2] = 10;
+    return q + 3;
+}
+
+// One segment as S1/S2/S3 data records (type t, aw address bytes).
+fn _hfSrecSeg(out: block, p: int, d: block, n: int, a: int, t: int, aw: int, hx: block): int {
+    var off: int = 0;
+    var w: int = p;
+    while (off < n) {
+        var k: int = n - off;
+        if (k > 16) { k = 16; }
+        w = _hfSrecRec(out, w, t, aw, a + off, d, off, k, hx);
+        off += k;
+    }
+    return w;
+}
+
+class HexFile {
+
+    // The segments of a well-formed image (see the header), else nil.
+    fn static _segs(image) {
+        if (type(image) != Type.Object) { return nil; }
+        let segs = image.segments;
+        if (type(segs) != Type.Array || len(segs) > _HF_MAX_SEGS) { return nil; }
+        let st = image.start;
+        if (st != nil && (type(st) != Type.Int || st < 0 || st >= _HF_TOP)) { return nil; }
+        var end = 0;
+        iter (k from 0 to len(segs)) {
+            let s = segs[k];
+            if (type(s) != Type.Object) { return nil; }
+            let a = s.address;
+            let d = s.data;
+            if (type(a) != Type.Int || type(d) != Type.Block) { return nil; }
+            let n = len(d);
+            if (n == 0 || len(Buffer.ToString(d, 0, 1)) != 1) { return nil; }   // 1-byte elements
+            if (a < end || a >= _HF_TOP || a + n > _HF_TOP) { return nil; }
+            end = a + n;
+        }
+        return segs;
+    }
+
+    // Upper bound of the written text for these segments, plus a fixed tail
+    // for header, start, count and end records. perRec: one 16-byte line.
+    // -1 when even two hex digits per data byte would pass the text cap.
+    fn static _bound(segs, perRec: int): int {
+        var b = 1024;
+        var bytes = 0;
+        iter (k from 0 to len(segs)) {
+            let n = len(segs[k].data);
+            bytes += n;
+            b += (n / 16 + n / 65536 + 3) * perRec + (n / 65536 + 2) * 16;
+        }
+        return (2 * bytes > _HF_MAX_TEXT) ? -1 : b;
+    }
+
+    // Parse(text) -> image | nil
+    fn static Parse(text) {
+        if (type(text) != Type.String) { return nil; }
+        let val = _hfVal;
+        let n: int = len(text);
+        if (val == nil || n > _HF_MAX_TEXT) { return nil; }
+        var i = 0;
+        while (i < n && (text[i] == '\n' || text[i] == '\r')) { i++; }
+        if (i == n) { return nil; }
+        let out = Buffer.Create(n / 2 + 8, 1);
+        let runs = Array.Create(0, Type.Int);
+        let st = Array.Create(3, Type.Int);
+        st[2] = -1;
+        var r = -1;
+        if (text[i] == ':') { r = _hfIhex(text, n, val, out, runs, st); }
+        if (text[i] == 'S') { r = _hfSrec(text, n, val, out, runs, st); }
+        if (r < 0) { return nil; }
+
+        let nr: int = len(runs) / 3;
+        var rs: [int] = runs;
+        if (!_hfSorted(runs, nr)) { rs = _hfSortRuns(runs, nr); }
+        let ns = _hfCountSegs(rs, nr);
+        if (ns < 0 || ns > _HF_MAX_SEGS) { return nil; }
+        let segs = [];
+        var k = 0;
+        while (k < nr) {
+            var e = k + 1;
+            var total = rs[3 * k + 2];
+            while (e < nr && rs[3 * e] == rs[3 * e - 3] + rs[3 * e - 1]) {
+                total += rs[3 * e + 2];
+                e++;
+            }
+            var data = nil;
+            if (e == k + 1) {
+                data = Buffer.Slice(out, rs[3 * k + 1], total);
+            } else {
+                data = Buffer.Create(total, 1);
+                var p = 0;
+                iter (m from k to e) {
+                    Buffer.Copy(out, rs[3 * m + 1], data, p, rs[3 * m + 2]);
+                    p += rs[3 * m + 2];
+                }
+            }
+            segs.Append({ address: rs[3 * k], data: data });
+            k = e;
+        }
+        var start = nil;
+        if (st[0] >= 0) { start = st[0]; }
+        var header = nil;
+        if (st[2] >= 0) { header = Buffer.ToString(out, st[1], st[2]); }
+        return { segments: segs, start: start, header: header };
+    }
+
+    // ToIntelHex(image) -> string | nil
+    fn static ToIntelHex(image) {
+        let segs = HexFile._segs(image);
+        let hx = _hfHex;
+        if (segs == nil || hx == nil) { return nil; }
+        let b = HexFile._bound(segs, 44);
+        if (b < 0) { return nil; }
+        let out = Buffer.Create(Math.Min(b, _HF_MAX_TEXT + 2048), 1);
+        let st = Array.Create(1, Type.Int);
+        let tmp = Buffer.Create(4, 1);
+        var p: int = 0;
+        iter (k from 0 to len(segs)) {
+            let s = segs[k];
+            if (p + HexFile._bound([s], 44) > len(out)) { return nil; }   // its text would pass the cap
+            p = _hfIhexSeg(out, p, s.data, len(s.data), s.address, hx, st, tmp);
+            if (p > _HF_MAX_TEXT) { return nil; }
+        }
+        let sa = image.start;
+        if (sa != nil) {
+            var hi = sa >> 16;
+            var lo = sa & 65535;
+            var t = 5;
+            if (sa <= 0xFFFFF) {
+                hi = (sa >> 4) & 0xF000;      // CS:IP with IP = the low 16 bits
+                t = 3;
+            }
+            tmp[0] = hi >> 8;
+            tmp[1] = hi & 255;
+            tmp[2] = lo >> 8;
+            tmp[3] = lo & 255;
+            p = _hfIhexRec(out, p, t, 0, tmp, 0, 4, hx);
+        }
+        p = _hfIhexRec(out, p, 1, 0, tmp, 0, 0, hx);
+        if (p > _HF_MAX_TEXT) { return nil; }
+        return Buffer.ToString(out, 0, p);
+    }
+
+    // ToSrec(image) -> string | nil
+    fn static ToSrec(image) {
+        let segs = HexFile._segs(image);
+        let hx = _hfHex;
+        if (segs == nil || hx == nil) { return nil; }
+        let header = image.header;
+        if (header != nil && (type(header) != Type.String || len(header) > 252)) { return nil; }
+        var top = 0;
+        if (image.start != nil) { top = image.start; }
+        let ns = len(segs);
+        if (ns > 0) {
+            let last = segs[ns - 1];
+            top = Math.Max(top, last.address + len(last.data) - 1);
+        }
+        var aw = 4;
+        if (top <= 0xFFFFFF) { aw = 3; }
+        if (top <= 0xFFFF) { aw = 2; }
+        let b = HexFile._bound(segs, 47);
+        if (b < 0) { return nil; }
+        let out = Buffer.Create(Math.Min(b, _HF_MAX_TEXT + 2048) + 2 * len(header ?? "") + 16, 1);   // + the S0 record
+        var p: int = 0;
+        if (header != nil) {
+            p = _hfSrecRec(out, p, 0, 2, 0, Buffer.FromString(header), 0, len(header), hx);
+        }
+        var count = 0;
+        iter (k from 0 to ns) {
+            let s = segs[k];
+            let n = len(s.data);
+            if (p + HexFile._bound([s], 47) > len(out)) { return nil; }   // its text would pass the cap
+            p = _hfSrecSeg(out, p, s.data, n, s.address, aw - 1, aw, hx);
+            count += (n + 15) / 16;
+            if (p > _HF_MAX_TEXT) { return nil; }
+        }
+        let none = Buffer.Create(0, 1);
+        if (count <= 65535) { p = _hfSrecRec(out, p, 5, 2, count, none, 0, 0, hx); }
+        else { p = _hfSrecRec(out, p, 6, 3, count, none, 0, 0, hx); }
+        p = _hfSrecRec(out, p, 11 - aw, aw, image.start ?? 0, none, 0, 0, hx);
+        if (p > _HF_MAX_TEXT) { return nil; }
+        return Buffer.ToString(out, 0, p);
+    }
+
+    // FromBlock(data, address) -> image | nil
+    fn static FromBlock(data, address) {
+        var d = data;
+        if (type(d) == Type.String) { d = Buffer.FromString(d); }
+        if (type(d) != Type.Block || type(address) != Type.Int) { return nil; }
+        let n = len(d);
+        if (n > 0 && len(Buffer.ToString(d, 0, 1)) != 1) { return nil; }
+        if (address < 0 || address > _HF_TOP || address + n > _HF_TOP) { return nil; }
+        if (n == 0) { return { segments: [], start: nil, header: nil }; }
+        return { segments: [{ address: address, data: d }], start: nil, header: nil };
+    }
+
+    // Flatten(image, fill) -> block | nil
+    fn static Flatten(image, fill) {
+        let segs = HexFile._segs(image);
+        if (segs == nil || type(fill) != Type.Int || fill < 0 || fill > 255) { return nil; }
+        let ns = len(segs);
+        if (ns == 0) { return Buffer.Create(0, 1); }
+        let lo = segs[0].address;
+        let last = segs[ns - 1];
+        let span = last.address + len(last.data) - lo;
+        if (span > _HF_MAX_SPAN) { return nil; }
+        let out = Buffer.Create(span, 1);
+        Buffer.Fill(out, fill);
+        iter (k from 0 to ns) {
+            let s = segs[k];
+            Buffer.Copy(s.data, 0, out, s.address - lo, len(s.data));
+        }
+        return out;
+    }
+}
+
+export { HexFile };

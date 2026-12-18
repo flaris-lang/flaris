@@ -76,14 +76,21 @@ flarisvm ./tests/test_sqlite.fls --unsafe
 
 ## The libraries
 
-69 libraries, all pure Flaris unless noted:
+83 libraries, all pure Flaris unless noted:
 
 **Data & formats** — `CSV`, `XML`, `BinaryIO`, `BitConverter`, `Config`,
-`Template`, `Lexer`, `Protobuf` (proto3 wire codec and `.proto` reader)
+`Template`, `Lexer`, `Protobuf` (proto3 wire codec and `.proto` reader), `Cbor`
+(RFC 8949 binary encoding, deterministic encoder and diagnostic notation),
+`MsgPack` (MessagePack, shaped like `Cbor`, with ext types and timestamps),
+`Diff` (minimal line diffs, `diff -u` output and a patch applier), `Markdown`
+(CommonMark 0.31.2 to HTML, safe by default, optional GFM tables and task lists)
 
-**Compression & archives** — `Deflate`, `Zip`, `Tar` (ustar/pax, plain or gzip)
+**Compression & archives** — `Deflate`, `Zip`, `Tar` (ustar/pax, plain or gzip),
+`Zstd` (Zstandard decompression, RFC 8878), `Lz4` (LZ4 frames and raw blocks,
+both ways)
 
-**Numbers** — `BigInt`, `Decimal`, `Complex`, `Numerics`
+**Numbers** — `BigInt`, `Decimal`, `Complex`, `Numerics`, `Control` (PID, Kalman
+filter, IMU orientation), `Math3D` (vectors, quaternions, 4×4 transforms)
 
 **Collections & structure** — `Linq`, `Graph`, `Treemap`, `Cache`,
 `StringBuilder`
@@ -107,7 +114,8 @@ object storage, with AWS Signature V4 signing for any AWS service)
 
 **System & tooling** — `Argparse`, `Process`, `Logger`, `Profiler`, `Datetime`,
 `Promise`, `Signals`, `Sync` (Mutex/Semaphore/RWLock/Channel for fibers),
-`Ntp` (SNTP client: clock offset and round-trip over UDP), `ConsoleMenu`,
+`Ntp` (SNTP client: clock offset and round-trip over UDP), `Cron` (cron
+expressions: next fire times and scheduled callbacks), `ConsoleMenu`,
 `Test`, `Util`
 
 **Serial & cellular** — `Modem` (AT transport plus 3GPP 27.007/27.005: SIM and
@@ -120,12 +128,16 @@ tracking over `Stream.OpenSerial`)
 and spi-tools), `Gpio` (GPIO lines on Linux: read, drive and watch for edges, through
 libgpiod's tools), `RaspberryPi` (the board: model, temperature, throttling,
 fan, the 40-pin header and a setup check, Pi 3 to Pi 5), `Modbus` (client and
-server, TCP and RTU over serial)
+server, TCP and RTU over serial), `Crc` (any CRC by name from the reveng
+catalogue's 112, or by its parameters), `Framing` (COBS and SLIP packet
+framing, one-shot or a streaming decoder for serial reads), `HexFile` (Intel HEX
+and S-record firmware images, read and write)
 
 **Media** — `Graphics`, `Audio`, `QRCode`, `Png`, `Tiff`, `Pdf`, `Jpeg` (baseline
 and progressive JPEG decoder, pixel-exact with libjpeg-turbo)
 
-**AI** — `AI` (Ollama client)
+**AI** — `AI` (Ollama client), `ML` (train and run neural networks; k-means, PCA,
+k-nearest neighbours), `Onnx` (run models trained in PyTorch or Keras)
 
 Only `SQLite`, `Postgres` and `Redis` require `--unsafe`, because they bind
 their C client libraries through FFI. Every other library, `BinaryIO`,

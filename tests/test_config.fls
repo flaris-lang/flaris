@@ -490,6 +490,21 @@ fn test_nesting_limit() {
     c.LoadYaml(yaml(200));
     check("yaml past the limit is nil", c.Get("a"), nil);
     check("yaml: the next line still loads", c.GetInt("b", nil), 2);
+
+    // Dotted keys, [a.b] headers and YAML indentation nest without the parser recursing; 200 levels
+    // once loaded and then made ToString and Save raise. Past MAX_DEPTH containers load as nil.
+    let path = fn(d) { return String.Repeat("a.", d - 1) + "a"; };
+    var ymap = "";
+    iter (i from 0 to 199) { ymap = ymap + String.Repeat(" ", i) + "a:\n"; }
+    foreach (src in [path(200) + " = 1\nb = 2\n", "[" + path(200) + "]\nx = 1\n[b]\n", ymap + String.Repeat(" ", 199) + "a: 1\nb: 2\n"]) {
+        c = new Config();
+        if (String.StartsWith(src, " ") || String.StartsWith(src, "a:")) { c.LoadYaml(src); } else { c.Load(src); }
+        let back = new Config();
+        back.Load(c.ToString());
+        checkTrue("200 levels deep cut at MAX_DEPTH, saved and read back: " + String.Left(src, 12),
+                  c.Get(path(Config.MAX_DEPTH - 1)) != nil && c.Get(path(Config.MAX_DEPTH)) == nil && c.Has("b") &&
+                  back.ToString() == c.ToString());
+    }
 }
 
 fn test_yaml_booleans() {
@@ -599,6 +614,23 @@ fn test_dotenv() {
     c5.LoadEnvFile(p);
     check(".env file C interpolated", c5.GetString("C", nil), "1-two");
     File.Delete(p);
+
+    // Expansion budget: each value repeats the one before it eight times, so 244 bytes of .env made 256 MiB.
+    // Past max(1 MiB, input) the value expanding and every later one with a reference are nil.
+    var bomb = "V0=xxxxxxxxxxxxxxxx\n";
+    let c6 = new Config();
+    c6.Set("v0", "xxxxxxxxxxxxxxxx");
+    iter (i from 1 to 9) {
+        bomb = bomb + "V" + str(i) + "=" + String.Repeat("$V" + str(i - 1), 8) + "\n";
+        c6.Set("v" + str(i), String.Repeat("${v" + str(i - 1) + "}", 8));
+    }
+    let c7 = new Config();
+    c7.LoadEnv(bomb);
+    checkTrue(".env expansion budget: V5 (512 KiB) expands, V6..V8 are nil",
+              len(c7.GetString("V5", "")) == 524288 && c7.Get("V6") == nil && c7.Get("V8") == nil);
+    c6.Interpolate();
+    checkTrue("Interpolate expansion budget: v5 expands, v6..v8 are nil",
+              len(c6.GetString("v5", "")) == 524288 && c6.Get("v6") == nil && c6.Get("v8") == nil);
 }
 
 fn test_unicode_escapes() {
@@ -691,6 +723,21 @@ fn test_yaml_compact_sequences() {
     check("compact list of maps",    Json.Stringify(c.Get("steps")), "[{\"name\":\"x\",\"run\":\"y\"},{\"name\":\"z\"}]");
     check("nested compact list",     Json.Stringify(c.Get("job.needs")), "[\"one\",\"two\"]");
     check("key after nested list",   c.GetString("job.env", nil),    "e");
+}
+
+// A flow left open on every line rescanned to the end of the text from each
+// one: 20000 lines took about 15 s (found by fuzzing).
+fn test_yaml_unclosed_flows() {
+    Console.WriteLine("\n[44] YAML - unclosed flow collections");
+    let c = new Config();
+    c.LoadYaml("a: [[1,\n[2,\n3]],\n4]\nb: 5\n");
+    check("a flow closed lines later", c.ToString(), "a = [[1, [2, 3]], 4]\nb = 5\n");
+    let u = new Config();
+    let t0: int = Time.Ticks();
+    u.LoadYaml("d: [1,\n" + String.Repeat("[1,\n", 20000) + "b: 2\n");
+    let ms: float = Time.TicksToMs(Time.Ticks() - t0);
+    check("unclosed flows each read as their own line", u.ToString(), "d = [1]\nb = 2\n");
+    checkTrue("20000 of them load in linear time (" + str(int(ms)) + " ms)", ms < 2000.0);
 }
 
 fn test_yaml_block_chomping() {
@@ -818,6 +865,7 @@ fn Main() {
     test_array_of_tables_subtables();
     test_quoted_keys();
     test_yaml_compact_sequences();
+    test_yaml_unclosed_flows();
     test_yaml_block_chomping();
     test_yaml_quoted_escapes();
     test_invalid_values();

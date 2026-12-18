@@ -1,0 +1,366 @@
+// =============================================================================
+// Math3D.fls - 3-D vectors, quaternions and 4×4 transform matrices for robotics, physics and graphics: rotate,
+//   compose, invert and interpolate (slerp) them, and build camera (look-at) and projection matrices.
+// Version: 1.0
+// Category: math
+// Keywords: 3d vector quaternion matrix transform rotation slerp euler projection camera geometry
+//
+// Values are plain arrays of floats, so they cost no objects and pass straight to other code:
+//   a vector is [x, y, z]; a quaternion [w, x, y, z] (as Control's Ahrs.Quaternion()); a 4×4 matrix 16 floats,
+//   row-major, acting on column vectors: p' = M·p, the translation in m[3], m[7] and m[11]. Results are new
+//   arrays and inputs are never changed. Int arrays are fine as inputs.
+//
+// Usage:
+//   import { Vec3, Quat, Mat4 } from library("Math3D", "1.0");
+//
+//   let q = Quat.FromAxisAngle([0.0, 0.0, 1.0], Math.PI / 2.0);       // 90° about z
+//   let v = Quat.Rotate(q, [1.0, 0.0, 0.0]);                          // [0, 1, 0]
+//   let model = Mat4.Mul(Mat4.Translation(0.0, 0.0, -5.0), Quat.ToMat4(q));
+//   let view = Mat4.LookAt([0.0, 2.0, 5.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+//   let proj = Mat4.Perspective(Math.PI / 3.0, 16.0 / 9.0, 0.1, 100.0);
+//   let ndc = Mat4.TransformPoints(Mat4.Mul(proj, Mat4.Mul(view, model)), mesh);   // mesh: x,y,z,x,y,z,...
+//
+// Vec3:
+//   Add(a, b) / Sub(a, b) / Scale(v, s) / Cross(a, b) / Normalize(v) / Lerp(a, b, t)   -> array
+//   Dot(a, b) / Length(v) / Distance(a, b) / Angle(a, b)                               -> float
+//   Normalize of the zero vector is the zero vector; Angle with it is 0.
+//
+// Quat (a unit quaternion is a rotation; every constructor returns one):
+//   Identity() / FromAxisAngle(axis, angle) / FromEuler(roll, pitch, yaw)   -> array
+//   Mul(a, b)          -> array   a·b: rotate by b, then by a
+//   Conjugate(q)       -> array   the inverse rotation, for a unit q
+//   Normalize(q)       -> array   the zero quaternion gives Identity
+//   Rotate(q, v)       -> array   v rotated by q
+//   Slerp(a, b, t)     -> array   constant-speed interpolation along the shorter arc, t in [0, 1]
+//   ToEuler(q)         -> array   [roll, pitch, yaw]
+//   ToMat4(q)          -> array   the rotation as a matrix
+//   Euler angles are Z-Y-X, as Ahrs: yaw about z, then pitch about y, then roll about x, in radians.
+//
+// Mat4:
+//   Identity() / Translation(x, y, z) / Scaling(x, y, z)       -> array
+//   Mul(a, b)                    -> array   a·b: apply b, then a
+//   Transpose(m)                 -> array
+//   Inverse(m)                   -> array   nil if singular
+//   TransformPoint(m, p)         -> array   p with w = 1, divided by the w that comes out (projections)
+//   TransformDir(m, v)           -> array   v with w = 0: rotation and scale, no translation
+//   TransformPoints(m, pts)      -> array   every point of a flat x,y,z,x,y,z,... array, as TransformPoint
+//   LookAt(eye, target, up)      -> array   the view matrix: eye to the origin, looking down -z, up on +y;
+//                                           nil if eye = target or up is along the line of sight
+//   Perspective(fovy, aspect, near, far)               -> array   OpenGL clip space: z = -1 at near,
+//   Orthographic(left, right, bottom, top, near, far)  -> array   +1 at far; nil for an empty volume
+//   A point on the camera plane (w = 0) comes out of a perspective transform infinite.
+// =============================================================================
+
+// ============================================================
+//  Kernels: 4×4 row-major [float] matrices, no allocation.
+// ============================================================
+
+// c = a·b
+fn _m4_mul(a: [float], b: [float], c: [float]): int {
+    let i: int = 0;
+    while (i < 4) {
+        let j: int = 0;
+        while (j < 4) {
+            c[i * 4 + j] = a[i * 4] * b[j] + a[i * 4 + 1] * b[4 + j] + a[i * 4 + 2] * b[8 + j] + a[i * 4 + 3] * b[12 + j];
+            j++;
+        }
+        i++;
+    }
+    return 0;
+}
+
+// out = m⁻¹ by Gauss-Jordan with partial pivoting; w: 32 scratch. 0 if m is singular (a pivot below 1e-14 of its
+// largest entry), else 1.
+fn _m4_inv(m: [float], out: [float], w: [float]): int {
+    let big: float = 0.0;
+    let r: int = 0;
+    while (r < 4) {
+        let c: int = 0;
+        while (c < 4) {
+            w[r * 8 + c] = m[r * 4 + c];
+            w[r * 8 + 4 + c] = r == c ? 1.0 : 0.0;
+            if (Math.AbsF(m[r * 4 + c]) > big) { big = Math.AbsF(m[r * 4 + c]); }
+            c++;
+        }
+        r++;
+    }
+    let col: int = 0;
+    while (col < 4) {
+        let p: int = col;
+        r = col + 1;
+        while (r < 4) { if (Math.AbsF(w[r * 8 + col]) > Math.AbsF(w[p * 8 + col])) { p = r; } r++; }
+        if (!(Math.AbsF(w[p * 8 + col]) > 1e-14 * big)) { return 0; }
+        if (p != col) {
+            let k: int = 0;
+            while (k < 8) { let t: float = w[p * 8 + k]; w[p * 8 + k] = w[col * 8 + k]; w[col * 8 + k] = t; k++; }
+        }
+        let inv: float = 1.0 / w[col * 8 + col];
+        let k: int = 0;
+        while (k < 8) { w[col * 8 + k] = w[col * 8 + k] * inv; k++; }
+        r = 0;
+        while (r < 4) {
+            if (r != col) {
+                let f: float = w[r * 8 + col];
+                k = 0;
+                while (k < 8) { w[r * 8 + k] = w[r * 8 + k] - f * w[col * 8 + k]; k++; }
+            }
+            r++;
+        }
+        col++;
+    }
+    r = 0;
+    while (r < 4) {
+        let c: int = 0;
+        while (c < 4) { out[r * 4 + c] = w[r * 8 + 4 + c]; c++; }
+        r++;
+    }
+    return 1;
+}
+
+// The k points of p (x,y,z,...) through m, each divided by its w, into out.
+fn _m4_points(m: [float], p: [float], out: [float], k: int): int {
+    let i: int = 0;
+    while (i < k) {
+        let x: float = p[3 * i];
+        let y: float = p[3 * i + 1];
+        let z: float = p[3 * i + 2];
+        let w: float = m[12] * x + m[13] * y + m[14] * z + m[15];
+        out[3 * i] = (m[0] * x + m[1] * y + m[2] * z + m[3]) / w;
+        out[3 * i + 1] = (m[4] * x + m[5] * y + m[6] * z + m[7]) / w;
+        out[3 * i + 2] = (m[8] * x + m[9] * y + m[10] * z + m[11]) / w;
+        i++;
+    }
+    return 0;
+}
+
+// a itself if it holds only floats, else a float copy.
+fn _m3_float(a: array): array {
+    if (Array.IsAllFloat(a)) return a;
+    let n: int = len(a);
+    let out: [float] = Array.Create(n, Type.Float);
+    iter(i from 0 to n) { out[i] = a[i] + 0.0; }
+    return out;
+}
+
+// ============================================================
+//  Vectors [x, y, z]
+// ============================================================
+
+class Vec3 {
+    fn static Add(a: array, b: array): array { return [a[0] + b[0] + 0.0, a[1] + b[1] + 0.0, a[2] + b[2] + 0.0]; }
+    fn static Sub(a: array, b: array): array { return [a[0] - b[0] + 0.0, a[1] - b[1] + 0.0, a[2] - b[2] + 0.0]; }
+    fn static Scale(v: array, s: float): array { return [v[0] * s, v[1] * s, v[2] * s]; }
+    fn static Dot(a: array, b: array): float { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + 0.0; }
+
+    fn static Cross(a: array, b: array): array {
+        return [a[1] * b[2] - a[2] * b[1] + 0.0, a[2] * b[0] - a[0] * b[2] + 0.0, a[0] * b[1] - a[1] * b[0] + 0.0];
+    }
+
+    fn static Length(v: array): float { return Math.Sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + 0.0); }
+
+    fn static Distance(a: array, b: array): float { return Vec3.Length(Vec3.Sub(a, b)); }
+
+    fn static Normalize(v: array): array {
+        let l: float = Vec3.Length(v);
+        if (!(l > 0.0)) return [0.0, 0.0, 0.0];
+        return [v[0] / l, v[1] / l, v[2] / l];
+    }
+
+    fn static Lerp(a: array, b: array, t: float): array {
+        return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+    }
+
+    // The angle between a and b, in [0, π]; atan2 keeps it accurate near 0 and π, where acos is not.
+    fn static Angle(a: array, b: array): float {
+        return Math.Atan2(Vec3.Length(Vec3.Cross(a, b)), Vec3.Dot(a, b));
+    }
+}
+
+// ============================================================
+//  Quaternions [w, x, y, z]
+// ============================================================
+
+class Quat {
+    fn static Identity(): array { return [1.0, 0.0, 0.0, 0.0]; }
+
+    // A rotation of angle radians about axis (any length; the zero axis gives Identity), right-handed.
+    fn static FromAxisAngle(axis: array, angle: float): array {
+        let l: float = Vec3.Length(axis);
+        if (!(l > 0.0)) return Quat.Identity();
+        let s: float = Math.Sin(angle * 0.5) / l;
+        return [Math.Cos(angle * 0.5), axis[0] * s, axis[1] * s, axis[2] * s];
+    }
+
+    fn static FromEuler(roll: float, pitch: float, yaw: float): array {
+        let cr: float = Math.Cos(roll * 0.5); let sr: float = Math.Sin(roll * 0.5);
+        let cp: float = Math.Cos(pitch * 0.5); let sp: float = Math.Sin(pitch * 0.5);
+        let cy: float = Math.Cos(yaw * 0.5); let sy: float = Math.Sin(yaw * 0.5);
+        return [cr * cp * cy + sr * sp * sy, sr * cp * cy - cr * sp * sy,
+                cr * sp * cy + sr * cp * sy, cr * cp * sy - sr * sp * cy];
+    }
+
+    fn static ToEuler(q: array): array {
+        let w: float = q[0] + 0.0; let x: float = q[1] + 0.0; let y: float = q[2] + 0.0; let z: float = q[3] + 0.0;
+        let s: float = 2.0 * (w * y - z * x);
+        if (s > 1.0) { s = 1.0; }
+        if (s < -1.0) { s = -1.0; }
+        return [Math.Atan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y)), Math.Asin(s),
+                Math.Atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))];
+    }
+
+    fn static Mul(a: array, b: array): array {
+        return [a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3] + 0.0,
+                a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2] + 0.0,
+                a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1] + 0.0,
+                a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0] + 0.0];
+    }
+
+    fn static Conjugate(q: array): array { return [q[0] + 0.0, 0.0 - q[1], 0.0 - q[2], 0.0 - q[3]]; }
+
+    fn static Normalize(q: array): array {
+        let l: float = Math.Sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3] + 0.0);
+        if (!(l > 0.0)) return Quat.Identity();
+        return [q[0] / l, q[1] / l, q[2] / l, q[3] / l];
+    }
+
+    // v + w·t + u × t with u the vector part and t = 2·(u × v): q·v·q* without the full products.
+    fn static Rotate(q: array, v: array): array {
+        let u = [q[1], q[2], q[3]];
+        let t = Vec3.Scale(Vec3.Cross(u, v), 2.0);
+        let c = Vec3.Cross(u, t);
+        return [v[0] + q[0] * t[0] + c[0], v[1] + q[0] * t[1] + c[1], v[2] + q[0] * t[2] + c[2]];
+    }
+
+    fn static Slerp(a: array, b: array, t: float): array {
+        let d: float = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3] + 0.0;
+        let sb: float = 1.0;
+        if (d < 0.0) { sb = -1.0; d = 0.0 - d; }          // q and -q are the same rotation: take the short way
+        let s0: float = 1.0 - t;
+        let s1: float = t * sb;
+        if (d < 0.9995) {                                  // else nearly equal: the straight line, normalized
+            let th: float = Math.Acos(d);
+            let st: float = Math.Sin(th);
+            s0 = Math.Sin((1.0 - t) * th) / st;
+            s1 = sb * Math.Sin(t * th) / st;
+        }
+        return Quat.Normalize([a[0] * s0 + b[0] * s1, a[1] * s0 + b[1] * s1, a[2] * s0 + b[2] * s1, a[3] * s0 + b[3] * s1]);
+    }
+
+    // The rotation matrix of q (scaled by 2/|q|², so a q off unit length still gives a rotation).
+    fn static ToMat4(q: array): array {
+        let w: float = q[0] + 0.0; let x: float = q[1] + 0.0; let y: float = q[2] + 0.0; let z: float = q[3] + 0.0;
+        let n: float = w * w + x * x + y * y + z * z;
+        let s: float = n > 0.0 ? 2.0 / n : 0.0;
+        let m: [float] = Array.Create(16, Type.Float);
+        m[0] = 1.0 - s * (y * y + z * z); m[1] = s * (x * y - w * z);       m[2] = s * (x * z + w * y);
+        m[4] = s * (x * y + w * z);       m[5] = 1.0 - s * (x * x + z * z); m[6] = s * (y * z - w * x);
+        m[8] = s * (x * z - w * y);       m[9] = s * (y * z + w * x);       m[10] = 1.0 - s * (x * x + y * y);
+        m[15] = 1.0;
+        return m;
+    }
+}
+
+// ============================================================
+//  4×4 matrices: 16 floats, row-major, on column vectors
+// ============================================================
+
+class Mat4 {
+    fn static Identity(): array { return Mat4.Scaling(1.0, 1.0, 1.0); }
+
+    fn static Translation(x: float, y: float, z: float): array {
+        let m: [float] = Array.Create(16, Type.Float);
+        m[0] = 1.0; m[5] = 1.0; m[10] = 1.0; m[15] = 1.0;
+        m[3] = x + 0.0; m[7] = y + 0.0; m[11] = z + 0.0;
+        return m;
+    }
+
+    fn static Scaling(x: float, y: float, z: float): array {
+        let m: [float] = Array.Create(16, Type.Float);
+        m[0] = x + 0.0; m[5] = y + 0.0; m[10] = z + 0.0; m[15] = 1.0;
+        return m;
+    }
+
+    fn static Mul(a: array, b: array): array {
+        let c: [float] = Array.Create(16, Type.Float);
+        _m4_mul(_m3_float(a), _m3_float(b), c);
+        return c;
+    }
+
+    fn static Transpose(m: array): array {
+        let t: [float] = Array.Create(16, Type.Float);
+        iter(i from 0 to 4) { iter(j from 0 to 4) { t[j * 4 + i] = m[i * 4 + j] + 0.0; } }
+        return t;
+    }
+
+    fn static Inverse(m: array): array {
+        let out: [float] = Array.Create(16, Type.Float);
+        let w: [float] = Array.Create(32, Type.Float);
+        if (_m4_inv(_m3_float(m), out, w) == 0) return nil;
+        return out;
+    }
+
+    fn static TransformPoint(m: array, p: array): array {
+        let out: [float] = Array.Create(3, Type.Float);
+        _m4_points(_m3_float(m), _m3_float(p), out, 1);
+        return out;
+    }
+
+    fn static TransformDir(m: array, v: array): array {
+        return [m[0] * v[0] + m[1] * v[1] + m[2] * v[2] + 0.0,
+                m[4] * v[0] + m[5] * v[1] + m[6] * v[2] + 0.0,
+                m[8] * v[0] + m[9] * v[1] + m[10] * v[2] + 0.0];
+    }
+
+    // pts: x,y,z,x,y,z,... (a trailing partial point is ignored).
+    fn static TransformPoints(m: array, pts: array): array {
+        let k: int = len(pts) / 3;
+        let out: [float] = Array.Create(3 * k, Type.Float);
+        _m4_points(_m3_float(m), _m3_float(pts), out, k);
+        return out;
+    }
+
+    fn static LookAt(eye: array, target: array, up: array): array {
+        let f = Vec3.Sub(target, eye);
+        let fl: float = Vec3.Length(f);
+        let s = Vec3.Cross(f, up);
+        let sl: float = Vec3.Length(s);
+        if (!(fl > 0.0) || !(sl > 1e-12 * fl * Vec3.Length(up))) return nil;
+        f = Vec3.Scale(f, 1.0 / fl);
+        s = Vec3.Scale(s, 1.0 / sl);
+        let u = Vec3.Cross(s, f);
+        let m: [float] = Array.Create(16, Type.Float);
+        m[0] = s[0];         m[1] = s[1];         m[2] = s[2];         m[3] = 0.0 - Vec3.Dot(s, eye);
+        m[4] = u[0];         m[5] = u[1];         m[6] = u[2];         m[7] = 0.0 - Vec3.Dot(u, eye);
+        m[8] = 0.0 - f[0];   m[9] = 0.0 - f[1];   m[10] = 0.0 - f[2];  m[11] = Vec3.Dot(f, eye);
+        m[15] = 1.0;
+        return m;
+    }
+
+    // fovy: the vertical field of view in radians; aspect: width / height.
+    fn static Perspective(fovy: float, aspect: float, near: float, far: float): array {
+        if (!(fovy > 0.0 && fovy < Math.PI && aspect > 0.0 && near > 0.0 && far > near)) return nil;
+        let f: float = 1.0 / Math.Tan(fovy * 0.5);
+        let m: [float] = Array.Create(16, Type.Float);
+        m[0] = f / aspect;
+        m[5] = f;
+        m[10] = (far + near) / (near - far);
+        m[11] = 2.0 * far * near / (near - far);
+        m[14] = -1.0;
+        return m;
+    }
+
+    fn static Orthographic(left: float, right: float, bottom: float, top: float, near: float, far: float): array {
+        if (!(Math.AbsF(right - left) > 0.0 && Math.AbsF(top - bottom) > 0.0 && Math.AbsF(far - near) > 0.0)) return nil;
+        let m: [float] = Array.Create(16, Type.Float);
+        m[0] = 2.0 / (right - left);
+        m[3] = 0.0 - (right + left) / (right - left);
+        m[5] = 2.0 / (top - bottom);
+        m[7] = 0.0 - (top + bottom) / (top - bottom);
+        m[10] = -2.0 / (far - near);
+        m[11] = 0.0 - (far + near) / (far - near);
+        m[15] = 1.0;
+        return m;
+    }
+}
+
+export { Vec3, Quat, Mat4 };

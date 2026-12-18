@@ -44,6 +44,9 @@
 //   timeoutMs        the connect and every read, default 30000
 //   maxBodyBytes     the largest response body accepted, default 64 MiB;
 //                    0 for no limit. A larger object fails Get with status 0.
+//                    A List reply is held to 2 MiB (a 1000-key page is under
+//                    2 MB) and an error reply past 2 MiB keeps only its status:
+//                    both are parsed as XML, a node per element.
 //
 // Objects (key is the object name as stored; it is encoded here):
 //   Put(bucket, key, body, opts?)   body: string or block. opts: contentType
@@ -64,7 +67,9 @@
 //                                   -> { ok, status, objects: [{ key, size, etag,
 //                                        lastModified }], prefixes: [string],
 //                                        truncated, next } - pass next as
-//                                   continuationToken for the following page
+//                                   continuationToken for the following page.
+//                                   A truncated page without a new next token
+//                                   is ok false: paging could never end.
 //   Presign(method, bucket, key, expiresSec?)
 //                                   -> URL that works without credentials until
 //                                   it expires: default 3600 s, 1..604800
@@ -107,6 +112,7 @@ import { XML } from library("XML", "1.0");
 
 const _ALGORITHM = "AWS4-HMAC-SHA256";
 const _MAX_EXPIRES = 604800;
+const _MAX_XML = 2097152;   // the largest List or error reply parsed: 4 MiB of <x/> is past the VM's live-value cap
 
 // ---- SigV4 ------------------------------------------------------------------
 
@@ -268,7 +274,7 @@ fn _s3Error(r) {
     r.code = "";
     r.error = "HTTP " + str(r.status);
     let text = _text(r.body);
-    if (!String.Contains(text, "<Error")) { return; }
+    if (len(text) > _MAX_XML || !String.Contains(text, "<Error")) { return; }
     let doc = XML.Parse(text);
     if (doc == nil) { return; }
     let c = XML.Find(doc, "Code") ?? ((doc.tag == "Code") ? doc : nil);
@@ -287,6 +293,7 @@ class S3 {
     let _endpoint: string = "";
     let _pathStyle: bool = true;
     let _transport = nil;
+    let _listTransport = nil;
 
     fn Constructor(opts) {
         let o = opts ?? {};
@@ -303,6 +310,8 @@ class S3 {
         this._transport = { timeoutMs: Object.TryGet(o, "timeoutMs", nil) ?? 30000 };
         let cap = Object.TryGet(o, "maxBodyBytes", nil);
         if (cap != nil) { this._transport.maxBodyBytes = cap; }
+        this._listTransport = { timeoutMs: this._transport.timeoutMs,
+                                maxBodyBytes: (cap != nil && cap > 0 && cap < _MAX_XML) ? cap : _MAX_XML };
     }
 
     // Bucket and key encoded, the key's slashes kept as separators.
@@ -327,11 +336,16 @@ class S3 {
     }
 
     fn Request(method, bucket, key, query, body, headers?) {
+        return this._send(method, bucket, key, query, body, headers, this._transport);
+    }
+
+    fn _send(method, bucket, key, query, body, headers, transport) {
         let url = this._url(bucket, key, query);
         let signed = SigV4.Sign(method, url, headers, body, this._auth);
-        let res = Fiber.Await(Http.RequestAsync(method, url, body, nil, signed.headers, this._transport));
+        let res = Fiber.Await(Http.RequestAsync(method, url, body, nil, signed.headers, transport));
         if (res == nil) {
-            return { ok: false, status: 0, headers: {}, body: nil, code: "", error: "no response from " + this._endpoint };
+            return { ok: false, status: 0, headers: {}, body: nil, code: "",
+                     error: "no response from " + this._endpoint + ", or a body past the size limit" };
         }
         let r = { ok: res.status >= 200 && res.status < 300, status: res.status, headers: res.headers ?? {}, body: res.body };
         if (!r.ok) { _s3Error(r); }
@@ -389,7 +403,7 @@ class S3 {
             let v = Object.TryGet(o, opt, nil);
             if (v != nil) { q[param] = v; }
         }
-        let r = this.Request("GET", bucket, nil, q, nil, nil);
+        let r = this._send("GET", bucket, nil, q, nil, nil, this._listTransport);
         r.objects = [];
         r.prefixes = [];
         r.truncated = false;
@@ -413,6 +427,11 @@ class S3 {
             } else if (n.tag == "NextContinuationToken") {
                 r.next = XML.Text(n);
             }
+        }
+        if (r.truncated && (r.next == nil || r.next == "" || r.next == Object.TryGet(o, "continuationToken", nil))) {
+            r.ok = false;
+            r.code = "";
+            r.error = "a truncated page without a new continuation token";
         }
         return r;
     }

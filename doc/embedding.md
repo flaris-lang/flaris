@@ -426,7 +426,10 @@ back-edges and calls one call into the host may pass. Everything the call runs
 spends it — callbacks a builtin
 makes, fibers the script starts, detached ones too — and every
 `FlarisFunctionCall`, `FlarisFiberStep` and load starts with all of it again. A
-call made from inside one of your host functions shares its caller's.
+call made from inside one of your host functions shares its caller's. Work a
+single builtin does between two checkpoints is not counted: a loop that copies
+a growing array each pass (`a += x` copies the array) costs time in proportion
+to its size, up to what `maxSlabs` and `maxAlloc` let it hold.
 
 - **Spent, the script is stopped** with `Exception.Interrupted`, each fiber at
   its next checkpoint: every enclosing `finally` runs, no `catch` is offered
@@ -1247,15 +1250,17 @@ Two things are outside that guarantee, and both are yours to control:
   allocation raises `OutOfMemory` again. A script that catches it and keeps
   allocating until that last slab is full as well is stopped like a spent
   budget: every enclosing `finally` runs, no `catch` is offered the
-  `OutOfMemory`, and your call returns `FLARIS_ERR_RAISED`. So is a script whose
-  single built-in call creates more than that slab holds (about 4,000 objects)
-  after the ceiling: a built-in finishes before its exception reaches a `catch`.
-  Each such stop lets the pool grow one slab past the ceiling. An allocation
-  that would pass `opt.maxAlloc` is refused the same way, as an ordinary
-  `Exception.OutOfMemory`. Building that exception is never
-  refused, and neither is the rest of what the call that reached the ceiling
-  builds, so that one call can pass it by that much; an array, map or buffer the
-  script keeps does not grow past it. When the system itself refuses memory, the VM reports and exits —
+  `OutOfMemory`, and your call returns `FLARIS_ERR_RAISED`.
+  An allocation that would pass `opt.maxAlloc` is refused the same way, as an
+  ordinary `Exception.OutOfMemory`. Building that exception is never
+  refused, and neither is the rest of what the call that reached either ceiling
+  builds - a built-in that creates millions of objects finishes before its
+  exception reaches a `catch` - so that one call can pass it by that much; an
+  array, map or buffer the script keeps does not grow past it. The slabs the
+  pool takes past its ceiling, for such a call or a stop, go back to the OS
+  once nothing in them is live: at the script's next loop iteration or function
+  call after the exception is handled, or when your call returns (your next
+  one, when the call returned the raise). When the system itself refuses memory, the VM reports and exits —
   there is no memory left to build an exception in. Size `maxSlabs` and
   `maxAlloc` for your workload; the defaults are 1024 slabs and 64 GB.
 - **The signal handlers are opt-out.** With `installSignals` left on, a

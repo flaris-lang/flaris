@@ -1,0 +1,359 @@
+// test_crc.fls - Test suite for Crc.fls
+//
+// Every expected value comes from tests/make_crc_fixtures.py, which parses the reveng CRC catalogue and
+// computes CRCs with its own bit-by-bit Rocksoft model (no table): tests/crc/catalogue.json holds the
+// catalogue rows (hex strings), tests/crc/random.json seeded random inputs, their CRCs for every catalogued
+// algorithm, and random custom parameter sets of every width 1..64. Hash.Crc32 and Modbus.Crc16 are
+// cross-checked on random data.
+//
+// Run: flarisvm --libs=./libs tests/test_crc.fls
+
+import { Crc } from library("Crc", "1.0");
+import { Modbus } from library("Modbus", "1.0");
+
+const DIR = "tests/crc/";
+const MSG = "123456789";
+const FIELDS = ["width", "poly", "init", "refin", "refout", "xorout"];
+
+global passed = 0;
+global failed = 0;
+global _rng = 20261211;
+global _sink = 0;
+
+fn chk(label: string, cond: bool) {
+    if (cond) { passed++; }
+    else { failed++; Console.WriteLine("[FAIL] " + label); }
+}
+
+fn chkEq(label: string, got, expected) {
+    if (got == expected) { passed++; }
+    else {
+        failed++;
+        Console.WriteLine("[FAIL] " + label + " - expected: " + str(expected) + "  got: " + str(got));
+    }
+}
+
+// Seeded 31-bit LCG: 0 <= rnd(n) < n.
+fn rnd(n: int): int {
+    _rng = ((_rng * 1103515245) + 12345) & 0x7fffffff;
+    return (_rng >> 8) % n;
+}
+
+fn randomBlock(n: int): block {
+    let b = Buffer.Create(n, 1);
+    iter (i from 0 to n) { b[i] = rnd(256); }
+    return b;
+}
+
+fn bytesOf(arr): block {
+    let b = Buffer.Create(len(arr), 1);
+    Buffer.FromArray(b, arr);
+    return b;
+}
+
+fn nameOf(x) {
+    let p = Crc.Params(x);
+    return (p == nil) ? nil : p.name;
+}
+
+fn hexOrNil(v, w: int) { return (v == nil) ? nil : Crc.Hex(v, w); }
+
+// ============================================================
+// Catalogue: check values, parameters, aliases, residues
+// ============================================================
+
+fn testCatalogue(cat) {
+    Console.WriteLine("--- catalogue ---");
+    var offered = 0;
+    iter (i from 0 to len(cat)) {
+        let a = cat[i];
+        let w: int = a.width;
+        if (w > 64) {
+            chk(a.name + " (width " + str(w) + ") is not offered",
+                Crc.Params(a.name) == nil && Crc.Compute(a.name, MSG) == nil);
+            continue;
+        }
+        offered++;
+        let p = Crc.Params(a.name);
+        if (p == nil) { chk(a.name + " is in the library's catalogue", false); continue; }
+        chkEq(a.name + " params",
+              str(p.width) + " " + Crc.Hex(p.poly, w) + " " + Crc.Hex(p.init, w) + " " + str(p.refin) + " "
+              + str(p.refout) + " " + Crc.Hex(p.xorout, w) + " " + Crc.Hex(p.check, w) + " " + Crc.Hex(p.residue, w),
+              str(a.width) + " " + a.poly + " " + a.init + " " + str(a.refin) + " " + str(a.refout) + " " + a.xorout
+              + " " + a.check + " " + a.residue);
+        chkEq(a.name + " check", hexOrNil(Crc.Compute(a.name, MSG), w), a.check);
+        chkEq(a.name + " check (lower-case name)", hexOrNil(Crc.Compute(String.ToLower(a.name), MSG), w), a.check);
+        chkEq(a.name + " check via its params", hexOrNil(Crc.Compute(p, MSG), w), a.check);
+        iter (k from 0 to len(a.aliases)) {
+            chkEq("alias " + a.aliases[k], nameOf(a.aliases[k]), a.name);
+            chkEq("alias " + a.aliases[k] + " (lower-case)", nameOf(String.ToLower(a.aliases[k])), a.name);
+        }
+        // residue: the message followed by its own CRC (low byte first when refout), without xorout
+        if (w % 8 == 0 && a.refin == a.refout) {
+            let n: int = w / 8;
+            let c: int = Crc.Compute(a.name, MSG);
+            let cw = Buffer.Create(9 + n, 1);
+            iter (k from 0 to 9) { cw[k] = int(MSG[k]); }
+            iter (k from 0 to n) { cw[9 + (a.refout ? k : n - 1 - k)] = (c >>> (8 * k)) & 255; }
+            chkEq(a.name + " residue", hexOrNil(Crc.Compute(a.name, cw) ^ p.xorout, w), a.residue);
+        }
+    }
+    let names = Crc.Names();
+    chkEq("Names() lists every offered algorithm", len(names), offered);
+    chkEq("Names() is sorted", String.Join(names, ","), String.Join(Array.Sort(Array.Clone(names)), ","));
+    var canonical = true;
+    iter (i from 0 to len(names)) { if (nameOf(names[i]) != names[i]) { canonical = false; } }
+    chk("Names() are canonical names", canonical);
+    chkEq("brief's aliases: CRC-32C", nameOf("CRC-32C"), "CRC-32/ISCSI");
+    chkEq("brief's aliases: crc-32", nameOf("crc-32"), "CRC-32/ISO-HDLC");
+    chkEq("brief's aliases: Modbus", nameOf("Modbus"), "CRC-16/MODBUS");
+    let p1 = Crc.Params("CRC-16/MODBUS");
+    p1.width = 3;
+    chkEq("Params returns a copy", Crc.Params("CRC-16/MODBUS").width, 16);
+}
+
+// ============================================================
+// Random inputs, catalogue and custom parameter sets
+// ============================================================
+
+fn testRandom(cat, rj, inputs) {
+    Console.WriteLine("--- random inputs (bit-by-bit oracle) ---");
+    iter (i from 0 to len(cat)) {
+        let a = cat[i];
+        let w: int = a.width;
+        if (w > 64) { continue; }
+        let exp = rj.results[a.name];
+        iter (k from 0 to len(inputs)) {
+            chkEq(a.name + " random #" + str(k) + " (" + str(len(inputs[k])) + " bytes)",
+                  hexOrNil(Crc.Compute(a.name, inputs[k]), w), exp[k]);
+        }
+        chkEq(a.name + " string == block", Crc.Compute(a.name, Buffer.ToString(inputs[4])), Crc.Compute(a.name, inputs[4]));
+    }
+}
+
+fn testCustom(rj, inputs) {
+    Console.WriteLine("--- custom parameter sets, widths 1..64 ---");
+    // fill the table cache first, so these sets also run the uncached path
+    iter (i from 0 to 300) {
+        let d = Crc.Compute({ width: 24, poly: 2 * i + 1, init: 0, refin: false, refout: false, xorout: 0 }, MSG);
+        if (d == nil) { chk("filler params " + str(i), false); }
+    }
+    iter (i from 0 to len(rj.custom)) {
+        let c = rj.custom[i];   // carries an extra "crcs" field, which Crc ignores
+        let w: int = c.width;
+        let label = "custom w=" + str(w) + " refin=" + str(c.refin) + " refout=" + str(c.refout);
+        iter (k from 0 to len(inputs)) {
+            chkEq(label + " #" + str(k), hexOrNil(Crc.Compute(c, inputs[k]), w), c.crcs[k]);
+        }
+        let e = Crc.New(c);
+        e.Update(Buffer.Slice(inputs[4], 0, 333)).Update(Buffer.Slice(inputs[4], 333, 667));
+        chkEq(label + " New/Update", hexOrNil(e.Value(), w), c.crcs[4]);
+    }
+    let p = { width: 5, poly: 0x15, init: 0x00, refin: true, refout: true, xorout: 0x00 };
+    chkEq("header example: CRC-5/G-704 by params", Crc.Compute(p, MSG), Crc.Params("CRC-5/G-704").check);
+}
+
+fn testSplits(cat, big: block) {
+    Console.WriteLine("--- New/Update over random splits ---");
+    iter (i from 0 to len(cat)) {
+        let a = cat[i];
+        if (a.width > 64) { continue; }
+        let whole = Crc.Compute(a.name, big);
+        let e = Crc.New(a.name);
+        var pos: int = 0;
+        var asString = false;
+        var mid = true;
+        while (pos < len(big)) {
+            var step: int = rnd(260);
+            if (pos + step > len(big)) { step = len(big) - pos; }
+            let piece = Buffer.Slice(big, pos, step);
+            if (e.Update(asString ? Buffer.ToString(piece) : piece) == nil) { mid = false; }
+            pos += step;
+            asString = !asString;
+            if (e.Value() != Crc.Compute(a.name, Buffer.Slice(big, 0, pos))) { mid = false; }
+        }
+        chk(a.name + " Value() along the way", mid);
+        chkEq(a.name + " split == Compute", e.Value(), whole);
+        chkEq(a.name + " Reset", e.Reset().Value(), Crc.Compute(a.name, ""));
+        chkEq(a.name + " reuse after Reset", e.Update(big).Value(), whole);
+    }
+}
+
+// ============================================================
+// Data forms, invalid input, Hex
+// ============================================================
+
+fn testDataForms() {
+    Console.WriteLine("--- data forms ---");
+    let b4 = Buffer.Create(3, 4);
+    b4[0] = 0x34333231;
+    b4[1] = 0x38373635;
+    b4[2] = 0xdeadbeef;
+    chkEq("4-byte block is 12 bytes", len(Buffer.ToString(b4)), 12);
+    chkEq("4-byte block: every byte", Crc.Compute("CRC-32", b4), Crc.Compute("CRC-32", Buffer.ToString(b4)));
+    let b8 = Buffer.Create(2, 8);
+    b8[0] = -1;
+    b8[1] = 0x0102030405060708;
+    chkEq("8-byte block: every byte", Crc.Compute("CRC-64/XZ", b8), Crc.Compute("CRC-64/XZ", Buffer.ToString(b8)));
+    let b2 = Buffer.Create(5, 2);
+    b2[0] = 0x3231;
+    chkEq("2-byte block, New/Update", Crc.New("CRC-16/MODBUS").Update(b2).Value(), Crc.Compute("CRC-16/MODBUS", Buffer.ToString(b2)));
+    let zeros = Buffer.Create(4, 1);
+    chkEq("NUL bytes count (block)", Crc.Compute("CRC-32", zeros), Hash.Crc32(zeros) & 0xffffffff);
+    chkEq("NUL bytes count (string)", Crc.Compute("CRC-32", Buffer.ToString(zeros)), Crc.Compute("CRC-32", zeros));
+    chkEq("empty string = init-only CRC-16/MODBUS", Crc.Compute("CRC-16/MODBUS", ""), 0xffff);
+}
+
+fn without(base, skip: string) {
+    let o = {};
+    iter (i from 0 to len(FIELDS)) { if (FIELDS[i] != skip) { o[FIELDS[i]] = base[FIELDS[i]]; } }
+    return o;
+}
+
+fn with(base, field: string, value) {
+    let o = without(base, "");
+    o[field] = value;
+    return o;
+}
+
+fn testInvalid() {
+    Console.WriteLine("--- invalid input -> nil ---");
+    let base = { width: 16, poly: 0x8005, init: 0xffff, refin: true, refout: true, xorout: 0 };
+    chkEq("base params are CRC-16/MODBUS", Crc.Compute(base, MSG), Crc.Params("MODBUS").check);
+    let bad = [
+        ["width 0", with(base, "width", 0)], ["width 65", with(base, "width", 65)],
+        ["width -1", with(base, "width", -1)], ["width float", with(base, "width", 16.0)],
+        ["width string", with(base, "width", "16")], ["width bool", with(base, "width", true)],
+        ["poly wider than width", with(base, "poly", 0x18005)], ["poly negative", with(base, "poly", -1)],
+        ["poly float", with(base, "poly", 1.5)], ["poly string", with(base, "poly", "0x8005")],
+        ["init wider than width", with(base, "init", 0x10000)], ["init negative", with(base, "init", -1)],
+        ["xorout wider than width", with(base, "xorout", 0x10000)], ["xorout nil", with(base, "xorout", nil)],
+        ["refin int", with(base, "refin", 1)], ["refout string", with(base, "refout", "true")],
+        ["width 1, poly 2", { width: 1, poly: 2, init: 0, refin: false, refout: false, xorout: 0 }],
+        ["width 63, poly 2^63-1+1", { width: 63, poly: -9223372036854775807 - 1, init: 0, refin: false, refout: false, xorout: 0 }],
+    ];
+    iter (i from 0 to len(FIELDS)) { bad.Append(["missing " + FIELDS[i], without(base, FIELDS[i])]); }
+    let specs = [nil, 5, 1.5, true, [], [16], Buffer.Create(2, 1), "", "CRC-99/NOPE", "CRC-16/MODBUS ", " MODBUS", "CRC-82/DARC"];
+    iter (i from 0 to len(specs)) { bad.Append(["spec " + str(specs[i]), specs[i]]); }
+    iter (i from 0 to len(bad)) {
+        chkEq("Compute: " + bad[i][0], Crc.Compute(bad[i][1], MSG), nil);
+        chkEq("New: " + bad[i][0], Crc.New(bad[i][1]), nil);
+    }
+    chk("width 64 accepts negative values",
+        Crc.Compute({ width: 64, poly: -1, init: -1, refin: false, refout: true, xorout: -1 }, MSG) != nil);
+    chk("width 1, poly 1 is valid", Crc.Compute({ width: 1, poly: 1, init: 0, refin: false, refout: false, xorout: 0 }, MSG) != nil);
+
+    let data = [nil, 5, 1.5, true, [1, 2, 3], { a: 1 }, 'c'];
+    iter (i from 0 to len(data)) {
+        chkEq("Compute data " + str(data[i]), Crc.Compute("CRC-32", data[i]), nil);
+    }
+    let e = Crc.New("CRC-16/MODBUS");
+    e.Update("1234");
+    chkEq("Update(nil) -> nil", e.Update(nil), nil);
+    chkEq("Update([1]) -> nil", e.Update([1]), nil);
+    chkEq("Update(5) -> nil", e.Update(5), nil);
+    e.Update("56789");
+    chkEq("bad Updates leave the engine unchanged", e.Value(), 0x4b37);
+
+    chkEq("Params(nil)", Crc.Params(nil), nil);
+    chkEq("Params(5)", Crc.Params(5), nil);
+    chkEq("Params('')", Crc.Params(""), nil);
+    chkEq("Params(unknown)", Crc.Params("CRC-16/NOPE"), nil);
+    chkEq("Params(params object)", Crc.Params(base), nil);
+
+    let hexBad = [[nil, 8], [1.0, 8], ["ff", 8], [256, 8], [-1, 8], [-1, 63], [2, 1], [1, 0], [1, 65], [1, nil], [1, "8"], [1, 8.0]];
+    iter (i from 0 to len(hexBad)) {
+        chkEq("Hex(" + str(hexBad[i][0]) + ", " + str(hexBad[i][1]) + ")", Crc.Hex(hexBad[i][0], hexBad[i][1]), nil);
+    }
+}
+
+fn testHex() {
+    Console.WriteLine("--- Hex ---");
+    chkEq("Hex(0, 1)", Crc.Hex(0, 1), "0");
+    chkEq("Hex(1, 1)", Crc.Hex(1, 1), "1");
+    chkEq("Hex(5, 3)", Crc.Hex(5, 3), "5");
+    chkEq("Hex(0xf, 4)", Crc.Hex(0xf, 4), "f");
+    chkEq("Hex(0x1f, 5)", Crc.Hex(0x1f, 5), "1f");
+    chkEq("Hex(1, 16)", Crc.Hex(1, 16), "0001");
+    chkEq("Hex(0xabc, 12)", Crc.Hex(0xabc, 12), "abc");
+    chkEq("Hex(0xabc, 13)", Crc.Hex(0xabc, 13), "0abc");
+    chkEq("Hex(0xffffffff, 32)", Crc.Hex(0xffffffff, 32), "ffffffff");
+    chkEq("Hex(0, 64)", Crc.Hex(0, 64), String.PadLeft("", 16, "0"));
+    chkEq("Hex(-1, 64)", Crc.Hex(-1, 64), String.PadLeft("", 16, "f"));
+    chkEq("Hex(min int, 64)", Crc.Hex(1 << 63, 64), "8" + String.PadLeft("", 15, "0"));
+    chkEq("Hex(max int, 64)", Crc.Hex((1 << 63) - 1, 64), "7" + String.PadLeft("", 15, "f"));
+    chkEq("Hex(0x0123456789abcdef, 64)", Crc.Hex(0x0123456789abcdef, 64), "0123456789abcdef");
+    chkEq("Hex(-2, 64) low nibble", Crc.Hex(-2, 64), String.PadLeft("e", 16, "f"));
+}
+
+// ============================================================
+// Cross-checks against Hash.Crc32 and Modbus.Crc16
+// ============================================================
+
+fn testCrossChecks() {
+    Console.WriteLine("--- Hash.Crc32 and Modbus.Crc16 ---");
+    iter (i from 0 to 40) {
+        let n: int = (i < 5) ? i : rnd(400);
+        let b = randomBlock(n);
+        let s = Buffer.ToString(b);
+        chkEq("Hash.Crc32 == CRC-32 (" + str(n) + " bytes)", Crc.Compute("CRC-32", s), Hash.Crc32(s) & 0xffffffff);
+        chkEq("Modbus.Crc16 == CRC-16/MODBUS (" + str(n) + " bytes)", Crc.Compute("CRC-16/MODBUS", b), Modbus.Crc16(b));
+    }
+}
+
+// ============================================================
+// Benchmarks
+// ============================================================
+
+fn bench(name: string, f: fn, n: int) {
+    f(); f(); f();
+    let t0: int = Time.Ticks();
+    iter (i from 0 to n) { f(); }
+    let dt: int = Time.Ticks() - t0;
+    Console.WriteLine(
+        String.PadRight(name, 48),
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToMs(dt)]), 9), " ms  ",
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToUs(dt) / float(n)]), 11), " µs/call"
+    );
+}
+
+fn benchmarks() {
+    Console.WriteLine("");
+    Console.WriteLine("--- Benchmarks ---");
+    let kb = randomBlock(1024);
+    let frame = randomBlock(8);
+    bench("Crc.Compute CRC-32 (1 KiB)", fn() { _sink = _sink ^ Crc.Compute("CRC-32", kb); }, 2000);
+    bench("Crc.Compute CRC-64/XZ (1 KiB)", fn() { _sink = _sink ^ Crc.Compute("CRC-64/XZ", kb); }, 2000);
+    bench("Crc.Compute CRC-16/MODBUS (8-byte frame)", fn() { _sink = _sink ^ Crc.Compute("CRC-16/MODBUS", frame); }, 20000);
+    bench("Crc.New+Update+Value CRC-32C (8-byte frame)", fn() { _sink = _sink ^ Crc.New("CRC-32C").Update(frame).Value(); }, 20000);
+}
+
+fn Main(): int {
+    let cj = Json.Parse(File.ReadText(DIR + "catalogue.json"));
+    let rj = Json.Parse(File.ReadText(DIR + "random.json"));
+    if (cj == nil || rj == nil) {
+        Console.WriteLine("cannot read " + DIR + "catalogue.json / random.json (run from the repo root)");
+        return 1;
+    }
+    let inputs = [];
+    iter (i from 0 to len(rj.inputs)) { inputs.Append(bytesOf(rj.inputs[i])); }
+
+    testCatalogue(cj.algorithms);
+    testRandom(cj.algorithms, rj, inputs);
+    testCustom(rj, inputs);
+    testSplits(cj.algorithms, inputs[4]);
+    testDataForms();
+    testInvalid();
+    testHex();
+    testCrossChecks();
+
+    benchmarks();
+    Console.WriteLine("");
+    Console.WriteLine("Tests run: " + str(passed + failed) + "  failed: " + str(failed));
+    if (failed == 0) {
+        Console.Ok("All CRC tests passed!");
+    } else {
+        Console.WriteLine("Some tests FAILED.");
+    }
+    return failed;
+}
