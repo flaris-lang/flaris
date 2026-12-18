@@ -1,11 +1,17 @@
-// Ssh.fls - SSH-2 client for Flaris: run commands on a remote host.
+// Ssh.fls - SSH-2 client written in Flaris: curve25519 key exchange, `ssh-ed25519` host keys pinned like
+//   known_hosts, the ChaCha20-Poly1305 cipher, password and Ed25519 public-key authentication, and a session
+//   channel per command that returns stdout, stderr and the exit status. Nothing raises.
 // Version: 1.0
+// Category: web
+// Keywords: remote shell exec openssh dropbear router
 //
 // A client written on Stream sockets and the Crypto builtins: curve25519
 // key exchange, ssh-ed25519 host keys, the chacha20-poly1305@openssh.com
 // cipher, password and Ed25519 public-key authentication, and a session
 // channel per command. That is the set every OpenSSH and Dropbear of the last
-// decade offers first, so nothing else is negotiated.
+// decade offers first, so nothing else is negotiated. With a server that offers
+// strict key exchange too (OpenSSH 9.6 and later), the client uses it, which
+// closes the Terrapin attack (CVE-2023-48795).
 //
 // Usage:
 //   import { SshClient } from library("Ssh", "1.0");
@@ -77,7 +83,7 @@ const _CHANNEL_REQUEST         = 98;
 const _CHANNEL_SUCCESS         = 99;
 const _CHANNEL_FAILURE         = 100;
 
-const _KEX_NAMES     = "curve25519-sha256,curve25519-sha256@libssh.org";
+const _KEX_NAMES     = "curve25519-sha256,curve25519-sha256@libssh.org,kex-strict-c-v00@openssh.com";
 const _HOSTKEY_NAMES = "ssh-ed25519";
 const _CIPHER_NAMES  = "chacha20-poly1305@openssh.com";
 const _MAC_NAMES     = "hmac-sha2-256";
@@ -144,7 +150,7 @@ class _Bytes
     // byte in front when the top bit is set.
     fn Mpint(b) {
         let start = 0;
-        while (start < len(b) && Buffer.ReadU8At(b, start) == 0) { start += 1; }
+        while (start < len(b) && Buffer.ReadU8At(b, start) == 0) { start++; }
         let body = Buffer.Slice(b, start, len(b) - start);
         if (len(body) > 0 && Buffer.ReadU8At(body, 0) >= 128) {
             let z = Buffer.Create(1, 1);
@@ -180,7 +186,7 @@ class _Reader
     fn Byte() {
         if (_at + 1 > len(_b)) { return nil; }
         let v = Buffer.ReadU8At(_b, _at);
-        _at += 1;
+        _at++;
         return v;
     }
     fn Bool() { let v = this.Byte(); return (v == nil) ? nil : v != 0; }
@@ -235,6 +241,7 @@ class SshClient
 
     let _nextChannel: int = 0;
     let _inKex: bool = false;     // a key exchange is running; a KEXINIT then is its own
+    let _strict: bool = false;    // both sides offered strict key exchange (OpenSSH PROTOCOL, 1.10)
 
     fn Constructor(host: string, port: int, opts?) {
         _host = host;
@@ -322,7 +329,7 @@ class SshClient
             let sealed = Buffer.Concat(encLen, encBody);
             out = Buffer.Concat(sealed, Crypto.Poly1305(polyKey, sealed));
         }
-        _seqOut += 1;
+        _seqOut++;
         return this._write(out);
     }
 
@@ -352,7 +359,7 @@ class SshClient
             if (!Crypto.ConstantTimeEquals(tag, expect)) { _lastError = "packet authentication failed"; return nil; }
             plain = Crypto.ChaCha20(_sK2, nonce, 1, encBody);
         }
-        _seqIn += 1;
+        _seqIn++;
         let pad = Buffer.ReadU8At(plain, 0);
         let payloadLen = len(plain) - 1 - pad;
         if (payloadLen < 1) { _lastError = "bad padding"; return nil; }
@@ -380,6 +387,11 @@ class SshClient
                 r.Byte(); r.U32();
                 _lastError = "server disconnected: " + (r.Text() ?? "");
                 _lastKind = "closed";
+                return nil;
+            }
+            if (_strict && !_encrypted) {
+                _lastError = "strict key exchange: unexpected message " + str(t);
+                _lastKind = "protocol";
                 return nil;
             }
             if (t == _GLOBAL_REQUEST) {
@@ -410,6 +422,7 @@ class SshClient
         _encrypted = false;
         _seqOut = 0;
         _seqIn = 0;
+        _strict = false;
         _sessionId = nil;
         _hostKeyBlob = nil;
         _nextChannel = 0;
@@ -423,7 +436,7 @@ class SshClient
             let line = Stream.ReadLine(_sock);
             if (line == nil) { return this._fail("closed", "connection closed before the version exchange"); }
             if (String.StartsWith(line, "SSH-")) { _vs = line; break; }
-            tries += 1;
+            tries++;
         }
         if (!String.StartsWith(_vs, "SSH-2.0-") && !String.StartsWith(_vs, "SSH-1.99-")) {
             return this._fail("protocol", "not an SSH-2 server: " + _vs);
@@ -475,6 +488,12 @@ class SshClient
         }
         if (!_listHas(names[3], "chacha20-poly1305@openssh.com")) {
             return { ok: false, error: "server does not offer chacha20-poly1305@openssh.com (" + names[3] + ")", errorKind: "protocol" };
+        }
+        // Terrapin drops a message unseen at the start of the encrypted stream: strict mode restarts the
+        // sequence numbers at every NEWKEYS, and the first exchange accepts nothing but its own messages.
+        if (_sessionId == nil) {
+            _strict = _listHas(names[0], "kex-strict-s-v00@openssh.com");
+            if (_strict && _seqIn != 1) { return { ok: false, error: "strict key exchange: the server sent a packet before its KEXINIT", errorKind: "protocol" }; }
         }
         let firstFollows = sr.Bool();
         if (firstFollows == true) {
@@ -551,9 +570,11 @@ class SshClient
 
         let nk = new _Bytes();
         if (!this._send(nk.Byte(_NEWKEYS).Build())) { return { ok: false, error: "write failed", errorKind: "closed" }; }
+        if (_strict) { _seqOut = 0; }
         _cK1 = Buffer.Slice(cK, 32, 32);
         _cK2 = Buffer.Slice(cK, 0, 32);
         if (this._expect([_NEWKEYS]) == nil) { return { ok: false, error: _lastError, errorKind: _lastKind }; }
+        if (_strict) { _seqIn = 0; }
         _sK1 = Buffer.Slice(sK, 32, 32);
         _sK2 = Buffer.Slice(sK, 0, 32);
         _encrypted = true;
@@ -643,7 +664,7 @@ class SshClient
     fn Exec(command: string) {
         if (!_connected) { return { ok: false, error: "not connected", errorKind: "closed", stdout: "", stderr: "", exitStatus: -1 }; }
         let mine = _nextChannel;
-        _nextChannel += 1;
+        _nextChannel++;
 
         let open = new _Bytes();
         open.Byte(_CHANNEL_OPEN).Str("session").U32(mine).U32(_WINDOW).U32(_MAX_PACKET);

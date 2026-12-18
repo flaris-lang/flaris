@@ -1,0 +1,334 @@
+// test_control.fls
+// Tests for libs/Control.fls: Pid, Kalman, Ahrs. The Kalman filter is checked against the information form computed
+// with Numerics' LinAlg; the AHRS against sensor readings synthesized from a known orientation.
+import { Pid, Kalman, Ahrs } from library("Control", "1.0");
+import { LinAlg } from library("Numerics", "1.0");
+
+global passed = 0;
+global failed = 0;
+
+fn assert(name: string, cond: bool) {
+    if (cond) {
+        Console.WriteLine("[PASS] " + name);
+        passed++;
+    } else {
+        Console.WriteLine("[FAIL] " + name);
+        failed++;
+    }
+}
+
+fn assertClose(name: string, a: float, b: float, tol: float) {
+    if (Math.AbsF(a - b) <= tol) {
+        Console.WriteLine("[PASS] " + name);
+        passed++;
+    } else {
+        Console.WriteLine("[FAIL] " + name + "  got=" + str(a) + "  want=" + str(b));
+        failed++;
+    }
+}
+
+fn maxDiff(a: array, b: array): float {
+    if (len(a) != len(b)) return 1e300;
+    let d: float = 0.0;
+    iter(i from 0 to len(a)) { let e: float = Math.AbsF(a[i] - b[i]); if (e > d) { d = e; } }
+    return d;
+}
+
+// ============================================================
+//  PID
+// ============================================================
+
+fn test_pid() {
+    Console.WriteLine("=== Pid ===");
+    assertClose("P term", new Pid(2.0, 0.0, 0.0).Update(1.0, 0.25, 0.1), 1.5, 0.0);
+
+    let pi = new Pid(0.0, 1.0, 0.0);
+    let u: float = 0.0;
+    iter(k from 0 to 10) { u = pi.Update(1.0, 0.0, 0.1); }
+    assertClose("I term integrates e·dt", u, 1.0, 1e-12);
+    pi.ki = 2.0;
+    assertClose("changing ki gives no bump", pi.Update(0.0, 0.0, 0.1), u, 0.0);
+    pi.Reset();
+    assertClose("Reset clears the integral", pi.Update(1.0, 0.0, 0.1), 0.2, 1e-12);
+
+    let pd = new Pid(0.0, 0.0, 1.0);
+    assertClose("D: first call has no rate", pd.Update(0.0, 0.0, 0.1), 0.0, 0.0);
+    assertClose("D acts on the measurement", pd.Update(0.0, 0.1, 0.1), -1.0, 1e-12);
+    assertClose("D: no kick on a setpoint step", pd.Update(5.0, 0.1, 0.1), 0.0, 0.0);
+    assertClose("dt = 0 keeps the last output", pd.Update(9.0, 7.0, 0.0), 0.0, 0.0);
+    let pf = new Pid(0.0, 0.0, 1.0);
+    assert("SetDerivativeFilter", pf.SetDerivativeFilter(0.1));
+    pf.Update(0.0, 0.0, 0.1);
+    assertClose("filtered D: dt/(tau+dt) of the raw rate", pf.Update(0.0, 0.1, 0.1), -0.5, 1e-12);
+    assert("negative tau refused", !pf.SetDerivativeFilter(-1.0));
+
+    let lim = new Pid(10.0, 0.0, 0.0);
+    assert("SetLimits", lim.SetLimits(-1.0, 1.0));
+    assertClose("clamped high", lim.Update(1.0, 0.0, 0.1), 1.0, 0.0);
+    assertClose("clamped low", lim.Update(-1.0, 0.0, 0.1), -1.0, 0.0);
+    assert("lo > hi refused", !lim.SetLimits(2.0, 1.0));
+
+    let aw = new Pid(0.0, 1.0, 0.0);
+    aw.SetLimits(0.0, 1.0);
+    iter(k from 0 to 100) { aw.Update(1.0, 0.0, 0.1); }              // 10 s against the limit
+    assertClose("anti-windup: leaves saturation at once", aw.Update(-1.0, 0.0, 0.1), 0.9, 1e-12);
+
+    // First-order plant y' = u - y under PI control: settles on the setpoint, no steady-state error.
+    let c = new Pid(2.0, 1.0, 0.0);
+    c.SetLimits(0.0, 1.5);
+    let y: float = 0.0;
+    let umax: float = 0.0;
+    iter(k from 0 to 3000) {
+        let uk: float = c.Update(1.0, y, 0.01);
+        if (uk > umax) { umax = uk; }
+        y = y + (uk - y) * 0.01;
+    }
+    assertClose("closed loop settles", y, 1.0, 1e-3);
+    assert("closed loop stays in the limits", umax <= 1.5);
+}
+
+// ============================================================
+//  Kalman
+// ============================================================
+
+fn test_kalman() {
+    Console.WriteLine("=== Kalman ===");
+    // One update from x = 0, P = I, observing the first of two states with R = 1: K = [0.5, 0].
+    let k1 = new Kalman(2, 1);
+    assert("Update", k1.Update([1.0]));
+    assert("one update: x", maxDiff(k1.State(), [0.5, 0.0]) < 1e-15);
+    assert("one update: P", maxDiff(k1.Covariance(), [0.5, 0.0, 0.0, 1.0]) < 1e-15);
+
+    let kp = new Kalman(2, 1);
+    kp.SetState([1, 1]);                                               // ints are fine
+    kp.SetTransition([1.0, 1.0, 0.0, 1.0]);
+    kp.SetProcessNoise([0.5, 0.0, 0.0, 0.25]);
+    kp.Predict();
+    assert("Predict: x = F·x", maxDiff(kp.State(), [2.0, 1.0]) < 1e-15);
+    assert("Predict: P = F·P·Fᵀ + Q", maxDiff(kp.Covariance(), [2.5, 1.0, 1.0, 1.25]) < 1e-15);
+    assert("SetControl", kp.SetControl([0.5, 1.0]));
+    assert("PredictControl", kp.PredictControl([2]));
+    assert("PredictControl: x = F·x + B·u", maxDiff(kp.State(), [4.0, 3.0]) < 1e-15);
+
+    // 3 states, 2 correlated measurements: the posterior must equal the information form
+    // P⁺ = (P⁻¹ + Hᵀ·R⁻¹·H)⁻¹, x⁺ = P⁺·(P⁻¹·x + Hᵀ·R⁻¹·z).
+    let P0 = [4.0, 1.0, 0.5, 1.0, 3.0, 0.2, 0.5, 0.2, 2.0];
+    let x0 = [1.0, -1.0, 0.5];
+    let H = [1.0, 0.0, 1.0, 0.0, 1.0, -1.0];
+    let Ht = [1.0, 0.0, 0.0, 1.0, 1.0, -1.0];
+    let R = [0.5, 0.1, 0.1, 0.8];
+    let z = [2.0, 0.3];
+    let k3 = new Kalman(3, 2);
+    k3.SetState(x0);
+    k3.SetCovariance(P0);
+    k3.SetObservation(H);
+    k3.SetMeasurementNoise(R);
+    assert("3x2 Update", k3.Update(z));
+    let Pi = LinAlg.Inverse(P0, 3);
+    let HtRi = LinAlg.MatMul(Ht, LinAlg.Inverse(R, 2), 3, 2, 2);
+    let info = LinAlg.MatMul(HtRi, H, 3, 2, 3);
+    iter(i from 0 to 9) { info[i] = info[i] + Pi[i]; }
+    let Pp = LinAlg.Inverse(info, 3);
+    let rhs = LinAlg.MatVec(Pi, x0, 3, 3);
+    let hz = LinAlg.MatVec(HtRi, z, 3, 2);
+    iter(i from 0 to 3) { rhs[i] = rhs[i] + hz[i]; }
+    assert("3x2 x = information form (" + str(maxDiff(k3.State(), LinAlg.MatVec(Pp, rhs, 3, 3))) + ")",
+           maxDiff(k3.State(), LinAlg.MatVec(Pp, rhs, 3, 3)) < 1e-12);
+    assert("3x2 P = information form", maxDiff(k3.Covariance(), Pp) < 1e-12);
+    let pc = k3.Covariance();
+    assert("P stays symmetric", maxDiff([pc[1], pc[2], pc[5]], [pc[3], pc[6], pc[7]]) <= 0.0);
+
+    // A constant measured with noise R = 4 and a vague prior: x is the sample mean, P = R/N.
+    let kc = new Kalman(1, 1);
+    kc.SetCovariance([1e12]);
+    kc.SetMeasurementNoise([4.0]);
+    let sum: float = 0.0;
+    iter(i from 0 to 50) {
+        let zi: float = 7.0 + 2.0 * Math.Sin(i * 1.7);
+        sum = sum + zi;
+        kc.Predict();
+        kc.Update([zi]);
+    }
+    assertClose("constant: the sample mean", kc.State()[0], sum / 50.0, 1e-9);
+    assertClose("constant: P = R/N", kc.Covariance()[0], 4.0 / 50.0, 1e-12);
+
+    // Position and velocity from noisy positions of a target moving at 2 units/s.
+    let kt = new Kalman(2, 1);
+    kt.SetTransition([1.0, 0.1, 0.0, 1.0]);
+    kt.SetObservation([1.0, 0.0]);
+    kt.SetProcessNoise([1e-6, 0.0, 0.0, 1e-6]);
+    kt.SetMeasurementNoise([0.25]);
+    kt.SetCovariance([100.0, 0.0, 0.0, 100.0]);
+    let errSq: float = 0.0;
+    let noiseSq: float = 0.0;
+    iter(i from 1 to 301) {
+        let truth: float = 1.0 + 2.0 * (i * 0.1);
+        let noise: float = 0.5 * Math.Sin(i * 12.9898) * 1.4;
+        kt.Predict();
+        kt.Update([truth + noise]);
+        if (i > 200) {
+            let e: float = kt.State()[0] - truth;
+            errSq = errSq + e * e;
+            noiseSq = noiseSq + noise * noise;
+        }
+    }
+    assertClose("tracking: velocity", kt.State()[1], 2.0, 0.02);
+    assert("tracking: position beats the raw readings 5x (" + str(Math.Sqrt(errSq / noiseSq)) + ")", errSq * 25.0 < noiseSq);
+
+    // Refusals change nothing.
+    let kb = new Kalman(2, 1);
+    assert("SetTransition wrong length -> false", !kb.SetTransition([1.0, 2.0, 3.0]));
+    assert("SetControl not a multiple of n -> false", !kb.SetControl([1.0, 2.0, 3.0]));
+    assert("PredictControl without SetControl -> false", !kb.PredictControl([1.0]));
+    assert("Update wrong length -> false", !kb.Update([1.0, 2.0]));
+    kb.SetMeasurementNoise([-10.0]);                                   // S = 1 - 10
+    assert("Update with S not positive definite -> false", !kb.Update([1.0]));
+    assert("refusals left x and P alone", maxDiff(kb.State(), [0.0, 0.0]) <= 0.0 && maxDiff(kb.Covariance(), [1.0, 0.0, 0.0, 1.0]) <= 0.0);
+    let st = kb.State();
+    st[0] = 99.0;
+    assertClose("State() is a copy", kb.State()[0], 0.0, 0.0);
+    let threw = false;
+    try { new Kalman(0, 1); } catch (e) { threw = true; }
+    assert("Kalman(0, 1) throws", threw);
+}
+
+// ============================================================
+//  AHRS
+// ============================================================
+
+global D = Math.PI / 180.0;
+
+// v (earth axes) in the axes of a sensor at roll, pitch, yaw (Z-Y-X): Rx(roll)ᵀ·Ry(pitch)ᵀ·Rz(yaw)ᵀ·v.
+fn body(roll: float, pitch: float, yaw: float, v: array): array {
+    let cz: float = Math.Cos(yaw); let sz: float = Math.Sin(yaw);
+    let x1: float = cz * v[0] + sz * v[1]; let y1: float = cz * v[1] - sz * v[0]; let z1: float = v[2];
+    let cy: float = Math.Cos(pitch); let sy: float = Math.Sin(pitch);
+    let x2: float = cy * x1 - sy * z1; let z2: float = sy * x1 + cy * z1;
+    let cx: float = Math.Cos(roll); let sx: float = Math.Sin(roll);
+    return [x2, cx * y1 + sx * z2, cx * z2 - sx * y1];
+}
+
+fn angDiff(a: float, b: float): float { return Math.AbsF(Math.Atan2(Math.Sin(a - b), Math.Cos(a - b))); }
+
+// The field of a 60° dip (north and down), and gravity's reaction (up), in earth axes.
+global MAG = [0.5, 0.0, -0.8660254037844386];
+global UP = [0.0, 0.0, 1.0];
+
+fn test_ahrs() {
+    Console.WriteLine("=== Ahrs ===");
+    let r: float = 30.0 * D;
+    let p: float = -20.0 * D;
+    let y: float = 135.0 * D;
+    let a = body(r, p, y, UP);
+    let m = body(r, p, y, MAG);
+    let f = new Ahrs(1.0, 0.0);
+    f.UpdateMag(0.0, 0.0, 0.0, a[0], a[1], a[2], m[0] * 48.0, m[1] * 48.0, m[2] * 48.0, 0.01);  // any unit
+    assertClose("aligned at once: roll", f.Roll(), r, 1e-9);
+    assertClose("aligned at once: pitch", f.Pitch(), p, 1e-9);
+    assertClose("aligned at once: yaw", angDiff(f.Yaw(), y), 0.0, 1e-9);
+    let q = f.Quaternion();
+    assertClose("unit quaternion", q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3], 1.0, 1e-12);
+
+    let six = new Ahrs(1.0, 0.0);
+    six.Update(0.0, 0.0, 0.0, a[0] * 9.81, a[1] * 9.81, a[2] * 9.81, 0.01);
+    assert("6-axis aligns roll and pitch, yaw 0", Math.AbsF(six.Roll() - r) < 1e-9 && Math.AbsF(six.Pitch() - p) < 1e-9 && Math.AbsF(six.Yaw()) < 1e-9);
+
+    // The gyroscope says still, the accelerometer says tilted 20°: the estimate is pulled over.
+    let c = new Ahrs(1.0, 0.0);
+    c.Update(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.01);
+    let t = body(20.0 * D, 0.0, 0.0, UP);
+    iter(k from 0 to 1000) { c.Update(0.0, 0.0, 0.0, t[0], t[1], t[2], 0.01); }
+    assertClose("accelerometer pulls roll to 20°", c.Roll(), 20.0 * D, 0.01 * D);
+
+    // The same for heading: the magnetometer turns to 60° while the gyroscope says still.
+    let h = new Ahrs(1.0, 0.0);
+    let m0 = body(10.0 * D, -15.0 * D, 0.0, MAG);
+    let a10 = body(10.0 * D, -15.0 * D, 0.0, UP);
+    h.UpdateMag(0.0, 0.0, 0.0, a10[0], a10[1], a10[2], m0[0], m0[1], m0[2], 0.01);
+    let m60 = body(10.0 * D, -15.0 * D, 60.0 * D, MAG);
+    let a60 = body(10.0 * D, -15.0 * D, 60.0 * D, UP);
+    iter(k from 0 to 1500) { h.UpdateMag(0.0, 0.0, 0.0, a60[0], a60[1], a60[2], m60[0], m60[1], m60[2], 0.01); }
+    assertClose("magnetometer pulls yaw to 60°", angDiff(h.Yaw(), 60.0 * D), 0.0, 0.001 * D);
+    assertClose("magnetometer never moves roll", h.Roll(), 10.0 * D, 1e-9);
+    assertClose("magnetometer never moves pitch", h.Pitch(), -15.0 * D, 1e-9);
+
+    // A sensor tilted 30° turning about the vertical at 0.3 rad/s, every sensor in agreement.
+    let w = new Ahrs(1.0, 0.0);
+    let g6 = new Ahrs(1.0, 0.0);
+    iter(k from 0 to 501) {
+        let yk: float = 0.3 * k * 0.01;
+        let ak = body(r, 0.0, yk, UP);
+        let mk = body(r, 0.0, yk, MAG);
+        let gk = body(r, 0.0, yk, [0.0, 0.0, 0.3]);
+        w.UpdateMag(gk[0], gk[1], gk[2], ak[0], ak[1], ak[2], mk[0], mk[1], mk[2], 0.01);
+        g6.Update(gk[0], gk[1], gk[2], ak[0], ak[1], ak[2], 0.01);
+    }
+    assertClose("turning, 9-axis: yaw", angDiff(w.Yaw(), 0.3 * 5.01), 0.0, 1e-3);
+    assertClose("turning, 9-axis: roll", w.Roll(), r, 1e-3);
+    assertClose("turning, 6-axis: yaw from the gyroscope", angDiff(g6.Yaw(), 0.3 * 5.01), 0.0, 1e-3);
+
+    // A constant gyroscope bias of 0.02 rad/s on x: kp alone leaves a tilt, ki learns the bias away.
+    let b0 = new Ahrs(1.0, 0.0);
+    let bi = new Ahrs(1.0, 0.1);
+    iter(k from 0 to 12000) {
+        b0.Update(0.02, 0.0, 0.0, 0.0, 0.0, 1.0, 0.01);
+        bi.Update(0.02, 0.0, 0.0, 0.0, 0.0, 1.0, 0.01);
+    }
+    assertClose("bias, ki = 0: tilt of bias/kp", Math.AbsF(b0.Roll()), 0.02, 1e-3);
+    assertClose("bias, ki = 0.1: no tilt", bi.Roll(), 0.0, 1e-4);
+
+    // Free fall (no gravity reading): no correction and no NaN; the next real reading aligns.
+    let ff = new Ahrs(1.0, 0.1);
+    ff.Update(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.01);
+    let qf = ff.Quaternion();
+    assert("zero accelerometer: identity, no NaN", maxDiff(qf, [1.0, 0.0, 0.0, 0.0]) <= 0.0);
+    ff.Update(0.0, 0.0, 0.0, a[0], a[1], a[2], 0.01);
+    assertClose("then the first reading aligns", ff.Roll(), r, 1e-9);
+    ff.Reset();
+    ff.Update(0.0, 0.0, 0.0, t[0], t[1], t[2], 0.01);
+    assertClose("Reset realigns", ff.Roll(), 20.0 * D, 1e-9);
+}
+
+fn bench(name: string, f: fn, n: int) {
+    f(); f(); f();
+    let t0: int = Time.Ticks();
+    iter (i from 0 to n) { f(); }
+    let dt: int = Time.Ticks() - t0;
+    Console.WriteLine(
+        String.PadRight(name, 48),
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToMs(dt)]), 9), " ms  ",
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToUs(dt) / float(n)]), 11), " µs/call"
+    );
+}
+
+fn benchmarks() {
+    Console.WriteLine("");
+    Console.WriteLine("--- Benchmarks ---");
+    let pid = new Pid(0.8, 0.2, 0.05);
+    pid.SetLimits(-1.0, 1.0);
+    bench("Pid.Update", fn() { pid.Update(1.0, 0.3, 0.01); }, 20000);
+    let dt: float = 0.01;
+    let kf = new Kalman(4, 2);
+    kf.SetTransition([1.0, 0.0, dt, 0.0,  0.0, 1.0, 0.0, dt,  0.0, 0.0, 1.0, 0.0,  0.0, 0.0, 0.0, 1.0]);
+    kf.SetObservation([1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0]);
+    kf.SetProcessNoise([1e-6, 0.0, 0.0, 0.0,  0.0, 1e-6, 0.0, 0.0,  0.0, 0.0, 1e-3, 0.0,  0.0, 0.0, 0.0, 1e-3]);
+    kf.SetMeasurementNoise([0.0025, 0.0, 0.0, 0.0025]);
+    bench("Kalman(4, 2) Predict + Update", fn() { kf.Predict(); kf.Update([0.1, 0.2]); }, 5000);
+    let six = new Ahrs(1.0, 0.0);
+    bench("Ahrs.Update (6-axis)", fn() { six.Update(0.01, -0.02, 0.005, 0.0, 0.0, 9.81, 0.01); }, 20000);
+    let nine = new Ahrs(1.0, 0.0);
+    bench("Ahrs.UpdateMag (9-axis)", fn() { nine.UpdateMag(0.01, -0.02, 0.005, 0.0, 0.0, 9.81, 24.0, 0.0, -41.6, 0.01); }, 20000);
+}
+
+fn Main() {
+    test_pid();
+    test_kalman();
+    test_ahrs();
+    benchmarks();
+    Console.WriteLine("");
+    Console.WriteLine("Passed: " + str(passed) + "  Failed: " + str(failed));
+    if (failed > 0) {
+        return 1;
+    }
+    return 0;
+}

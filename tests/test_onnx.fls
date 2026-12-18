@@ -1,0 +1,214 @@
+// test_onnx.fls
+// Tests for libs/Onnx.fls. Every model in tests/onnx is run on the inputs in its .json and each output compared with
+// what onnxruntime gave (tests/make_onnx_fixtures.py writes both; pool_ceil's from onnx's reference evaluator, as
+// onnxruntime 1.19 gets ceil_mode wrong): the shape exactly, the numbers to 1e-4 relative (float32 there, float64
+// here), integer outputs exactly. Then the refusals: files that can't be run, feeds that
+// don't fit.
+import { Onnx } from library("Onnx", "1.0");
+
+global passed = 0;
+global failed = 0;
+
+const DIR = "./tests/onnx/";
+
+fn assert(name: string, cond: bool) {
+    if (cond) {
+        Console.WriteLine("[PASS] " + name);
+        passed++;
+    } else {
+        Console.WriteLine("[FAIL] " + name);
+        failed++;
+    }
+}
+
+// The largest |a - b| / (1 + |b|), or 1e300 if the lengths differ.
+fn relDiff(a: array, b: array): float {
+    if (a == nil || b == nil || len(a) != len(b)) return 1e300;
+    let d: float = 0.0;
+    iter(i from 0 to len(a)) {
+        let e: float = Math.AbsF(a[i] - b[i]) / (1.0 + Math.AbsF(b[i] + 0.0));
+        if (!(e <= d)) { d = e; }                          // a NaN counts as the worst
+    }
+    return d;
+}
+
+// The message a throw from f carries, or "" if it doesn't throw.
+fn thrown(f): string {
+    let msg: string = "";
+    try { f(); } catch (e) { msg = str(e.Error); }
+    return msg;
+}
+
+fn spec(name: string): object { return Json.Parse(File.ReadText(DIR + name + ".json")); }
+
+// Runs model name on its inputs; checks every output against onnxruntime's.
+fn check_model(name: string) {
+    let m = Onnx.Load(DIR + name + ".onnx");
+    let s = spec(name);
+    let got = m.Run(s.inputs);
+    let names = Object.Keys(s.outputs);
+    iter(i from 0 to len(names)) {
+        let want = s.outputs[names[i]];
+        let t = got[names[i]];
+        let label: string = name + " " + names[i];
+        if (t == nil) { assert(label + ": made", false); }
+        else {
+            let isInt: bool = len(want.data) > 0 && type(want.data[0]) == Type.Int;   // json writes 1.0 for a float
+            let d: float = relDiff(t.data, want.data);
+            let ok: bool = str(t.shape) == str(want.shape) && t.int == isInt && (isInt ? d <= 0.0 : d <= 1e-4);
+            if (!ok) { Console.WriteLine("  shape " + str(t.shape) + " want " + str(want.shape) + ", int " + str(t.int) + ", diff " + str(d)); }
+            assert(label + " matches onnxruntime", ok);
+        }
+    }
+    assert(name + ": nothing extra", len(Object.Keys(got)) == len(names));
+}
+
+fn test_models() {
+    let names = ["mlp_gemm", "mlp_matmul", "cnn", "cnn_more", "conv1d", "elementwise", "shapes", "opset9", "pool_ceil"];
+    iter(i from 0 to len(names)) { check_model(names[i]); }
+}
+
+fn test_api() {
+    let m = Onnx.Load(DIR + "mlp_gemm.onnx");
+    let ins = m.Inputs();
+    assert("Inputs: the graph input only, an open dimension as -1",
+           len(ins) == 1 && ins[0].name == "X" && str(ins[0].shape) == "[-1, 4]");
+    ins[0].shape[1] = 99;
+    assert("Inputs: a copy", m.Inputs()[0].shape[1] == 4);
+    assert("Outputs in graph order", str(Onnx.Load(DIR + "cnn_more.onnx").Outputs()) == "[p1, Y2, Y3, l1]");
+
+    // The open batch dimension: one row alone gives that row of the batch, and int data is taken as float.
+    let s = spec("mlp_gemm");
+    let x = s.inputs.X.data;
+    let all = m.Run(s.inputs).Y;
+    let one = m.Run({ X: { shape: [1, 4], data: Array.Slice(x, 0, 4) } }).Y;
+    assert("batch of 1 = first row of the batch", relDiff(one.data, Array.Slice(all.data, 0, len(one.data))) <= 1e-15);
+    let a = m.Run({ X: { shape: [1, 4], data: [1, -2, 3, 0] } }).Y;
+    let b = m.Run({ X: { shape: [1, 4], data: [1.0, -2.0, 3.0, 0.0] } }).Y;
+    assert("int feed = float feed", relDiff(a.data, b.data) <= 0.0 && str(a.shape) == "[1, 3]");
+    assert("a second Run gives the same", relDiff(m.Run(s.inputs).Y.data, all.data) <= 0.0);
+
+    let bytes = File.ReadAllBytes(DIR + "conv1d.onnx");
+    let p = Onnx.Parse(bytes);
+    let c = spec("conv1d");
+    assert("Parse = Load", relDiff(p.Run(c.inputs).Y.data, Onnx.Load(DIR + "conv1d.onnx").Run(c.inputs).Y.data) <= 0.0);
+}
+
+fn test_refusals() {
+    let e: string = thrown(fn () { Onnx.Load(DIR + "no_such.onnx"); });
+    assert("missing file: cannot read", String.Contains(e, "cannot read"));
+    e = thrown(fn () { Onnx.Parse(Buffer.FromString("this is not a model")); });
+    assert("not a model: said so", String.Contains(e, "not an ONNX model"));
+    e = thrown(fn () { Onnx.Load(DIR + "refused_ops.onnx"); });
+    assert("unsupported operators: all named, once each", String.Contains(e, "operators not supported: TopK, com.example.Foo"));
+    e = thrown(fn () { Onnx.Load(DIR + "refused_fp16.onnx"); });
+    assert("float16 weights: said so", String.Contains(e, "float16"));
+    e = thrown(fn () { Onnx.Load(DIR + "refused_external.onnx"); });
+    assert("external weights: said so", String.Contains(e, "external file"));
+    e = thrown(fn () { Onnx.Load(DIR + "refused_dims.onnx"); });
+    assert("dimensions past any data: refused before allocating", String.Contains(e, "tensor 'b' is too large"));
+    let bad = Onnx.Load(DIR + "refused_attr.onnx");
+    e = thrown(fn () { bad.Run({ X: { shape: [2, 3], data: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0] } }); });
+    assert("an attribute of the wrong type: an Onnx error naming the node", String.StartsWith(e, "Onnx: Gemm: "));
+
+    let m = Onnx.Load(DIR + "mlp_gemm.onnx");
+    e = thrown(fn () { m.Run({}); });
+    assert("Run: a missing input", String.Contains(e, "input 'X' needs a tensor"));
+    e = thrown(fn () { m.Run({ X: { shape: [2, 3], data: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0] } }); });
+    assert("Run: a fixed dimension that differs", String.Contains(e, "the model takes [-1, 4]"));
+    e = thrown(fn () { m.Run({ X: { shape: [4], data: [1.0, 2.0, 3.0, 4.0] } }); });
+    assert("Run: a rank that differs", String.Contains(e, "the model takes"));
+    e = thrown(fn () { m.Run({ X: { shape: [2, 4], data: [1.0, 2.0, 3.0] } }); });
+    assert("Run: data that doesn't fill the shape", String.Contains(e, "3 values for shape [2, 4]"));
+}
+
+// Hostile models the fixture script cannot make, written as protobuf byte by byte (field numbers are onnx.proto's).
+fn pbV(v: int): array {
+    let out = [];
+    while (v >= 128) { Array.Append(out, (v & 127) | 128); v = v >> 7; }
+    Array.Append(out, v);
+    return out;
+}
+fn pbCat(parts: array): array { let out = []; foreach (p in parts) { foreach (x in p) { Array.Append(out, x); } } return out; }
+fn pbLd(f: int, payload: array): array { return pbCat([pbV(f * 8 + 2), pbV(len(payload)), payload]); }
+fn pbS(f: int, text: string): array { return pbLd(f, Buffer.ToArray(Buffer.FromString(text))); }
+fn pbI(f: int, v: int): array { return pbCat([pbV(f * 8), pbV(v)]); }
+fn pbNode(op: string, ins: array, outs: array): array {
+    return pbCat([Array.FlatMap(ins, fn(i) => pbS(1, i)), Array.FlatMap(outs, fn(o) => pbS(2, o)), pbS(4, op)]);
+}
+fn pbValue(name: string, dims: array): array {
+    let shape = Array.FlatMap(dims, fn(d) => pbLd(1, pbI(1, d)));
+    return pbCat([pbS(1, name), pbLd(2, pbLd(1, pbCat([pbI(1, 1), pbLd(2, shape)])))]);
+}
+fn pbTensor(name: string, dims: array, dt: int, raw: array): array {
+    return pbCat([Array.FlatMap(dims, fn(d) => pbI(1, d)), pbI(2, dt), pbS(8, name), pbLd(9, raw)]);
+}
+fn pbModel(nodes: array, inits: array, inputs: array, outputs: array): block {
+    let g = pbCat([Array.FlatMap(nodes, fn(n) => pbLd(1, n)), pbS(2, "g"), Array.FlatMap(inits, fn(t) => pbLd(5, t)),
+                   Array.FlatMap(inputs, fn(v) => pbLd(11, v)), Array.FlatMap(outputs, fn(v) => pbLd(12, v))]);
+    let bytes = pbCat([pbI(1, 7), pbLd(7, g), pbLd(8, pbI(2, 13))]);
+    let b = Buffer.Create(len(bytes), 1);
+    Buffer.FromArray(b, bytes);
+    return b;
+}
+
+fn test_hostile() {
+    // An empty tensor reshaped to [2^32, 2^32]: the count wrapped to 0 in int and matched the empty data.
+    let big = [0, 0, 0, 0, 1, 0, 0, 0];   // 2^32 as a little-endian int64
+    let ov = Onnx.Parse(pbModel([pbNode("Reshape", ["E", "S"], ["R"])],
+                                [pbTensor("E", [0], 1, []), pbTensor("S", [2], 7, pbCat([big, big]))], [], [pbValue("R", [])]));
+    assert("a shape of 2^64 values: refused", String.Contains(thrown(fn () { ov.Run({}); }), "more than 2147483647 values"));
+
+    // [4096,1] + [1,4096] makes 16.7M values. A chain drops each link once the next is made; five kept as graph
+    // outputs pass the 67M-value budget.
+    let n: int = 4096;
+    let a = { shape: [n, 1], data: Array.Create(n, Type.Float) };
+    let b = { shape: [1, n], data: Array.Create(n, Type.Float) };
+    let ins = [pbValue("A", [n, 1]), pbValue("B", [1, n])];
+    let chain = [pbNode("Add", ["A", "B"], ["C0"])];
+    iter(i from 1 to 5) { Array.Append(chain, pbNode("Add", ["C" + str(i - 1), "B"], ["C" + str(i)])); }
+    let out = Onnx.Parse(pbModel(chain, [], ins, [pbValue("C4", [n, n])])).Run({ A: a, B: b });
+    assert("a chain of five 16.7M-value tensors runs: each is dropped after its reader", len(out.C4.data) == n * n);
+    let wide = [];
+    let outs = [];
+    iter(i from 0 to 5) { Array.Append(wide, pbNode("Add", ["A", "B"], ["W" + str(i)])); Array.Append(outs, pbValue("W" + str(i), [n, n])); }
+    let e: string = thrown(fn () { Onnx.Parse(pbModel(wide, [], ins, outs)).Run({ A: a, B: b }); });
+    assert("five 16.7M-value outputs kept at once: refused", String.Contains(e, "values at once"));
+}
+
+fn bench(name: string, f: fn, n: int) {
+    f(); f(); f();
+    let t0: int = Time.Ticks();
+    iter (i from 0 to n) { f(); }
+    let dt: int = Time.Ticks() - t0;
+    Console.WriteLine(
+        String.PadRight(name, 48),
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToMs(dt)]), 9), " ms  ",
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToUs(dt) / float(n)]), 11), " µs/call"
+    );
+}
+
+fn benchmarks() {
+    Console.WriteLine("");
+    Console.WriteLine("--- Benchmarks ---");
+    bench("Onnx.Load cnn.onnx", fn() { Onnx.Load(DIR + "cnn.onnx"); }, 50);
+    foreach (name in ["cnn", "conv1d", "mlp_gemm"]) {
+        let m = Onnx.Load(DIR + name + ".onnx");
+        let feeds = spec(name).inputs;
+        bench("Run " + name + " on its fixture inputs", fn() { m.Run(feeds); }, 100);
+    }
+}
+
+fn Main() {
+    test_models();
+    test_api();
+    test_refusals();
+    test_hostile();
+    benchmarks();
+    Console.WriteLine("");
+    Console.WriteLine("Passed: " + str(passed) + "  Failed: " + str(failed));
+    if (failed > 0) {
+        return 1;
+    }
+    return 0;
+}

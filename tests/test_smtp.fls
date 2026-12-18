@@ -50,17 +50,17 @@ fn bench(name: string, f: fn, n: int) {
 fn benchSep() { Console.WriteLine(String.Repeat("-", 74)); }
 
 fn check(cond, msg) {
-    testsRun += 1;
+    testsRun++;
     if (!cond) {
-        testsFailed += 1;
+        testsFailed++;
         Console.WriteLine("FAIL:", msg);
     }
 }
 
 fn checkEq(actual, expected, msg) {
-    testsRun += 1;
+    testsRun++;
     if (actual != expected) {
-        testsFailed += 1;
+        testsFailed++;
         Console.WriteLine("FAIL:", msg, " expected=", expected, " got=", actual);
     }
 }
@@ -129,6 +129,9 @@ fn test_builder() {
     checkEq(headerOf(m, "Content-Transfer-Encoding"), "7bit", "ASCII body stays 7bit");
     check(String.EndsWith(m, "\r\nBody line\r\n"), "body ends the message with CRLF");
     check(!String.Contains(m, "Bcc"), "no Bcc header");
+    let smuggle = SmtpMessage.ForData(build({ from: "a@x.test", to: "b@x.test", text: "a\r.\r\nMAIL FROM:<evil@x.test>\r\n" }));
+    check(String.Contains(smuggle, "\r\na\r\n..\r\nMAIL FROM:") && !String.Contains(smuggle, "\r."),
+        "a lone CR in a 7bit body becomes CRLF, so the dot after it is stuffed");
 
     // Generated values when not overridden.
     let g = SmtpMessage.Build({ from: "a@x.test", to: "b@x.test", text: "x" });
@@ -320,8 +323,8 @@ fn test_encoders() {
     let over = 0;
     let continuation = 0;
     foreach (l in String.Split(head, "\r\n")) {
-        if (String.Length(l) > 78) { over += 1; }
-        if (String.StartsWith(l, " ")) { continuation += 1; }
+        if (String.Length(l) > 78) { over++; }
+        if (String.StartsWith(l, " ")) { continuation++; }
     }
     checkEq(over, 0, "no header line passes 78 columns");
     check(continuation >= 3, "long headers were folded onto continuation lines");
@@ -330,6 +333,9 @@ fn test_encoders() {
     checkEq(SmtpMessage.FoldHeader("X-A", "short"), "X-A: short", "short header untouched");
     let tok = SmtpMessage.FoldHeader("X-A", String.Repeat("z", 120) + " tail");
     checkEq(tok, "X-A: " + String.Repeat("z", 120) + "\r\n tail", "an unbreakable token stays whole, the rest folds");
+    let spaced = " lead" + String.Repeat(" word", 18) + "  two  spaces ";
+    checkEq(String.Replace(SmtpMessage.FoldHeader("Subject", spaced), "\r\n", ""), "Subject: " + spaced,
+            "folding keeps every space: unfolding gives the value back");
 }
 
 fn test_utf8_addresses() {
@@ -360,27 +366,19 @@ fn lastReceived(prefix: string) {
 
 fn countReceived(prefix: string): int {
     let n = 0;
-    foreach (l in _received) { if (String.StartsWith(l, prefix)) { n += 1; } }
+    foreach (l in _received) { if (String.StartsWith(l, prefix)) { n++; } }
     return n;
 }
 
 // A scripted server: every entry in `script` is one reply the server sends,
 // in order, after reading one line from the client (the first is sent as the
 // greeting without waiting). "close" hangs up, "silence" waits.
-global _nextPort = 0;
-
 fn fakeServer(script): int {
-    if (_nextPort == 0) { _nextPort = 45000 + Math.RandomInt(0, 2000); }
-    let ls = nil;
-    let port = 0;
-    let tries = 0;
-    while (ls == nil && tries < 20) {
-        port = _nextPort;
-        _nextPort += 1;
-        ls = Stream.Listen("tcp", port);
-        tries += 1;
-    }
+    // Port 0: on Linux a fixed port can be the local end of another program's connection, and Listen fails
+    let ls = Stream.Listen("tcp", 0, 16, "127.0.0.1");
     if (ls == nil) { return 0; }
+    let a: string = Stream.LocalAddr(ls);
+    let port = Convert.ParseInt(String.Substr(a, String.LastIndexOf(a, ":") + 1, 10)) ?? 0;
     Fiber.Run(fn() {
         if (Stream.WaitReadable(ls, 5000) != nil) {
             let c = Stream.Accept(ls);
@@ -462,6 +460,10 @@ fn test_fake_servers() {
     let p6 = fakeServer(["220 fake.test", EHLO_OK, "close"]);
     let r6 = new SmtpClient("127.0.0.1", p6, { tls: "starttls", timeoutMs: 1000 }).Connect();
     checkEq(r6.errorKind, "tls", "STARTTLS required but not offered: tls");
+
+    let pLong = fakeServer(["220 fake.test", String.Repeat("250-x\r\n", 1500) + "250 ok", "close"]);
+    let rLong = new SmtpClient("127.0.0.1", pLong, { tls: "none", timeoutMs: 1000 }).Connect();
+    checkEq(rLong.errorKind, "protocol", "a reply of 1501 lines: protocol");
 
     let p7 = fakeServer(["220 fake.test", "250-fake.test\r\n250 STARTTLS", "454 4.7.0 TLS not available", "close"]);
     let r7 = new SmtpClient("127.0.0.1", p7, { tls: "auto", timeoutMs: 1000 }).Connect();
@@ -686,6 +688,22 @@ fn test_dkim() {
     checkEq(Dkim.Verify(tsub, RFC8463_PUBLIC).ok, false, "a changed signed header fails");
     let lf = String.Replace(RFC8463_MESSAGE, "\r\n", "\n");
     checkEq(Dkim.Verify(lf, RFC8463_PUBLIC).ok, true, "LF line ends are normalized before verifying");
+
+    // Hostile received messages: each took seconds when Verify re-scanned every header per h= name (17.8 s),
+    // re-copied a folded header per continuation (7.3 s), or hashed the body once per signature header.
+    let one = Util.Base64Encode(_sha256Block("x\r\n"));
+    let hlist = "From: a@b\r\n" + String.Repeat("X: 1\r\n", 64000) + "DKIM-Signature: a=ed25519-sha256; c=simple/simple; d=b; s=s; bh=" +
+        one + "; h=from" + String.Repeat(":x", 64000) + "; b=" + Util.Base64Encode(Buffer.Create(64, 1)) + "\r\n\r\nx\r\n";
+    let fold = "From: a@b\r\nSubject: s\r\n" + String.Repeat(" x\r\n", 320000) + "\r\nbody\r\n";
+    let sigs = "From: a@b\r\n" + String.Repeat("DKIM-Signature: a=ed25519-sha256; c=simple/simple; bh=x\r\n", 16000) + "\r\n" +
+        String.Repeat("line of body text\r\n", 14000);
+    foreach (c in [["an h= list naming one header 64000 times", hlist], ["a header folded 320000 times", fold],
+                   ["16000 signature headers over a 250 KB body", sigs]]) {
+        let t0 = Time.Millis();
+        let r = Dkim.Verify(c[1], RFC8463_PUBLIC);
+        let ms = Time.Millis() - t0;
+        check(r.ok == false && ms < 2000, c[0] + ": refused in linear time (" + str(ms) + " ms)");
+    }
     checkEq(Dkim.Verify("no headers here", RFC8463_PUBLIC).ok, false, "no header block");
     let unsigned = Dkim.Verify(build({ from: "a@x.test", to: "b@x.test", text: "x" }), RFC8463_PUBLIC);
     checkEq(unsigned.error, "no DKIM-Signature header", "unsigned message is reported as such");
@@ -721,8 +739,8 @@ fn test_dkim() {
     check(Dkim.Verify(signed2, "short").error != nil, "a bad public key is an error, not a crash");
 
     let bad = 0;
-    try { new Dkim({ domain: "x.test", selector: "s", key: "nope" }); } catch (e) { bad += 1; }
-    try { new Dkim({ selector: "s", key: kp.SecretKey }); } catch (e) { bad += 1; }
+    try { new Dkim({ domain: "x.test", selector: "s", key: "nope" }); } catch (e) { bad++; }
+    try { new Dkim({ selector: "s", key: kp.SecretKey }); } catch (e) { bad++; }
     checkEq(bad, 2, "unusable key or missing domain raise at construction");
 }
 

@@ -1,0 +1,326 @@
+// Cron.fls - Cron expressions: parse the standard 5-field form (or 6 fields with leading seconds), find the
+//   next fire times, test a time, and run a callback on a schedule in a fiber. UTC or a fixed UTC offset.
+// Version: 1.0
+// Category: tools
+// Keywords: crontab schedule timer job periodic vixie
+//
+// Usage:
+//   import { Cron } from library("Cron", "1.0");
+//
+//   let s = Cron.Parse("*/5 * * * *");                    // every 5 minutes; nil when invalid
+//   let t = Cron.Next(s, Time.Now());                     // next fire time, int Unix seconds (UTC)
+//   let ts = Cron.NextN(Cron.Parse("30 2 * * MON-FRI"), Time.Now(), 3);   // 02:30 on weekdays
+//   Cron.Matches(s, 1767225600);                          // true: 2026-01-01 00:00:00 UTC
+//   let b = Cron.Parse("0 8 * * *", { utcOffsetMinutes: 120 });           // 08:00 at UTC+02:00
+//
+//   let h = Cron.Schedule("*/10 * * * * *", fn(t) { Console.WriteLine("tick " + str(t)); });
+//   ...
+//   Cron.Cancel(h);
+//
+// API:
+//   Cron.Parse(expr, opts?)            - a schedule (an object, see below), or nil when expr or opts is invalid.
+//                                        opts: { utcOffsetMinutes: int } (default 0, UTC)
+//   Cron.Next(schedule, afterUnix)     - the first fire time strictly after afterUnix (int Unix seconds),
+//                                        or nil when there is none within the horizon (see Limits)
+//   Cron.NextN(schedule, afterUnix, n) - array of the next n fire times, ascending; shorter when the
+//                                        horizon ends first
+//   Cron.Matches(schedule, unix)       - true when the schedule fires at that second
+//   Cron.Schedule(expr, callback, opts?) - start a fiber that calls callback(fireUnix) at every fire time;
+//                                        returns the handle (that fiber), or nil when expr, opts or
+//                                        callback is invalid
+//   Cron.Cancel(handle)                - stop a schedule; true if it was still running
+//
+// Syntax:
+//   5 fields: minute hour day-of-month month day-of-week   (fires at second 0)
+//   6 fields: second minute hour day-of-month month day-of-week
+//   The field count tells the two forms apart. Fields are separated by spaces or tabs.
+//   Ranges: second and minute 0-59, hour 0-23, day-of-month 1-31, month 1-12 or JAN-DEC,
+//   day-of-week 0-7 or SUN-SAT (0 and 7 are both Sunday).
+//   Each field is a comma list of items; an item is  *  n  a-b  */s  a-b/s  or  a/s (= a-max/s).
+//   Names are case-insensitive and may be range ends (MON-FRI); a step s is a number. For day-of-week,
+//   * and a/s run over 0-7, so 1/2 is MON,WED,FRI,SUN.
+//   Macros (case-insensitive): @yearly @annually = 0 0 1 1 *, @monthly = 0 0 1 * *, @weekly = 0 0 * * 0,
+//   @daily @midnight = 0 0 * * *, @hourly = 0 * * * *.
+//   Day rule (Vixie cron): when day-of-month and day-of-week are both restricted, a day matches when EITHER
+//   matches; otherwise both must. As in Vixie cron and cronie, a field that starts with * (*, */2, *,5)
+//   counts as unrestricted: "0 0 */2 * MON" fires on odd days that are Mondays.
+//   Not supported, nil: Quartz extensions (L W # ?), @reboot, a year field (7 fields), wrap-around
+//   ranges (FRI-MON, 5-1), names as steps, a step of 0.
+//
+// The schedule object (from Parse; treat as read-only): sec, min, hour, dom, mon, dow - int bit masks,
+// bit v set when value v is allowed (dow: 0-6, Sunday 0); dayOr - true when the either-day rule applies;
+// offset - the UTC offset in seconds.
+//
+// Timezone: the fields are matched against UTC shifted by the fixed utcOffsetMinutes. Daylight saving
+// is not applied (a fixed offset cannot know it): use UTC, or re-parse with the new offset at a change.
+//
+// Schedule: the callback runs in a detached fiber. It sleeps until the fire time (in steps of at most
+// 60 s, re-reading the wall clock Time.NowMillis, so a clock step or a suspend is noticed within a
+// minute) and then calls callback(fireUnix). The next fire time is computed from the moment the
+// callback starts, so a fire missed while the process was busy (a callback that overran, a blocked
+// VM) runs once, late, and the slots missed in between are skipped. The fiber keeps the program
+// running until Cancel or until Next finds no further time. An exception escaping the callback ends
+// the process, as for any detached fiber: catch inside the callback.
+//
+// Error contract: nothing raises on bad input. Parse returns nil for any invalid expression or opts;
+// Next, NextN and Matches return nil when the schedule is not a Parse result or the time is not an
+// int in range; Schedule returns nil for an invalid expression, opts or callback; Cancel returns false
+// for anything that is not a running handle.
+//
+// Limits: expr at most 1024 bytes; numbers at most 2 digits; a step 1..the field's maximum (59, 23,
+// 31, 12, 7); |utcOffsetMinutes| < 1440; afterUnix / unix in -62135596800..253402300799 (years
+// 1-9999); Next searches the local year of afterUnix and the 10 years after it (Feb 29 recurs within
+// 8), never past local year 9999; NextN n in 0..10000; each Schedule holds one of the VM's fibers
+// (256 by default, --fibers=) until it is cancelled.
+
+class Cron {
+
+    const _MAX_EXPR = 1024;
+    const _MIN_UNIX = -62135596800;     // 0001-01-01T00:00:00Z
+    const _MAX_UNIX = 253402300799;     // 9999-12-31T23:59:59Z
+    const _HORIZON_YEARS = 10;
+    const _MAX_N = 10000;
+    const _MONTHS = "JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC";
+    const _DAYS = "SUNMONTUEWEDTHUFRISAT";
+
+    // =========================================================================
+    // Parse
+    // =========================================================================
+
+    fn static Parse(expr, opts?) {
+        if (type(expr) != Type.String || len(expr) > Cron._MAX_EXPR) { return nil; }
+        var off = 0;
+        if (opts != nil) {
+            if (type(opts) != Type.Object) { return nil; }
+            let m = opts.utcOffsetMinutes;
+            if (m != nil) {
+                if (type(m) != Type.Int || m <= -1440 || m >= 1440) { return nil; }
+                off = m * 60;
+            }
+        }
+        var f = String.Fields(String.ToUpper(expr));
+        if (len(f) == 1) { f = Cron._macro(f[0]); }
+        if (f == nil || (len(f) != 5 && len(f) != 6)) { return nil; }
+        let k = len(f) - 5;                 // 1 when a seconds field leads
+        let sec  = (k == 1) ? Cron._field(f[0], 0, 59, "") : 1;
+        let min  = Cron._field(f[k], 0, 59, "");
+        let hour = Cron._field(f[k + 1], 0, 23, "");
+        let dom  = Cron._field(f[k + 2], 1, 31, "");
+        let mon  = Cron._field(f[k + 3], 1, 12, Cron._MONTHS);
+        var dow  = Cron._field(f[k + 4], 0, 7, Cron._DAYS);
+        if (sec < 0 || min < 0 || hour < 0 || dom < 0 || mon < 0 || dow < 0) { return nil; }
+        if ((dow & 128) != 0) { dow = (dow | 1) & 127; }   // 7 is Sunday
+        let dayOr = String.CharAt(f[k + 2], 0) != '*' && String.CharAt(f[k + 4], 0) != '*';
+        return { sec: sec, min: min, hour: hour, dom: dom, mon: mon, dow: dow, dayOr: dayOr, offset: off };
+    }
+
+    // A macro as its five fields, or nil.
+    fn static _macro(m: string) {
+        if (m == "@YEARLY" || m == "@ANNUALLY") { return ["0", "0", "1", "1", "*"]; }
+        if (m == "@MONTHLY") { return ["0", "0", "1", "*", "*"]; }
+        if (m == "@WEEKLY") { return ["0", "0", "*", "*", "0"]; }
+        if (m == "@DAILY" || m == "@MIDNIGHT") { return ["0", "0", "*", "*", "*"]; }
+        if (m == "@HOURLY") { return ["0", "*", "*", "*", "*"]; }
+        return nil;
+    }
+
+    // One field as a bit mask of its allowed values, or -1 when invalid.
+    fn static _field(s: string, lo: int, hi: int, names: string): int {
+        var mask: int = 0;
+        let items = String.Split(s, ",");
+        iter (i from 0 to len(items)) {
+            let parts = String.Split(items[i], "/");
+            if (len(parts) > 2) { return -1; }
+            var a: int = lo;
+            var b: int = hi;
+            if (parts[0] != "*") {
+                let ends = String.Split(parts[0], "-");
+                if (len(ends) > 2) { return -1; }
+                a = Cron._value(ends[0], lo, hi, names);
+                b = (len(ends) == 2) ? Cron._value(ends[1], lo, hi, names)
+                                     : ((len(parts) == 2) ? hi : a);
+                if (a < 0 || b < a) { return -1; }
+            }
+            var step: int = 1;
+            if (len(parts) == 2) {
+                step = Cron._num(parts[1]);
+                if (step < 1 || step > hi) { return -1; }
+            }
+            var v: int = a;
+            while (v <= b) { mask = mask | (1 << v); v += step; }
+        }
+        return mask;
+    }
+
+    // A value in lo..hi, given as 1-2 digits or as a 3-letter name from `names`; -1 when invalid.
+    fn static _value(p: string, lo: int, hi: int, names: string): int {
+        var v: int = Cron._num(p);
+        if (v < 0 && len(names) > 0 && len(p) == 3) {
+            let at = String.IndexOf(names, p);
+            if (at >= 0 && at % 3 == 0) { v = at / 3 + lo; }
+        }
+        return (v >= lo && v <= hi) ? v : -1;
+    }
+
+    // 1-2 decimal digits as an int, else -1.
+    fn static _num(p: string): int {
+        let n: int = len(p);
+        if (n < 1 || n > 2) { return -1; }
+        var v: int = 0;
+        iter (i from 0 to n) {
+            let c: int = int(p[i]);
+            if (c < 48 || c > 57) { return -1; }
+            v = v * 10 + c - 48;
+        }
+        return v;
+    }
+
+    // =========================================================================
+    // Next / Matches
+    // =========================================================================
+
+    fn static _ok(s): bool {
+        return type(s) == Type.Object && type(s.sec) == Type.Int && type(s.min) == Type.Int
+            && type(s.hour) == Type.Int && type(s.dom) == Type.Int && type(s.mon) == Type.Int
+            && type(s.dow) == Type.Int && type(s.dayOr) == Type.Bool && type(s.offset) == Type.Int
+            && s.offset > -86400 && s.offset < 86400;
+    }
+
+    fn static _okTime(t): bool {
+        return type(t) == Type.Int && t >= Cron._MIN_UNIX && t <= Cron._MAX_UNIX;
+    }
+
+    fn static Next(schedule, afterUnix) {
+        if (!Cron._ok(schedule) || !Cron._okTime(afterUnix)) { return nil; }
+        let s = schedule;
+        let t: int = Cron._next(s.sec, s.min, s.hour, s.dom, s.mon, s.dow, s.dayOr, s.offset, afterUnix);
+        return (t == -1) ? nil : t;
+    }
+
+    fn static NextN(schedule, afterUnix, n) {
+        if (!Cron._ok(schedule) || !Cron._okTime(afterUnix)) { return nil; }
+        if (type(n) != Type.Int || n < 0 || n > Cron._MAX_N) { return nil; }
+        let s = schedule;
+        let out = [];
+        var t: int = afterUnix;
+        iter (i from 0 to n) {
+            t = Cron._next(s.sec, s.min, s.hour, s.dom, s.mon, s.dow, s.dayOr, s.offset, t);
+            if (t == -1) { break; }
+            out.Append(t);
+        }
+        return out;
+    }
+
+    fn static Matches(schedule, unix) {
+        if (!Cron._ok(schedule) || !Cron._okTime(unix)) { return nil; }
+        let s = schedule;
+        let t: int = unix + s.offset;
+        return Cron._bit(s.sec, Time.Second(t)) && Cron._bit(s.min, Time.Minute(t)) && Cron._bit(s.hour, Time.Hour(t))
+            && Cron._bit(s.mon, Time.Month(t)) && Cron._dayOk(s.dom, s.dow, s.dayOr, Time.Day(t), Time.Weekday(t));
+    }
+
+    // The first fire time strictly after `after`, or -1. Walks the local fields from the largest down,
+    // jumping each to its next allowed value and carrying into the field above when it runs out.
+    fn static _next(sm: int, mm: int, hm: int, dm: int, mo: int, wm: int, dayOr: bool, off: int, after: int): int {
+        let t: int = after + 1 + off;
+        var y: int = Time.Year(t);
+        var mon: int = Time.Month(t);
+        var d: int = Time.Day(t);
+        var h: int = Time.Hour(t);
+        var mi: int = Time.Minute(t);
+        var s: int = Time.Second(t);
+        var lastY: int = y + Cron._HORIZON_YEARS;
+        if (lastY > 9999) { lastY = 9999; }
+        while (y <= lastY) {
+            let nm: int = Cron._nextBit(mo, mon, 12);
+            if (nm < 0) { y++; mon = 1; d = 1; h = 0; mi = 0; s = 0; continue; }
+            if (nm != mon) { mon = nm; d = 1; h = 0; mi = 0; s = 0; }
+            let dim: int = Cron._daysInMonth(y, mon);
+            var wd: int = Time.Weekday(Cron._days(y, mon, d) * 86400);
+            while (d <= dim && !Cron._dayOk(dm, wm, dayOr, d, wd)) {
+                d++; wd = (wd + 1) % 7; h = 0; mi = 0; s = 0;
+            }
+            if (d > dim) { mon++; d = 1; h = 0; mi = 0; s = 0; continue; }
+            let nh: int = Cron._nextBit(hm, h, 23);
+            if (nh < 0) { d++; h = 0; mi = 0; s = 0; continue; }
+            if (nh != h) { h = nh; mi = 0; s = 0; }
+            let nmi: int = Cron._nextBit(mm, mi, 59);
+            if (nmi < 0) { h++; mi = 0; s = 0; continue; }
+            if (nmi != mi) { mi = nmi; s = 0; }
+            let ns: int = Cron._nextBit(sm, s, 59);
+            if (ns < 0) { mi++; s = 0; continue; }
+            return Cron._days(y, mon, d) * 86400 + h * 3600 + mi * 60 + ns - off;
+        }
+        return -1;
+    }
+
+    // The smallest allowed value in from..hi, or -1.
+    fn static _nextBit(mask: int, from: int, hi: int): int {
+        var v: int = from;
+        while (v <= hi) {
+            if (((mask >> v) & 1) == 1) { return v; }
+            v++;
+        }
+        return -1;
+    }
+
+    fn static _bit(mask: int, v: int): bool { return ((mask >> v) & 1) == 1; }
+
+    fn static _dayOk(dm: int, wm: int, dayOr: bool, d: int, wd: int): bool {
+        let a: bool = ((dm >> d) & 1) == 1;
+        let b: bool = ((wm >> wd) & 1) == 1;
+        return dayOr ? (a || b) : (a && b);
+    }
+
+    // =========================================================================
+    // Calendar (proleptic Gregorian; Time.Year/Month/Day/Weekday break a time down in UTC)
+    // =========================================================================
+
+    fn static _daysInMonth(y: int, m: int): int {
+        if (m == 2) { return ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0) ? 29 : 28; }
+        return (m == 4 || m == 6 || m == 9 || m == 11) ? 30 : 31;
+    }
+
+    // Days since 1970-01-01 of y-m-d (H. Hinnant's days_from_civil).
+    fn static _days(y0: int, m: int, d: int): int {
+        let y: int = (m <= 2) ? y0 - 1 : y0;
+        let era: int = ((y >= 0) ? y : y - 399) / 400;
+        let yoe: int = y - era * 400;
+        let doy: int = (153 * ((m > 2) ? m - 3 : m + 9) + 2) / 5 + d - 1;
+        let doe: int = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        return era * 146097 + doe - 719468;
+    }
+
+    // =========================================================================
+    // Schedule
+    // =========================================================================
+
+    fn static Schedule(expr, callback, opts?) {
+        if ((type(callback) & Type.Callable) == 0) { return nil; }
+        let sched = Cron.Parse(expr, opts);
+        if (sched == nil) { return nil; }
+        let f = Fiber.New(fn() {
+            var after = Time.NowMillis() / 1000;     // not Time.Now: time() may lag this clock
+            while (true) {
+                let fire = Cron.Next(sched, after);
+                if (fire == nil) { break; }
+                var wait = fire * 1000 - Time.NowMillis();
+                while (wait > 0) {
+                    Fiber.Sleep((wait < 60000) ? wait : 60000);
+                    wait = fire * 1000 - Time.NowMillis();
+                }
+                after = Time.NowMillis() / 1000;     // >= fire: slots missed while busy collapse into this run
+                callback(fire);
+            }
+        });
+        Fiber.Resume(f, true);
+        return f;
+    }
+
+    fn static Cancel(handle): bool {
+        if (type(handle) != Type.Fiber) { return false; }
+        return Fiber.Cancel(handle);
+    }
+}
+
+export { Cron };

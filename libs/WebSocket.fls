@@ -1,11 +1,14 @@
-// WebSocket.fls - WebSocket client and server side for Flaris.
+// WebSocket.fls - WebSocket client (RFC 6455) - text/binary frames, ping/pong, clean close. ws:// and
+//   wss:// (built-in TLS).
 // Version: 1.0
+// Category: web
+// Keywords: ws realtime socket push
 //
 // Implements RFC 6455 handshake and framing, for both directions: WebSocket
 // connects as a client, and Ws.Accept upgrades a socket an HTTP server has
 // handed over (see HttpResponse.Hijack in HttpServer). The two differ only in
-// masking - a client masks what it sends, a server must not, and a server must
-// refuse an unmasked frame from a client.
+// masking - a client masks what it sends, a server must not, and each side
+// fails the connection on a frame masked the wrong way.
 //
 // Runs in the default sandbox: no --unsafe flag is needed.
 // Supports text and binary frames, ping/pong, clean close, and ws:// + wss://
@@ -13,9 +16,9 @@
 // Limitations: no fragmentation, no compression.
 //
 // Usage:
-//   import { Ws } from library("WebSocket", "1.0");
+//   import { WebSocket } from library("WebSocket", "1.0");
 //
-//   let ws = Ws.Connect("echo.websocket.org", 80, "/");
+//   let ws = capture(WebSocket.Connect("echo.websocket.org", 80, "/"), nil);   // Connect raises on failure
 //   if (ws == nil) { Console.WriteLine("connection failed"); }
 //
 //   ws.SendText("hello");
@@ -30,6 +33,7 @@
 //   WebSocket.Connect(host, port, path?, extraHeaders?, secure?)  →  instance (throws on failure)
 //   WebSocket.ConnectUrl(url, extraHeaders?)  →  instance   - "ws://..." or "wss://..."
 //   - path defaults to "/"; secure=true upgrades the transport to TLS (wss://)
+//   - secure may instead be Stream.ConnectTls options, e.g. { insecure: true } for a self-signed test server
 //   - extraHeaders is an optional object: { "Authorization": "Bearer ..." }
 //   wss:// runs over Stream.ConnectTls (no plugin, no --unsafe).
 //
@@ -182,7 +186,7 @@ class Ws {
         let i = 0;
         while (i < 8) {
             v = (v << 8) | Buffer.ReadU8At(buf, off + i);
-            i += 1;
+            i++;
         }
         return v;
     }
@@ -192,7 +196,7 @@ class Ws {
         while (i >= 0) {
             Buffer.WriteU8At(buf, off + i, v);
             v = v >> 8;
-            i -= 1;
+            i--;
         }
     }
 
@@ -218,7 +222,7 @@ class Ws {
         var sh: int = 0;
         while (off < start + count) {
             Buffer.WriteU8At(buf, off, Buffer.ReadU8At(buf, off) ^ ((m >> sh) & 255));
-            off += 1;
+            off++;
             sh += 8;
         }
         return count;
@@ -244,6 +248,12 @@ class Ws {
     // handed over. `headers` is the request header map with lowercased names -
     // exactly what HttpServer gives a handler.
     //
+    // A handshake a page on another site started is refused with 403, so that
+    // page cannot talk to this server with the visitor's cookies (RFC 6455
+    // 10.2): HttpUtil.CrossSite decides, as CsrfMiddleware does. `origins` lists
+    // other origins allowed, such as ["https://app.example.com"]. A client that
+    // is no web page sends no Origin and is let through.
+    //
     // Writes the 101 and returns a connection, or writes the appropriate refusal
     // and returns nil. The caller owns the socket either way.
     //
@@ -253,7 +263,7 @@ class Ws {
     //       if (ws == nil) { Stream.Close(sock); return; }
     //       ...
     //   });
-    fn static Accept(sock: stream, headers: object) {
+    fn static Accept(sock: stream, headers: object, origins?) {
         if (!Ws.IsUpgrade(headers)) {
             Stream.WriteAll(sock, "HTTP/1.1 400 Bad Request\r\n"
                 + "Content-Length: 0\r\nConnection: close\r\n\r\n");
@@ -265,6 +275,10 @@ class Ws {
             Stream.WriteAll(sock, "HTTP/1.1 426 Upgrade Required\r\n"
                 + "Sec-WebSocket-Version: 13\r\n"
                 + "Content-Length: 0\r\nConnection: close\r\n\r\n");
+            return nil;
+        }
+        if (HttpUtil.CrossSite(headers, origins) != "") {
+            Stream.WriteAll(sock, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return nil;
         }
 
@@ -283,7 +297,6 @@ class Ws {
         // client frames are what make WebSocket traffic usable for poisoning
         // intermediary caches, which is the whole reason masking exists.
         ws.maskOut     = false;
-        ws.requireMask = true;
         return ws;
     }
 
@@ -315,15 +328,14 @@ class WebSocketClient {
     let closeReason: string = nil; 
     let closed: bool = false; 
     let maskOut = true;      // clients mask outgoing frames; servers must not
-    let requireMask = false; // servers must refuse an unmasked client frame
     let maxMessageBytes:int = WS_MAX_MESSAGE_BYTES;
     fn static Connect(host: string, port: int, path, headers, secure): instance {
         // wss:// and ws:// differ only in how the stream is opened; the framing
         // below is identical for both. The connect (and TLS handshake) runs on
         // the I/O pool, so only this fiber waits for it.
         let sock = nil;
-        if (secure == true) {
-            sock = Fiber.Await(Stream.ConnectTlsAsync(host, port, { timeoutMs: 5000 }));
+        if (secure == true || Type.IsObject(secure)) {
+            sock = Fiber.Await(Stream.ConnectTlsAsync(host, port, (secure == true) ? { timeoutMs: 5000 } : secure));
             if (sock == nil) {
                 throw(Exception.IOError, "Failed to establish TLS connection: " +
                                          (Stream.TlsLastError() ?? "unknown"));
@@ -643,10 +655,10 @@ class WebSocketClient {
             this._protocolError("Fragmented control frames not allowed");
         }
 
-        // RFC 6455 5.1: every frame a client sends must be masked. A server
-        // that accepts an unmasked one has to fail the connection.
-        if (this.requireMask && !masked) {
-            this._protocolError("Unmasked frame from client");
+        // RFC 6455 5.1: every frame a client sends is masked and none a server
+        // sends is; either side fails the connection on one masked the wrong way.
+        if (masked == this.maskOut) {
+            this._protocolError(masked ? "Masked frame from server" : "Unmasked frame from client");
         }
 
         var payload = nil;
@@ -810,7 +822,7 @@ class WebSocketClient {
 }
 
 class WebSocket {
-    // secure? = true upgrades to TLS (wss://). Omit for plain ws:// (default).
+    // secure? = true, or Stream.ConnectTls options, upgrades to TLS (wss://). Omit for plain ws:// (default).
     fn static Connect(host: string, port: int, path, headers, secure?): instance {
         return WebSocketClient.Connect(host, port, path ?? "/", headers, secure ?? false);
     }

@@ -1,6 +1,10 @@
 // =============================================================================
-// OpenApi.fls - OpenAPI 3 document builder and interactive API docs for Router.
+// OpenApi.fls - OpenAPI 3 document builder and interactive API docs for Router - describe routes once and
+//   get `openapi.json`, a self-contained Swagger-UI-style explorer with "Try it out", request validation
+//   middleware, schema learning from live traffic and a spec-driven contract check.
 // Version: 1.0
+// Category: web
+// Keywords: rest documentation
 //
 // Describe your Router routes once and get a standards-conformant OpenAPI 3
 // document (JSON) plus a self-contained "Try it out" documentation page, with
@@ -103,8 +107,11 @@
 //   OpenApi.RedocHtml(specUrl, opts?)   - ReDoc shell;      opts: { title, cdn }
 //   OpenApi.Load(json, router?)   - an OpenApi from an existing document (JSON
 //                                   text or parsed object): extend it, Serve()
-//                                   docs for it, or just reformat it
-//   OpenApi.LoadFile(path, router?)
+//                                   docs for it, or just reformat it; raises
+//                                   InvalidArguments when json is not a JSON
+//                                   object
+//   OpenApi.LoadFile(path, router?) - the same from a file; raises
+//                                   InvalidArguments when it cannot be read
 //
 // The explorer page: operations grouped by tag with a filter box, parameter
 // tables with inputs, a request-body editor prefilled from the schema,
@@ -162,6 +169,10 @@
 //       components.schemas, and the formats date, date-time, uuid, email, uri,
 //       ipv4. Class instances validate by their fields. A value nested more
 //       than 16 levels deep (combinators count as levels) is an error.
+//       At most 100 errors are listed: past that, validation stops and one
+//       last entry, message "too many errors, validation stopped", marks the
+//       list as cut short (101 entries at most). Validate's details and
+//       Contract's errors are capped the same way.
 //
 // Operation doc object - every key is optional:
 //   summary, description, operationId, deprecated, tags ("pets" or ["pets"])
@@ -290,8 +301,14 @@ global _FORMAT_RE = {
     "ipv4":      """^([0-9]{1,3}\.){3}[0-9]{1,3}$"""
 };
 
+// Errors kept per list (see ValidateValue in the header): a body of a million
+// bad items is one bounded 400, not a million errors.
+global _MAX_ERRORS = 100;
+
 fn _fail(errors:array, path:string, message:string) {
-    Array.Append(errors, { path: path, message: message });
+    let n:int = len(errors);
+    if (n < _MAX_ERRORS) { Array.Append(errors, { path: path, message: message }); }
+    else if (n == _MAX_ERRORS) { Array.Append(errors, { path: path, message: "too many errors, validation stopped" }); }
 }
 
 // Keys whose presence marks an object as a schema rather than a property map.
@@ -1808,6 +1825,9 @@ class OpenApi
         foreach (v, k in s) {
             if (k == "items" || k == "not") {
                 out[k] = OpenApi._expand(v);
+            } else if (k == "type" && Type.IsString(v) && Object.HasKey(_TYPE_MAP, v)) {
+                // "int", "float", "int32"...: the shorthand's schema, an explicit key beside it kept
+                foreach (mv, mk in _TYPE_MAP[v]) { if (mk == "type" || !Object.HasKey(s, mk)) { out[mk] = mv; } }
             } else if (k == "properties" && Type.IsObject(v)) {
                 let props = {};
                 foreach (pv, pk in v) { props[pk] = OpenApi._expand(pv); }
@@ -2070,7 +2090,7 @@ class OpenApi
             let ref:string = s["$ref"];
             let name = String.Substr(ref, String.LastIndexOf(ref, "/") + 1);
             s = Object.TryGet(schemas, name, nil);
-            hops += 1;
+            hops++;
         }
         return s;
     }
@@ -2144,7 +2164,7 @@ class OpenApi
         if (Type.IsArray(schema.oneOf)) {
             var n:int = 0;
             foreach (s in schema.oneOf) {
-                if (len(OpenApi._check(value, s, schemas, path, depth + 1)) == 0) { n += 1; }
+                if (len(OpenApi._check(value, s, schemas, path, depth + 1)) == 0) { n++; }
             }
             if (n != 1) { _fail(errors, path, "matches " + str(n) + " of oneOf, expected exactly 1"); }
         }
@@ -2234,7 +2254,10 @@ class OpenApi
             }
         }
         if (schema.items != nil) {
-            foreach (e, i in v) { OpenApi._validate(e, schema.items, schemas, path + "[" + str(i) + "]", errors, depth + 1); }
+            foreach (e, i in v) {
+                if (len(errors) > _MAX_ERRORS) { break; }
+                OpenApi._validate(e, schema.items, schemas, path + "[" + str(i) + "]", errors, depth + 1);
+            }
         }
     }
 
@@ -2249,6 +2272,7 @@ class OpenApi
         }
         let props = (schema.properties is _Ordered) ? _plain(schema.properties) : schema.properties;
         foreach (val, k in v) {
+            if (len(errors) > _MAX_ERRORS) { break; }
             let ps = Type.IsObject(props) ? Object.TryGet(props, k, nil) : nil;
             if (ps != nil) {
                 OpenApi._validate(val, ps, schemas, path + "." + k, errors, depth + 1);
@@ -2384,7 +2408,7 @@ class OpenApi
             } else if (t != segs[i]) {
                 return nil;
             }
-            i += 1;
+            i++;
         }
         return params;
     }
@@ -2572,7 +2596,7 @@ class OpenApi
         var meta = Object.TryGet(op, "x-learned", nil);
         if (meta == nil) { meta = { samples: 0 }; op["x-learned"] = meta; }
         if (meta.samples >= cfg.maxSamples) { return; }
-        meta.samples += 1;
+        meta.samples++;
 
         if (cfg.query && Type.IsObject(req.query)) { OpenApi._learnQuery(op, req.query, meta.samples == 1); }
 
@@ -2725,7 +2749,7 @@ class OpenApi
                 if (Type.IsArray(o.skip) && Array.Contains(o.skip, op.operationId)) { continue; }
                 let r = this._contractOne(m, path, op, schemas, o);
                 Array.Append(results, r);
-                if (r.ok) { passed += 1; } else { failed += 1; }
+                if (r.ok) { passed++; } else { failed++; }
             }
         }
         return { ok: failed == 0, passed: passed, failed: failed, results: results };

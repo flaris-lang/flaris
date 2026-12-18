@@ -14,14 +14,14 @@ global testsFailed = 0;
 global isWindows   = Os.Name() == "Windows";
 
 fn check(cond, msg) {
-    testsRun = testsRun + 1;
-    if (!cond) { testsFailed = testsFailed + 1; Console.WriteLine("FAIL: " + msg); }
+    testsRun++;
+    if (!cond) { testsFailed++; Console.WriteLine("FAIL: " + msg); }
 }
 
 fn checkEq(actual, expected, msg) {
-    testsRun = testsRun + 1;
+    testsRun++;
     if (actual != expected) {
-        testsFailed = testsFailed + 1;
+        testsFailed++;
         Console.WriteLine("FAIL: " + msg + "  expected=" + str(expected) + " got=" + str(actual));
     }
 }
@@ -34,7 +34,7 @@ fn find(entries, name: string) {
 // The text in a header field, up to its first NUL.
 fn field(b: block, off: int, width: int): string {
     var n = 0;
-    while (n < width && b[off + n] != 0) { n += 1; }
+    while (n < width && b[off + n] != 0) { n++; }
     return n == 0 ? "" : Buffer.ToString(Buffer.Slice(b, off, n));
 }
 
@@ -402,6 +402,17 @@ fn test_extract_hostile() {
         let r2 = Tar.ExtractTo(w2.ToBlock(), out);
         check(String.Contains(String.Join(r2.skipped, ","), "escape"), "a link whose .. follows a name is skipped");
         check(File.ReadText(out + "/escape") == nil, "nothing outside is reachable through it");
+
+        // A link already on disk that leads out: a hard link must not take it as
+        // its target, and a symlink must not aim through it.
+        File.WriteText(base + "/outside/secret.txt", "secret");
+        File.CreateSymlink(base + "/outside/secret.txt", out + "/pre");
+        let w3 = Tar.Create();
+        w3.AddHardLink("hl", "pre");
+        w3.AddSymlink("through", "planted/secret.txt");
+        let r3 = Tar.ExtractTo(w3.ToBlock(), out);
+        checkEq(String.Join(r3.skipped, ","), "hl,through", "links resolved through a link on disk are skipped");
+        check(File.Stat(out + "/hl") == nil && File.Stat(out + "/through") == nil, "... and nothing is made for them");
     }
     let nb = Buffer.Create(1, 1);
     nb[0] = 0;
@@ -416,11 +427,36 @@ fn test_extract_hostile() {
     checkEq(Tar.SafeName("./a//b/"), "a/b", "SafeName normalises");
     check(Tar.SafeName("../x") == nil && Tar.SafeName("/x") == nil && Tar.SafeName("..\\x") == nil,
           "SafeName refuses what escapes");
+    check(Tar.SafeName(String.Repeat("a/", 2100) + "x") == nil, "SafeName refuses a name longer than a path can be");
     check(Tar.ExtractTo(Buffer.FromString(String.Repeat("q", 600)), out) == nil, "ExtractTo of garbage is nil");
     let devices = Tar.ExtractTo(concat([rawHeader("tty", "3", 0, "ustar", []), rawHeader("pipe", "6", 0, "ustar", [])]), out);
     checkEq(String.Join(devices.skipped, ","), "tty,pipe", "device and fifo entries are skipped");
     check(!File.Exists(out + "/tty") && !File.Exists(out + "/pipe"), "... and nothing is made for them");
     Directory.DeleteAll(base);
+}
+
+// A pax header keeps only the keys the reader uses: 100000 others add no live values.
+fn test_pax_unknown_keys() {
+    let n = 100000;
+    let payload = Buffer.Create(n * 16, 1);
+    var at = 0;
+    iter (i from 0 to n) {
+        let key = "k" + str(i);
+        let body = len(key) + 3;
+        var total = body + len(str(body));
+        if (len(str(total)) > len(str(body))) { total = body + len(str(total)); }
+        let rec = str(total) + " " + key + "=\n";
+        Buffer.CopyStringAt(payload, at, rec, len(rec));
+        at += len(rec);
+    }
+    let data = Buffer.Create(((at + 511) / 512) * 512, 1);
+    Buffer.Copy(payload, 0, data, 0, at);
+    let t = concat([rawHeader("keys", "x", at, "ustar", []), data, rawHeader("after", "0", 0, "ustar", [])]);
+    let before = VM.PeakAllocations();
+    let cur = VM.CurrentAllocations();
+    let es = Tar.List(t);
+    check(es != nil && len(es) == 1 && es[0].name == "after", "an entry after 100000 unknown pax keys lists");
+    check(VM.PeakAllocations() < Math.Max(before, cur + 20000), "unknown pax keys are not kept");
 }
 
 // ============================================================
@@ -471,6 +507,7 @@ fn Main() {
     test_gzip();
     test_tree_and_extract();
     test_extract_hostile();
+    test_pax_unknown_keys();
     test_benchmarks();
 
     Console.WriteLine("");

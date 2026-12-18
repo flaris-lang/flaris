@@ -13,14 +13,14 @@ global testsFailed = 0;
 global isWindows   = Os.Name() == "Windows";
 
 fn check(cond, msg) {
-    testsRun = testsRun + 1;
-    if (!cond) { testsFailed = testsFailed + 1; Console.WriteLine("FAIL: " + msg); }
+    testsRun++;
+    if (!cond) { testsFailed++; Console.WriteLine("FAIL: " + msg); }
 }
 
 fn checkEq(actual, expected, msg) {
-    testsRun = testsRun + 1;
+    testsRun++;
     if (actual != expected) {
-        testsFailed = testsFailed + 1;
+        testsFailed++;
         Console.WriteLine("FAIL: " + msg + "  expected=" + str(expected) + " got=" + str(actual));
     }
 }
@@ -28,7 +28,7 @@ fn checkEq(actual, expected, msg) {
 fn sameBytes(a: block, b: block): bool {
     if (a == nil || b == nil) return false;
     if (len(a) != len(b)) return false;
-    for (let i = 0; i < len(a); i += 1) { if (a[i] != b[i]) return false; }
+    for (let i = 0; i < len(a); i++) { if (a[i] != b[i]) return false; }
     return true;
 }
 
@@ -296,6 +296,69 @@ fn test_crc_verification() {
     check(Archive.Open(z).Read("a.txt") == nil, "tampered payload reads as nil, not as wrong bytes");
 }
 
+// An entry declaring size 0 over deflated data: decoding stops at the declared
+// size, and ExtractAll's maxBytes counts the stored bytes it would read.
+fn test_declared_size_zero() {
+    let w = Archive.Create();
+    w.Add("a.bin", String.Repeat("A", 1000));
+    let z = w.Build();
+    let cd = Buffer.IndexOf(z, "PK\x01\x02");
+    Buffer.WriteU32At(z, cd + 16, 0);       // CRC-32 of an empty entry
+    Buffer.WriteU32At(z, cd + 24, 0);       // uncompressed size
+    let r = Archive.Open(z);
+    check(r.Read("a.bin") == nil && Inflate.LastError() == -3, "a size-0 entry is not decoded past its size");
+    let dir = "/tmp/flaris_zip_size0";
+    Directory.DeleteAll(dir);
+    checkEq(r.ExtractAll(dir, { maxBytes: 1 }), -1, "maxBytes counts the stored size of a size-0 entry");
+    Directory.DeleteAll(dir);
+}
+
+// A name longer than any path a filesystem takes is refused, not walked.
+fn test_long_name() {
+    let name = String.Repeat("a/", 2100) + "x";
+    check(ZipReader.SafeName(name) == nil, "SafeName refuses a 4201-byte name");
+    let w = Archive.Create();
+    w.Add(name, "x");
+    let r = Archive.Open(w.Build());
+    let dir = "/tmp/flaris_zip_long";
+    Directory.DeleteAll(dir);
+    checkEq(r.ExtractAll(dir), 0, "a 4201-byte name is not written");
+    checkEq(r.SkippedUnsafe(), 1, "... and counted as unsafe");
+    Directory.DeleteAll(dir);
+}
+
+// Best of three runs of f, in ms.
+fn bestMs(f): float {
+    var b = 1000000.0;
+    iter (r from 0 to 3) {
+        let t0 = Time.Ticks();
+        f();
+        let ms = Time.TicksToMs(Time.Ticks() - t0);
+        if (ms < b) { b = ms; }
+    }
+    return b;
+}
+
+// Read by name costs the same in a 2000-entry archive as in a 1-entry one, so
+// reading every entry of a List() is linear.
+fn test_read_by_name() {
+    let w = Archive.Create();
+    iter (i from 0 to 2000) { w.Add("f" + str(i), "", { store: true }); }
+    let big = Archive.Open(w.Build());
+    let w1 = Archive.Create();
+    w1.Add("f1999", "", { store: true });
+    let small = Archive.Open(w1.Build());
+    check(big.Read("f1999") != nil && small.Read("f1999") != nil, "the last entry reads by name");
+    let tb = bestMs(fn() { iter (i from 0 to 200) { big.Read("f1999"); } });
+    let ts = bestMs(fn() { iter (i from 0 to 200) { small.Read("f1999"); } });
+    check(tb < ts * 5, "Read does not scan the entries (" + str(tb) + " ms vs " + str(ts) + " ms)");
+
+    let dup = Archive.Create();
+    dup.Add("same.txt", "first");
+    dup.Add("same.txt", "second");
+    checkEq(str(Archive.Open(dup.Build()).Read("same.txt")), "first", "of two entries with one name, Read takes the first");
+}
+
 // ============================================================
 //  Entry metadata: timestamps and modes
 // ============================================================
@@ -386,7 +449,7 @@ fn test_add_directory() {
     check(r.Read("app/skip.tmp") == nil, "filtered file is absent");
 
     var exec = 0;
-    foreach (e in r.List()) { if ((e.Mode & 73) != 0) { exec = exec + 1; } }
+    foreach (e in r.List()) { if ((e.Mode & 73) != 0) { exec++; } }
     if (!isWindows) { checkEq(exec, 1, "only the executable file carries an exec bit"); }
 
     // Extract into a destination that does not exist yet, nested two deep.
@@ -433,6 +496,9 @@ fn Main() {
     test_disk_io();
     test_path_containment();
     test_crc_verification();
+    test_declared_size_zero();
+    test_long_name();
+    test_read_by_name();
     test_metadata();
     test_mode_sanitising();
     test_add_directory();

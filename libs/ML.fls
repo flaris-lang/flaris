@@ -1,0 +1,963 @@
+// =============================================================================
+// ML.fls - Machine learning for small models on small devices: train and run dense neural networks (SGD or Adam),
+//   k-means clustering, principal component analysis, k-nearest-neighbour classification and feature scaling.
+// Version: 1.0
+// Category: math
+// Keywords: machine learning neural network mlp classification regression logistic clustering kmeans pca knn
+//
+// Data is an array of rows, each an array of numbers (as CSV gives it); labels are class indices 0, 1, 2, ...
+// Training runs in JIT-compiled kernels over flat float arrays; nothing is allocated per sample.
+//
+// Usage:
+//   import { Network, Scaler } from library("ML", "1.0");
+//
+//   let sc = new Scaler();
+//   sc.Fit(X);
+//   let net = new Network([4, 16, 3], "relu", "softmax");     // 4 inputs, 16 hidden, 3 classes
+//   net.SetOptimizer("adam", 0.01);
+//   let losses = net.Fit(sc.TransformAll(X), labels, 100, 32); // epochs, batch size
+//   let cls = net.Classify(sc.Transform(sample));
+//   File.WriteText("model.json", Json.Stringify(net.Export()));   // Network.Import(Json.Parse(...))
+//
+// Network(sizes, hidden, output) - a fully connected network; sizes lists the widths, inputs first. Throws on
+// fewer than 2 sizes, a width below 1 or an unknown activation.
+//   hidden: "relu", "tanh", "sigmoid" or "linear". output, which also picks the loss:
+//     "softmax" - classes; cross-entropy; targets are class indices
+//     "sigmoid" - independent yes/no outputs; binary cross-entropy; targets 0/1, a number or a row each
+//     "linear"  - regression; mean squared error; targets a number (one output) or a row each
+//   SetOptimizer(name, rate)    -> bool    "sgd" (momentum 0.9) or "adam" (the default, rate 0.001)
+//   SetL2(lambda)               -> bool    weight decay: lambda·w joins each weight's gradient
+//   Reset(seed)                            new random weights (He or Glorot) and optimizer state; the
+//                                          constructor uses seed 1, so training is repeatable
+//   Fit(X, Y, epochs, batch)    -> array   the mean loss of each epoch; [] on mismatched data
+//   Predict(x)                  -> array   the outputs for one sample (probabilities for softmax)
+//   Classify(x)                 -> int     the most likely class (for one sigmoid output: 1 if above 0.5)
+//   Loss(X, Y) / Accuracy(X, labels) -> float
+//   Export() / Network.Import(o)           an object of sizes, activations and weights, ready for Json;
+//                                          Import gives nil for anything else
+//   Logistic regression is a network with no hidden layer: new Network([d, k], "linear", "softmax").
+//
+// KMeans(k, seed):
+//   Fit(X, maxIter)   -> object   { centroids, labels, inertia, iterations, converged }; nil if k is out of range
+//   Predict(x)        -> int      the nearest centroid; -1 before Fit
+//   Starts from k-means++; a cluster that empties is re-seeded with the point farthest from its centroid (of
+//   those whose cluster keeps a point). With fewer distinct points than k, some clusters stay empty.
+//
+// PCA:
+//   Fit(X, m)         -> object   { components (m rows), variance, ratio, mean }; nil for m outside 1..d or
+//                                 fewer than 2 rows. Each component's largest entry is positive.
+//   Transform(x) / TransformAll(X)   the coordinates along the components
+//
+// Knn(k):
+//   Fit(X, labels)    -> bool     keeps a copy of the data
+//   Classify(x)       -> int      the majority among the k nearest (a tie: the class reached first); -1 before Fit
+//
+// Scaler:
+//   Fit(X)            -> bool     each column's mean and standard deviation
+//   Transform(x) / TransformAll(X)   to mean 0, deviation 1; a constant column becomes 0
+// =============================================================================
+
+import { LinAlg } from library("Numerics", "1.0");
+
+// Activation codes: 0 linear, 1 relu, 2 tanh, 3 sigmoid, 4 softmax.
+
+// ============================================================
+//  Network kernels. A layer l maps sz[l] inputs to sz[l+1] outputs; its weights W (out×in, row-major) start at
+//  wo[l], its biases right after. A holds every layer's activations for a batch, layer l's block at ao[l].
+// ============================================================
+
+// The activation f over A[o .. o+n).
+fn _ml_act(A: [float], o: int, n: int, f: int): int {
+    let i: int = 0;
+    if (f == 1) {
+        while (i < n) { if (A[o + i] < 0.0) { A[o + i] = 0.0; } i++; }
+    } else if (f == 2) {
+        while (i < n) { A[o + i] = Math.Tanh(A[o + i]); i++; }
+    } else if (f == 3) {
+        while (i < n) { A[o + i] = 1.0 / (1.0 + Math.Exp(0.0 - A[o + i])); i++; }
+    } else if (f == 4) {
+        let mx: float = A[o];
+        while (i < n) { if (A[o + i] > mx) { mx = A[o + i]; } i++; }
+        let z: float = 0.0;
+        i = 0;
+        while (i < n) { A[o + i] = Math.Exp(A[o + i] - mx); z = z + A[o + i]; i++; }
+        i = 0;
+        while (i < n) { A[o + i] = A[o + i] / z; i++; }
+    }
+    return 0;
+}
+
+// Forward pass of B samples whose inputs are in A's first block.
+fn _ml_forward(w: [float], wo: [int], sz: [int], L: int, hid: int, out: int, A: [float], ao: [int], B: int): int {
+    let l: int = 0;
+    while (l < L) {
+        let nin: int = sz[l];
+        let nout: int = sz[l + 1];
+        let f: int = l == L - 1 ? out : hid;
+        let bo: int = wo[l] + nout * nin;
+        let s: int = 0;
+        while (s < B) {
+            let xi: int = ao[l] + s * nin;
+            let yo: int = ao[l + 1] + s * nout;
+            let j: int = 0;
+            while (j < nout) {
+                let a: float = w[bo + j];
+                let wr: int = wo[l] + j * nin;
+                let i: int = 0;
+                while (i < nin) { a = a + w[wr + i] * A[xi + i]; i++; }
+                A[yo + j] = a;
+                j++;
+            }
+            _ml_act(A, yo, nout, f);
+            s++;
+        }
+        l++;
+    }
+    return 0;
+}
+
+// The batch's summed loss against Y (B×k), and D = dLoss/d(output pre-activation) for the mean over the batch.
+fn _ml_outgrad(A: [float], o: int, Y: [float], D: [float], B: int, k: int, out: int): float {
+    let loss: float = 0.0;
+    let i: int = 0;
+    while (i < B * k) {
+        let a: float = A[o + i];
+        let y: float = Y[i];
+        if (out == 0) {
+            loss = loss + (a - y) * (a - y) / k;
+            D[i] = 2.0 * (a - y) / (B * k);
+        } else {
+            let p: float = a > 1e-300 ? a : 1e-300;
+            loss = loss - y * Math.Log(p);
+            if (out == 3) {
+                let q: float = 1.0 - a > 1e-300 ? 1.0 - a : 1e-300;
+                loss = loss - (1.0 - y) * Math.Log(q);
+            }
+            D[i] = (a - y) / B;
+        }
+        i++;
+    }
+    return loss;
+}
+
+// Backward pass: from D (the output layer's gradient, B rows) the gradient of every weight into g, plus l2·w on the
+// weights (not the biases). E: scratch as large as D.
+fn _ml_backward(w: [float], wo: [int], sz: [int], L: int, hid: int, A: [float], ao: [int], D: [float], E: [float],
+                g: [float], B: int, l2: float): int {
+    let l: int = L - 1;
+    while (l >= 0) {
+        let nin: int = sz[l];
+        let nout: int = sz[l + 1];
+        let wb: int = wo[l];
+        let bo: int = wb + nout * nin;
+        let i: int = 0;
+        while (i < nout * nin + nout) { g[wb + i] = 0.0; i++; }
+        let s: int = 0;
+        while (s < B) {
+            let xi: int = ao[l] + s * nin;
+            let j: int = 0;
+            while (j < nout) {
+                let d: float = D[s * nout + j];
+                let gr: int = wb + j * nin;
+                i = 0;
+                while (i < nin) { g[gr + i] = g[gr + i] + d * A[xi + i]; i++; }
+                g[bo + j] = g[bo + j] + d;
+                j++;
+            }
+            s++;
+        }
+        if (l2 > 0.0) {
+            i = 0;
+            while (i < nout * nin) { g[wb + i] = g[wb + i] + l2 * w[wb + i]; i++; }
+        }
+        if (l > 0) {
+            s = 0;
+            while (s < B) {
+                let xi: int = ao[l] + s * nin;
+                i = 0;
+                while (i < nin) {
+                    let e: float = 0.0;
+                    let j: int = 0;
+                    while (j < nout) { e = e + D[s * nout + j] * w[wb + j * nin + i]; j++; }
+                    let a: float = A[xi + i];
+                    if (hid == 1) { if (!(a > 0.0)) { e = 0.0; } }
+                    else if (hid == 2) { e = e * (1.0 - a * a); }
+                    else if (hid == 3) { e = e * a * (1.0 - a); }
+                    E[s * nin + i] = e;
+                    i++;
+                }
+                s++;
+            }
+            i = 0;
+            while (i < B * nin) { D[i] = E[i]; i++; }
+        }
+        l--;
+    }
+    return 0;
+}
+
+fn _ml_sgd(w: [float], g: [float], m: [float], n: int, lr: float, mu: float): int {
+    iter(i from 0 to n) {
+        m[i] = mu * m[i] + g[i];
+        w[i] = w[i] - lr * m[i];
+    }
+    return 0;
+}
+
+// c1, c2: 1 - beta1^t and 1 - beta2^t, the bias corrections.
+fn _ml_adam(w: [float], g: [float], m: [float], v: [float], n: int, lr: float, c1: float, c2: float): int {
+    iter(i from 0 to n) {
+        m[i] = 0.9 * m[i] + 0.1 * g[i];
+        v[i] = 0.999 * v[i] + 0.001 * g[i] * g[i];
+        w[i] = w[i] - lr * (m[i] / c1) / (Math.Sqrt(v[i] / c2) + 1e-8);
+    }
+    return 0;
+}
+
+// Rows perm[start .. start+B) of X (d wide) into A's first block and of Y (k wide) into yb.
+fn _ml_gather(X: [float], Y: [float], perm: [int], start: int, B: int, d: int, k: int, A: [float], yb: [float]): int {
+    let s: int = 0;
+    while (s < B) {
+        let r: int = perm[start + s];
+        let i: int = 0;
+        while (i < d) { A[s * d + i] = X[r * d + i]; i++; }
+        i = 0;
+        while (i < k) { yb[s * k + i] = Y[r * k + i]; i++; }
+        s++;
+    }
+    return 0;
+}
+
+// The number of the B rows of A's block at o (k wide) whose largest entry - or, for k = 1, being above 0.5 -
+// matches lab[first + s].
+fn _ml_hits(A: [float], o: int, lab: [int], first: int, B: int, k: int): int {
+    let hits: int = 0;
+    let s: int = 0;
+    while (s < B) {
+        let best: int = 0;
+        if (k == 1) {
+            if (A[o + s] > 0.5) { best = 1; }
+        } else {
+            let j: int = 1;
+            while (j < k) { if (A[o + s * k + j] > A[o + s * k + best]) { best = j; } j++; }
+        }
+        if (best == lab[first + s]) { hits++; }
+        s++;
+    }
+    return hits;
+}
+
+// ============================================================
+//  Data helpers
+// ============================================================
+
+// X's rows as one flat [float]; nil unless X is a non-empty array of rows of d numbers each (d <= 0: the first's).
+fn _ml_flat(X: array, d: int): array {
+    if (type(X) != Type.Array || len(X) == 0 || type(X[0]) != Type.Array) return nil;
+    if (d <= 0) { d = len(X[0]); }
+    if (d == 0) return nil;
+    let n: int = len(X);
+    let F: [float] = Array.Create(n * d, Type.Float);
+    iter(r from 0 to n) {
+        let row = X[r];
+        if (type(row) != Type.Array || len(row) != d) return nil;
+        iter(i from 0 to d) { F[r * d + i] = row[i] + 0.0; }
+    }
+    return F;
+}
+
+// One sample as a [float] of d; nil unless x is an array of d numbers.
+fn _ml_one(x: array, d: int): array {
+    if (type(x) != Type.Array || len(x) != d) return nil;
+    let F: [float] = Array.Create(d, Type.Float);
+    iter(i from 0 to d) { F[i] = x[i] + 0.0; }
+    return F;
+}
+
+// Class indices as an [int]; nil unless n of them, each in 0 .. k-1.
+fn _ml_labels(Y: array, n: int, k: int): array {
+    if (type(Y) != Type.Array || len(Y) != n) return nil;
+    let lab: [int] = Array.Create(n, Type.Int);
+    iter(s from 0 to n) {
+        let c = Y[s];
+        if (type(c) != Type.Int || c < 0 || c >= k) return nil;
+        lab[s] = c;
+    }
+    return lab;
+}
+
+// F (n×d) as rows.
+fn _ml_rows(F: [float], n: int, d: int): array {
+    let rows = [];
+    iter(r from 0 to n) {
+        let row: [float] = Array.Create(d, Type.Float);
+        iter(i from 0 to d) { row[i] = F[r * d + i]; }
+        Array.Append(rows, row);
+    }
+    return rows;
+}
+
+fn _ml_code(name: string): int {
+    if (name == "linear") return 0;
+    if (name == "relu") return 1;
+    if (name == "tanh") return 2;
+    if (name == "sigmoid") return 3;
+    if (name == "softmax") return 4;
+    return -1;
+}
+
+// ============================================================
+//  Network
+// ============================================================
+
+class Network {
+    let _sizes = [];           // as given, for Export
+    let _hidName = "";
+    let _outName = "";
+    let _sz: [int] = [];
+    let _L = 0;
+    let _hid = 0;
+    let _out = 0;
+    let _np = 0;               // parameters
+    let _w: [float] = [];
+    let _wo: [int] = [];
+    let _g: [float] = [];
+    let _m: [float] = [];
+    let _v: [float] = [];
+    let _adam = true;
+    let _lr = 0.001;
+    let _l2 = 0.0;
+    let _t = 0;
+    let _rng = nil;
+    let _cap = 0;              // the batch size A, D, E and _ao are laid out for
+    let _A: [float] = [];
+    let _D: [float] = [];
+    let _E: [float] = [];
+    let _ao: [int] = [];
+
+    fn Constructor(sizes: array, hidden: string, output: string) {
+        let hid: int = _ml_code(hidden);
+        let out: int = _ml_code(output);
+        if (type(sizes) != Type.Array || len(sizes) < 2) { throw(1, "Network: needs at least an input and an output size"); }
+        if (hid < 0 || hid > 3) { throw(1, "Network: hidden activation must be relu, tanh, sigmoid or linear"); }
+        if (out != 0 && out != 3 && out != 4) { throw(1, "Network: output must be softmax, sigmoid or linear"); }
+        let L: int = len(sizes) - 1;
+        let sz: [int] = Array.Create(L + 1, Type.Int);
+        iter(l from 0 to L + 1) {
+            if (type(sizes[l]) != Type.Int || sizes[l] < 1) { throw(1, "Network: every size must be an int of at least 1"); }
+            sz[l] = sizes[l];
+        }
+        if (out == 4 && sz[L] < 2) { throw(1, "Network: softmax needs at least 2 outputs"); }
+        let wo: [int] = Array.Create(L, Type.Int);
+        let np: int = 0;
+        iter(l from 0 to L) { wo[l] = np; np = np + sz[l + 1] * sz[l] + sz[l + 1]; }
+        this._sizes = Array.Clone(sizes);
+        this._hidName = hidden;
+        this._outName = output;
+        this._sz = sz;
+        this._L = L;
+        this._hid = hid;
+        this._out = out;
+        this._np = np;
+        this._wo = wo;
+        this._w = Array.Create(np, Type.Float);
+        this._g = Array.Create(np, Type.Float);
+        this._m = Array.Create(np, Type.Float);
+        this._v = Array.Create(np, Type.Float);
+        this.Reset(1);
+    }
+
+    fn Reset(seed: int) {
+        let r = Random.New(seed);
+        iter(l from 0 to this._L) {
+            let nin: int = this._sz[l];
+            let nout: int = this._sz[l + 1];
+            let relu: bool = l < this._L - 1 && this._hid == 1;
+            let sd: float = relu ? Math.Sqrt(2.0 / nin) : Math.Sqrt(2.0 / (nin + nout));
+            let o: int = this._wo[l];
+            iter(i from 0 to nout * nin) { this._w[o + i] = r.NextNormal() * sd; }
+            iter(j from 0 to nout) { this._w[o + nout * nin + j] = 0.0; }
+        }
+        iter(i from 0 to this._np) { this._m[i] = 0.0; this._v[i] = 0.0; }
+        this._t = 0;
+        this._rng = r;
+    }
+
+    fn SetOptimizer(name: string, rate: float): bool {
+        if (!(rate > 0.0) || (name != "sgd" && name != "adam")) return false;
+        this._adam = name == "adam";
+        this._lr = rate + 0.0;
+        iter(i from 0 to this._np) { this._m[i] = 0.0; this._v[i] = 0.0; }
+        this._t = 0;
+        return true;
+    }
+
+    fn SetL2(lambda: float): bool {
+        if (!(lambda >= 0.0)) return false;
+        this._l2 = lambda + 0.0;
+        return true;
+    }
+
+    // Lays the activation buffers out for batches of up to B samples.
+    fn _layout(B: int) {
+        if (B <= this._cap) return;
+        let L: int = this._L;
+        let ao: [int] = Array.Create(L + 1, Type.Int);
+        let tot: int = 0;
+        let wide: int = 0;
+        iter(l from 0 to L + 1) { ao[l] = tot; tot = tot + B * this._sz[l]; if (this._sz[l] > wide) { wide = this._sz[l]; } }
+        this._ao = ao;
+        this._A = Array.Create(tot, Type.Float);
+        this._D = Array.Create(B * wide, Type.Float);
+        this._E = Array.Create(B * wide, Type.Float);
+        this._cap = B;
+    }
+
+    // Targets as a flat [float] of n rows of k; nil if they don't fit the output.
+    fn _targets(Y: array, n: int): array {
+        let k: int = this._sz[this._L];
+        if (type(Y) != Type.Array || len(Y) != n) return nil;
+        let T: [float] = Array.Create(n * k, Type.Float);
+        if (this._out == 4) {
+            let lab = _ml_labels(Y, n, k);
+            if (lab == nil) return nil;
+            iter(s from 0 to n) { T[s * k + lab[s]] = 1.0; }
+            return T;
+        }
+        iter(s from 0 to n) {
+            let y = Y[s];
+            if (type(y) == Type.Array) {
+                if (len(y) != k) return nil;
+                iter(j from 0 to k) { T[s * k + j] = y[j] + 0.0; }
+            } else {
+                if (k != 1 || (type(y) != Type.Int && type(y) != Type.Float)) return nil;
+                T[s] = y + 0.0;
+            }
+        }
+        return T;
+    }
+
+    fn Fit(X: array, Y: array, epochs: int, batch: int): array {
+        let d: int = this._sz[0];
+        let k: int = this._sz[this._L];
+        let F = _ml_flat(X, d);
+        if (F == nil || epochs < 1) return [];
+        let n: int = len(X);
+        let T = this._targets(Y, n);
+        if (T == nil) return [];
+        let B: int = batch < 1 ? 1 : (batch > n ? n : batch);
+        this._layout(B);
+        let yb: [float] = Array.Create(B * k, Type.Float);
+        let perm: [int] = Array.Create(n, Type.Int);
+        iter(i from 0 to n) { perm[i] = i; }
+        let r = this._rng;
+        let L: int = this._L;
+        let losses = [];
+        iter(e from 0 to epochs) {
+            let i: int = n - 1;
+            while (i > 0) {                                // Fisher-Yates
+                let j: int = r.NextInt(0, i);
+                let t: int = perm[i];
+                perm[i] = perm[j];
+                perm[j] = t;
+                i--;
+            }
+            let sum: float = 0.0;
+            let start: int = 0;
+            while (start < n) {
+                let b: int = n - start < B ? n - start : B;
+                _ml_gather(F, T, perm, start, b, d, k, this._A, yb);
+                _ml_forward(this._w, this._wo, this._sz, L, this._hid, this._out, this._A, this._ao, b);
+                sum = sum + _ml_outgrad(this._A, this._ao[L], yb, this._D, b, k, this._out);
+                _ml_backward(this._w, this._wo, this._sz, L, this._hid, this._A, this._ao, this._D, this._E,
+                             this._g, b, this._l2);
+                if (this._adam) {
+                    this._t++;
+                    _ml_adam(this._w, this._g, this._m, this._v, this._np, this._lr,
+                             1.0 - Math.Pow(0.9, this._t + 0.0), 1.0 - Math.Pow(0.999, this._t + 0.0));
+                } else {
+                    _ml_sgd(this._w, this._g, this._m, this._np, this._lr, 0.9);
+                }
+                start = start + b;
+            }
+            Array.Append(losses, sum / n);
+        }
+        return losses;
+    }
+
+    fn Loss(X: array, Y: array): float {
+        let d: int = this._sz[0];
+        let k: int = this._sz[this._L];
+        let F = _ml_flat(X, d);
+        if (F == nil) return 0.0;
+        let n: int = len(X);
+        let T = this._targets(Y, n);
+        if (T == nil) return 0.0;
+        let L: int = this._L;
+        let C: int = n < 256 ? n : 256;
+        this._layout(C);
+        let sum: float = 0.0;
+        let start: int = 0;
+        while (start < n) {
+            let b: int = n - start < C ? n - start : C;
+            _ml_slice(F, start * d, b * d, this._A, 0);
+            _ml_forward(this._w, this._wo, this._sz, L, this._hid, this._out, this._A, this._ao, b);
+            let yb: [float] = Array.Create(b * k, Type.Float);
+            _ml_slice(T, start * k, b * k, yb, 0);
+            sum = sum + _ml_outgrad(this._A, this._ao[L], yb, this._D, b, k, this._out);
+            start = start + b;
+        }
+        return sum / n;
+    }
+
+    // The share of X classified as labels says (Classify on each row).
+    fn Accuracy(X: array, labels: array): float {
+        let d: int = this._sz[0];
+        let k: int = this._sz[this._L];
+        let F = _ml_flat(X, d);
+        if (F == nil) return 0.0;
+        let n: int = len(X);
+        let lab = _ml_labels(labels, n, k == 1 ? 2 : k);
+        if (lab == nil) return 0.0;
+        let L: int = this._L;
+        let C: int = n < 256 ? n : 256;
+        this._layout(C);
+        let hits: int = 0;
+        let start: int = 0;
+        while (start < n) {
+            let b: int = n - start < C ? n - start : C;
+            _ml_slice(F, start * d, b * d, this._A, 0);
+            _ml_forward(this._w, this._wo, this._sz, L, this._hid, this._out, this._A, this._ao, b);
+            hits = hits + _ml_hits(this._A, this._ao[L], lab, start, b, k);
+            start = start + b;
+        }
+        return hits / (n + 0.0);
+    }
+
+    fn Predict(x: array): array {
+        let d: int = this._sz[0];
+        let k: int = this._sz[this._L];
+        let F = _ml_one(x, d);
+        if (F == nil) return [];
+        this._layout(1);
+        _ml_slice(F, 0, d, this._A, 0);
+        _ml_forward(this._w, this._wo, this._sz, this._L, this._hid, this._out, this._A, this._ao, 1);
+        let out: [float] = Array.Create(k, Type.Float);
+        _ml_slice(this._A, this._ao[this._L], k, out, 0);
+        return out;
+    }
+
+    fn Classify(x: array): int {
+        let p = this.Predict(x);
+        let k: int = len(p);
+        if (k == 0) return -1;
+        if (k == 1) return p[0] > 0.5 ? 1 : 0;
+        let best: int = 0;
+        iter(j from 1 to k) { if (p[j] > p[best]) { best = j; } }
+        return best;
+    }
+
+    fn Export(): object {
+        return { sizes: Array.Clone(this._sizes), hidden: this._hidName, output: this._outName,
+                 weights: Array.Clone(this._w) };
+    }
+
+    fn static Import(o: object): Network {
+        if (o == nil || type(o.sizes) != Type.Array || type(o.hidden) != Type.String || type(o.output) != Type.String
+            || type(o.weights) != Type.Array || len(o.sizes) < 2) return nil;
+        let hid: int = _ml_code(o.hidden);
+        let out: int = _ml_code(o.output);
+        if (hid < 0 || hid > 3 || (out != 0 && out != 3 && out != 4)) return nil;
+        let np: int = 0;
+        let L: int = len(o.sizes) - 1;
+        iter(l from 0 to L + 1) { if (type(o.sizes[l]) != Type.Int || o.sizes[l] < 1) return nil; }
+        if (out == 4 && o.sizes[L] < 2) return nil;
+        iter(l from 0 to L) { np = np + o.sizes[l + 1] * o.sizes[l] + o.sizes[l + 1]; }
+        if (len(o.weights) != np) return nil;
+        let net = new Network(o.sizes, o.hidden, o.output);
+        iter(i from 0 to np) { net._w[i] = o.weights[i] + 0.0; }
+        return net;
+    }
+}
+
+// dst[d0 .. d0+cnt) = src[so .. so+cnt)
+fn _ml_slice(src: [float], so: int, cnt: int, dst: [float], d0: int): int {
+    iter(i from 0 to cnt) { dst[d0 + i] = src[so + i]; }
+    return cnt;
+}
+
+// ============================================================
+//  k-means
+// ============================================================
+
+// Each point's nearest centroid into lab and its squared distance into dist; returns how many labels changed.
+fn _km_assign(X: [float], C: [float], lab: [int], dist: [float], n: int, d: int, k: int): int {
+    let changed: int = 0;
+    let s: int = 0;
+    while (s < n) {
+        let best: int = 0;
+        let bd: float = 0.0;
+        let c: int = 0;
+        while (c < k) {
+            let e: float = 0.0;
+            let i: int = 0;
+            while (i < d) { let t: float = X[s * d + i] - C[c * d + i]; e = e + t * t; i++; }
+            if (c == 0 || e < bd) { bd = e; best = c; }
+            c++;
+        }
+        if (lab[s] != best) { changed++; lab[s] = best; }
+        dist[s] = bd;
+        s++;
+    }
+    return changed;
+}
+
+// Centroids = the means of their points; returns a cluster left without points, or -1.
+fn _km_update(X: [float], lab: [int], C: [float], cnt: [int], n: int, d: int, k: int): int {
+    let i: int = 0;
+    while (i < k * d) { C[i] = 0.0; i++; }
+    i = 0;
+    while (i < k) { cnt[i] = 0; i++; }
+    let s: int = 0;
+    while (s < n) {
+        let c: int = lab[s];
+        cnt[c] = cnt[c] + 1;
+        i = 0;
+        while (i < d) { C[c * d + i] = C[c * d + i] + X[s * d + i]; i++; }
+        s++;
+    }
+    let empty: int = -1;
+    let c: int = 0;
+    while (c < k) {
+        if (cnt[c] == 0) { empty = c; }
+        else { i = 0; while (i < d) { C[c * d + i] = C[c * d + i] / cnt[c]; i++; } }
+        c++;
+    }
+    return empty;
+}
+
+// dist[s] = min(dist[s], |X_s - C_c|²) for the new centroid c; returns the sum of dist.
+fn _km_mindist(X: [float], C: [float], c: int, dist: [float], n: int, d: int): float {
+    let sum: float = 0.0;
+    let s: int = 0;
+    while (s < n) {
+        let e: float = 0.0;
+        let i: int = 0;
+        while (i < d) { let t: float = X[s * d + i] - C[c * d + i]; e = e + t * t; i++; }
+        if (e < dist[s]) { dist[s] = e; }
+        sum = sum + dist[s];
+        s++;
+    }
+    return sum;
+}
+
+class KMeans {
+    let _k = 0;
+    let _seed = 1;
+    let _d = 0;
+    let _C: [float] = [];
+
+    fn Constructor(k: int, seed: int) {
+        this._k = k;
+        this._seed = seed;
+    }
+
+    fn Fit(X: array, maxIter: int): object {
+        let F = _ml_flat(X, 0);
+        if (F == nil) return nil;
+        let n: int = len(X);
+        let d: int = len(X[0]);
+        let k: int = this._k;
+        if (k < 1 || k > n) return nil;
+        let r = Random.New(this._seed);
+        let C: [float] = Array.Create(k * d, Type.Float);
+        let dist: [float] = Array.Create(n, Type.Float);
+        iter(s from 0 to n) { dist[s] = 1e300; }
+        let first: int = r.NextInt(0, n - 1);
+        _ml_slice(F, first * d, d, C, 0);
+        let sum: float = _km_mindist(F, C, 0, dist, n, d);
+        iter(c from 1 to k) {                              // k-means++: the next centroid with chance ∝ dist²
+            let pick: int = n - 1;
+            if (sum > 0.0) {
+                let target: float = r.NextFloat() * sum;
+                let acc: float = 0.0;
+                let s: int = 0;
+                while (s < n) {
+                    acc = acc + dist[s];
+                    if (acc > target) { pick = s; s = n; }
+                    s++;
+                }
+            }
+            _ml_slice(F, pick * d, d, C, c * d);
+            sum = _km_mindist(F, C, c, dist, n, d);
+        }
+        let lab: [int] = Array.Create(n, Type.Int);
+        iter(s from 0 to n) { lab[s] = -1; }
+        let cnt: [int] = Array.Create(k, Type.Int);
+        let it: int = 0;
+        let converged: bool = false;
+        while (!converged && it < maxIter) {
+            it++;
+            let changed: int = _km_assign(F, C, lab, dist, n, d, k);
+            let empty: int = _km_update(F, lab, C, cnt, n, d, k);
+            while (empty >= 0) {
+                // Re-seed with the point farthest from its centroid, from a cluster it doesn't empty: k <= n means
+                // there is one, so every pass fills a cluster for good.
+                let far: int = -1;
+                iter(s from 0 to n) { if (cnt[lab[s]] > 1 && (far < 0 || dist[s] > dist[far])) { far = s; } }
+                _ml_slice(F, far * d, d, C, empty * d);
+                dist[far] = 0.0;
+                lab[far] = empty;
+                changed++;
+                empty = _km_update(F, lab, C, cnt, n, d, k);
+            }
+            converged = changed == 0;
+        }
+        _km_assign(F, C, lab, dist, n, d, k);
+        let inertia: float = 0.0;
+        iter(s from 0 to n) { inertia = inertia + dist[s]; }
+        this._d = d;
+        this._C = C;
+        let labels = [];
+        iter(s from 0 to n) { Array.Append(labels, lab[s]); }
+        return { centroids: _ml_rows(C, k, d), labels: labels, inertia: inertia, iterations: it, converged: converged };
+    }
+
+    fn Predict(x: array): int {
+        if (this._d == 0) return -1;
+        let F = _ml_one(x, this._d);
+        if (F == nil) return -1;
+        let lab: [int] = Array.Create(1, Type.Int);
+        let dist: [float] = Array.Create(1, Type.Float);
+        _km_assign(F, this._C, lab, dist, 1, this._d, this._k);
+        return lab[0];
+    }
+}
+
+// ============================================================
+//  PCA
+// ============================================================
+
+// The column means of X (n×d) into mu, and the sample covariance (n - 1) into C (d×d).
+fn _pca_cov(X: [float], mu: [float], C: [float], n: int, d: int): int {
+    let i: int = 0;
+    while (i < d) { mu[i] = 0.0; i++; }
+    let s: int = 0;
+    while (s < n) { i = 0; while (i < d) { mu[i] = mu[i] + X[s * d + i]; i++; } s++; }
+    i = 0;
+    while (i < d) { mu[i] = mu[i] / n; i++; }
+    i = 0;
+    while (i < d * d) { C[i] = 0.0; i++; }
+    s = 0;
+    while (s < n) {
+        i = 0;
+        while (i < d) {
+            let a: float = X[s * d + i] - mu[i];
+            let j: int = i;
+            while (j < d) { C[i * d + j] = C[i * d + j] + a * (X[s * d + j] - mu[j]); j++; }
+            i++;
+        }
+        s++;
+    }
+    i = 0;
+    while (i < d) {
+        let j: int = i;
+        while (j < d) { C[i * d + j] = C[i * d + j] / (n - 1); C[j * d + i] = C[i * d + j]; j++; }
+        i++;
+    }
+    return 0;
+}
+
+// out (n×m) = (X - mu)·Pᵀ, P the m components (m×d).
+fn _pca_project(X: [float], mu: [float], P: [float], out: [float], n: int, d: int, m: int): int {
+    let s: int = 0;
+    while (s < n) {
+        let c: int = 0;
+        while (c < m) {
+            let a: float = 0.0;
+            let i: int = 0;
+            while (i < d) { a = a + (X[s * d + i] - mu[i]) * P[c * d + i]; i++; }
+            out[s * m + c] = a;
+            c++;
+        }
+        s++;
+    }
+    return 0;
+}
+
+class PCA {
+    let _d = 0;
+    let _m = 0;
+    let _mu: [float] = [];
+    let _P: [float] = [];
+
+    fn Fit(X: array, m: int): object {
+        let F = _ml_flat(X, 0);
+        if (F == nil || len(X) < 2) return nil;
+        let n: int = len(X);
+        let d: int = len(X[0]);
+        if (m < 1 || m > d) return nil;
+        let mu: [float] = Array.Create(d, Type.Float);
+        let C: [float] = Array.Create(d * d, Type.Float);
+        _pca_cov(F, mu, C, n, d);
+        let eig = LinAlg.EigenSym(C, d);
+        if (len(eig.values) != d) return nil;
+        let total: float = 0.0;
+        iter(i from 0 to d) { total = total + eig.values[i]; }
+        let P: [float] = Array.Create(m * d, Type.Float);
+        let variance: [float] = Array.Create(m, Type.Float);
+        let ratio: [float] = Array.Create(m, Type.Float);
+        iter(c from 0 to m) {
+            let big: int = 0;
+            iter(i from 0 to d) {
+                P[c * d + i] = eig.vectors[i * d + c];     // column c of the eigenvectors
+                if (Math.AbsF(P[c * d + i]) > Math.AbsF(P[c * d + big])) { big = i; }
+            }
+            if (P[c * d + big] < 0.0) { iter(i from 0 to d) { P[c * d + i] = 0.0 - P[c * d + i]; } }
+            variance[c] = eig.values[c];
+            ratio[c] = total > 0.0 ? eig.values[c] / total : 0.0;
+        }
+        this._d = d;
+        this._m = m;
+        this._mu = mu;
+        this._P = P;
+        return { components: _ml_rows(P, m, d), variance: variance, ratio: ratio, mean: Array.Clone(mu) };
+    }
+
+    fn Transform(x: array): array {
+        let F = _ml_one(x, this._d);
+        if (F == nil || this._d == 0) return [];
+        let out: [float] = Array.Create(this._m, Type.Float);
+        _pca_project(F, this._mu, this._P, out, 1, this._d, this._m);
+        return out;
+    }
+
+    fn TransformAll(X: array): array {
+        let F = _ml_flat(X, this._d);
+        if (F == nil || this._d == 0) return [];
+        let n: int = len(X);
+        let out: [float] = Array.Create(n * this._m, Type.Float);
+        _pca_project(F, this._mu, this._P, out, n, this._d, this._m);
+        return _ml_rows(out, n, this._m);
+    }
+}
+
+// ============================================================
+//  k-nearest neighbours
+// ============================================================
+
+// The k nearest rows of X (n×d) to x, nearest first, into idx (their squared distances into dd). k <= n.
+fn _knn_top(X: [float], x: [float], n: int, d: int, k: int, idx: [int], dd: [float]): int {
+    let have: int = 0;
+    let s: int = 0;
+    while (s < n) {
+        let e: float = 0.0;
+        let i: int = 0;
+        while (i < d) { let t: float = X[s * d + i] - x[i]; e = e + t * t; i++; }
+        if (have < k || e < dd[have - 1]) {
+            let p: int = have < k ? have : k - 1;
+            while (p > 0 && dd[p - 1] > e) { dd[p] = dd[p - 1]; idx[p] = idx[p - 1]; p--; }
+            dd[p] = e;
+            idx[p] = s;
+            if (have < k) { have++; }
+        }
+        s++;
+    }
+    return have;
+}
+
+class Knn {
+    let _k = 1;
+    let _n = 0;
+    let _d = 0;
+    let _X: [float] = [];
+    let _lab: [int] = [];
+    let _classes = 0;
+
+    fn Constructor(k: int) {
+        this._k = k < 1 ? 1 : k;
+    }
+
+    fn Fit(X: array, labels: array): bool {
+        let F = _ml_flat(X, 0);
+        if (F == nil) return false;
+        let n: int = len(X);
+        if (type(labels) != Type.Array || len(labels) != n) return false;
+        let top: int = 0;
+        iter(s from 0 to n) {
+            if (type(labels[s]) != Type.Int || labels[s] < 0) return false;
+            if (labels[s] > top) { top = labels[s]; }
+        }
+        let lab = _ml_labels(labels, n, top + 1);
+        this._X = F;
+        this._lab = lab;
+        this._n = n;
+        this._d = len(X[0]);
+        this._classes = top + 1;
+        return true;
+    }
+
+    fn Classify(x: array): int {
+        if (this._n == 0) return -1;
+        let F = _ml_one(x, this._d);
+        if (F == nil) return -1;
+        let k: int = this._k < this._n ? this._k : this._n;
+        let idx: [int] = Array.Create(k, Type.Int);
+        let dd: [float] = Array.Create(k, Type.Float);
+        _knn_top(this._X, F, this._n, this._d, k, idx, dd);
+        let votes: [int] = Array.Create(this._classes, Type.Int);
+        let best: int = this._lab[idx[0]];
+        iter(i from 0 to k) {
+            let c: int = this._lab[idx[i]];
+            votes[c] = votes[c] + 1;
+            if (votes[c] > votes[best]) { best = c; }        // ties keep the class reached first
+        }
+        return best;
+    }
+}
+
+// ============================================================
+//  Feature scaling
+// ============================================================
+
+class Scaler {
+    let _d = 0;
+    let _mu: [float] = [];
+    let _sd: [float] = [];
+
+    fn Fit(X: array): bool {
+        let F = _ml_flat(X, 0);
+        if (F == nil) return false;
+        let n: int = len(X);
+        let d: int = len(X[0]);
+        let mu: [float] = Array.Create(d, Type.Float);
+        let sd: [float] = Array.Create(d, Type.Float);
+        iter(i from 0 to d) {
+            let s: float = 0.0;
+            iter(r from 0 to n) { s = s + F[r * d + i]; }
+            mu[i] = s / n;
+            let v: float = 0.0;
+            iter(r from 0 to n) { let t: float = F[r * d + i] - mu[i]; v = v + t * t; }
+            sd[i] = v > 0.0 ? Math.Sqrt(v / n) : 1.0;
+        }
+        this._d = d;
+        this._mu = mu;
+        this._sd = sd;
+        return true;
+    }
+
+    fn Transform(x: array): array {
+        let F = _ml_one(x, this._d);
+        if (F == nil || this._d == 0) return [];
+        iter(i from 0 to this._d) { F[i] = (F[i] - this._mu[i]) / this._sd[i]; }
+        return F;
+    }
+
+    fn TransformAll(X: array): array {
+        let out = [];
+        iter(r from 0 to len(X)) { Array.Append(out, this.Transform(X[r])); }
+        return out;
+    }
+}
+
+export { Network, KMeans, PCA, Knn, Scaler };

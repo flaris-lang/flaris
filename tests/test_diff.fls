@@ -1,0 +1,437 @@
+// test_diff.fls - Test suite for Diff.fls
+//
+// The oracle is generated, not typed: tests/diff/cases.json (written by tests/make_diff_fixtures.py) holds
+// ~290 text pairs with the minimal line edit cost from an O(N*M) LCS dynamic program in Python and the
+// output of the system `diff -u`. Per case: the cost of Diff.Lines equals the DP minimum, its script turns
+// a into b, Diff.Apply(a, Diff.Unified(a, b)) == b, Diff.Apply(a, <system diff>) == b, and the system
+// diff's cost is the same minimum. (The generator also feeds Diff.Unified's output to patch(1).) On top:
+// a seeded property test of Seq against a DP in Flaris, the unified format rules, patch application
+// (offsets, git headers, malformed patches), limits, and a long seeded file.
+//
+// Run from the repo root: flarisvm tests/test_diff.fls --libs='./libs'
+
+import { Diff } from library("Diff", "1.0");
+
+global passed = 0;
+global failed = 0;
+
+fn chk(label: string, cond: bool) {
+    if (cond) { passed++; }
+    else { failed++; Console.WriteLine("[FAIL] " + label); }
+}
+
+fn chkEq(label: string, got, expected) {
+    if (got == expected) { passed++; }
+    else {
+        failed++;
+        Console.WriteLine("[FAIL] " + label + " - expected: " + str(expected) + "  got: " + str(got));
+    }
+}
+
+const DIR = "tests/diff/";
+
+// The lines of a text with their terminators (the last may have none).
+fn tlines(text: string): array {
+    let parts = String.Split(text, "\n");
+    let out = [];
+    iter (i from 0 to len(parts)) {
+        if (i < len(parts) - 1) { out.Append(parts[i] + "\n"); }
+        else if (parts[i] != "") { out.Append(parts[i]); }
+    }
+    return out;
+}
+
+// The number of "-" and "+" ops, or -1 when the script is not a valid edit script from a to b (every
+// index once, ascending, "=" only on equal elements).
+fn scriptCost(a, b, s): int {
+    if (s == nil) { return -1; }
+    var i = 0;
+    var j = 0;
+    var c = 0;
+    iter (q from 0 to len(s)) {
+        let o = s[q];
+        if (o.op == "=") {
+            if (o.a != i || o.b != j || a[i] != b[j]) { return -1; }
+            i++; j++;
+        } else if (o.op == "-") {
+            if (o.a != i || o.b != -1) { return -1; }
+            i++; c++;
+        } else if (o.op == "+") {
+            if (o.b != j || o.a != -1) { return -1; }
+            j++; c++;
+        } else { return -1; }
+    }
+    return (i == len(a) && j == len(b)) ? c : -1;
+}
+
+// Applies an edit script over lines: kept and inserted lines joined.
+fn rebuild(la, lb, s): string {
+    let out = [];
+    iter (q from 0 to len(s)) {
+        let o = s[q];
+        if (o.op == "=") { out.Append(la[o.a]); }
+        else if (o.op == "+") { out.Append(lb[o.b]); }
+    }
+    return String.Join(out, "");
+}
+
+fn lcs(a, b): int {
+    let m = len(b);
+    var prev = Array.Create(m + 1, Type.Int);
+    iter (i from 0 to len(a)) {
+        let cur = Array.Create(m + 1, Type.Int);
+        iter (j from 0 to m) {
+            if (a[i] == b[j]) { cur[j + 1] = prev[j] + 1; }
+            else { cur[j + 1] = (prev[j + 1] > cur[j]) ? prev[j + 1] : cur[j]; }
+        }
+        prev = cur;
+    }
+    return prev[m];
+}
+
+// The "-" and "+" body lines of a unified diff.
+fn patchCost(u: string): int {
+    let ls = String.Split(u, "\n");
+    var c = 0;
+    iter (i from 2 to len(ls)) {
+        let ch = String.CharAt(ls[i], 0);
+        if (ch == '-' || ch == '+') { c++; }
+    }
+    return c;
+}
+
+// ============================================================
+// Oracle fixture
+// ============================================================
+
+fn testFixture() {
+    Console.WriteLine("--- cases.json (Python DP + system diff -u) ---");
+    let fx = Json.Parse(File.ReadText(DIR + "cases.json"));
+    chk("fixture loads", fx != nil);
+    if (fx == nil) { return; }
+    var bad = 0;
+    var same = 0;
+    var differing = 0;
+    iter (i from 0 to len(fx.cases)) {
+        let c = fx.cases[i];
+        let la = tlines(c.a);
+        let lb = tlines(c.b);
+        let s = Diff.Lines(c.a, c.b);
+        let u = Diff.Unified(c.a, c.b);
+        let errs = [];
+        if (scriptCost(la, lb, s) != c.cost) { errs.Append("cost " + str(scriptCost(la, lb, s)) + " != " + str(c.cost)); }
+        else if (rebuild(la, lb, s) != c.b) { errs.Append("script does not rebuild b"); }
+        if (Diff.Apply(c.a, u) != c.b) { errs.Append("Apply(a, Unified(a, b)) != b"); }
+        if (Diff.Apply(c.a, c.diff) != c.b) { errs.Append("Apply(a, system diff) != b"); }
+        if (c.a != c.b) {
+            differing++;
+            if (patchCost(c.diff) != c.cost) { errs.Append("system diff is not minimal"); }
+            if (patchCost(u) != c.cost) { errs.Append("Unified's -/+ lines are not the minimal cost"); }
+            if (u == c.diff) { same++; }
+        } else if (u != "" || c.diff != "") { errs.Append("equal texts give a nonempty diff"); }
+        if (len(errs) == 0) { passed++; }
+        else {
+            failed++;
+            bad++;
+            if (bad <= 10) { Console.WriteLine("[FAIL] case " + str(i) + ": " + String.Join(errs, "; ")); }
+        }
+    }
+    Console.WriteLine("  " + str(len(fx.cases)) + " cases, " + str(bad) + " wrong; Diff.Unified byte-identical to "
+        + fx.diff + " in " + str(same) + " of " + str(differing) + " differing pairs (the rest: other minimal ties)");
+}
+
+// ============================================================
+// Seq / Lines / Chars
+// ============================================================
+
+fn testSeq() {
+    Console.WriteLine("--- Seq / Lines / Chars ---");
+    let s = Diff.Seq(["a", "b", "c"], ["a", "c", "d"]);
+    chkEq("Seq length", len(s), 4);
+    chk("Seq ops", s[0].op == "=" && s[1].op == "-" && s[1].a == 1 && s[1].b == -1 && s[2].op == "=" && s[2].a == 2
+        && s[2].b == 1 && s[3].op == "+" && s[3].a == -1 && s[3].b == 2);
+    chkEq("Seq empty", len(Diff.Seq([], [])), 0);
+    chkEq("Seq ints", scriptCost([1, 2, 3], [1, 3], Diff.Seq([1, 2, 3], [1, 3])), 1);
+    chkEq("1 and \"1\" differ", scriptCost([1], ["1"], Diff.Seq([1], ["1"])), 2);
+    let d = Diff.Seq(["x", "y"], ["p", "q"]);
+    chk("deletions before insertions", d[0].op == "-" && d[1].op == "-" && d[2].op == "+" && d[3].op == "+");
+
+    chk("Seq nil", Diff.Seq(nil, []) == nil);
+    chk("Seq string", Diff.Seq("abc", []) == nil);
+    chk("Seq float element", Diff.Seq([1.5], [1]) == nil);
+    chk("Seq nested element", Diff.Seq([[1]], [1]) == nil);
+    chk("Seq nil element", Diff.Seq([nil], []) == nil);
+    chk("Seq opts not an object", Diff.Seq([1], [2], 5) == nil);
+    chk("Seq maxCost negative", Diff.Seq([1], [2], { maxCost: -1 }) == nil);
+    chk("Seq maxCost float", Diff.Seq([1], [2], { maxCost: 2.0 }) == nil);
+
+    // Lines: the final newline is part of the last line
+    chkEq("Lines '' vs ''", len(Diff.Lines("", "")), 0);
+    chkEq("Lines 'x' vs 'x\\n' costs 2", scriptCost(tlines("x"), tlines("x\n"), Diff.Lines("x", "x\n")), 2);
+    chkEq("Lines '\\n' is one empty line", len(Diff.Lines("\n", "\n")), 1);
+    chkEq("Lines CRLF line differs from LF", scriptCost(tlines("a\r\nb\r\n"), tlines("a\nb\r\n"),
+        Diff.Lines("a\r\nb\r\n", "a\nb\r\n")), 2);
+    chk("Lines non-string", Diff.Lines(nil, "") == nil && Diff.Lines("", 3) == nil);
+
+    // Chars: bytes
+    let k = Diff.Chars("kitten", "sitting");
+    chkEq("Chars kitten/sitting cost", scriptCost(Buffer.ToArray(Buffer.FromString("kitten")),
+        Buffer.ToArray(Buffer.FromString("sitting")), k), 5);
+    chkEq("Chars counts bytes", len(Diff.Chars("é", "")), 2);
+    chk("Chars at the limit", Diff.Chars(String.Repeat("a", 10000), String.Repeat("a", 9999) + "b") != nil);
+    chk("Chars over the limit", Diff.Chars(String.Repeat("a", 10001), "") == nil);
+    chk("Chars non-string", Diff.Chars(["a"], "a") == nil);
+}
+
+// Seq against an LCS DP on random int and string sequences over small alphabets.
+fn testProperties() {
+    Console.WriteLine("--- property: Seq vs LCS DP ---");
+    let r = Random.New(20261211);
+    var bad = 0;
+    iter (t from 0 to 400) {
+        let k = r.NextInt(1, 6);
+        let a = [];
+        let b = [];
+        let strs = t % 2 == 0;
+        iter (i from 0 to r.NextInt(0, 40)) { let v = r.NextInt(0, k); a.Append(strs ? "s" + str(v) : v); }
+        iter (i from 0 to r.NextInt(0, 40)) { let v = r.NextInt(0, k); b.Append(strs ? "s" + str(v) : v); }
+        if (scriptCost(a, b, Diff.Seq(a, b)) != len(a) + len(b) - 2 * lcs(a, b)) {
+            bad++;
+            if (bad <= 5) { Console.WriteLine("[FAIL] " + str(a) + " vs " + str(b)); }
+        }
+    }
+    chkEq("400 random pairs: valid and minimal", bad, 0);
+    // longer, few distinct values: many equal-cost paths
+    bad = 0;
+    iter (t from 0 to 20) {
+        let a = [];
+        let b = [];
+        iter (i from 0 to r.NextInt(100, 300)) { a.Append(r.NextInt(0, 3)); }
+        iter (i from 0 to r.NextInt(100, 300)) { b.Append(r.NextInt(0, 3)); }
+        if (scriptCost(a, b, Diff.Seq(a, b)) != len(a) + len(b) - 2 * lcs(a, b)) { bad++; }
+    }
+    chkEq("20 random pairs of 100-300 over 4 values: minimal", bad, 0);
+}
+
+// ============================================================
+// Unified
+// ============================================================
+
+fn testUnified() {
+    Console.WriteLine("--- Unified ---");
+    chkEq("one line changed", Diff.Unified("a\n", "b\n"), "--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n");
+    chkEq("equal -> ''", Diff.Unified("x\ny\n", "x\ny\n"), "");
+    chkEq("both empty -> ''", Diff.Unified("", ""), "");
+    chkEq("from empty", Diff.Unified("", "x\ny\n"), "--- a\n+++ b\n@@ -0,0 +1,2 @@\n+x\n+y\n");
+    chkEq("to empty", Diff.Unified("x\ny\n", ""), "--- a\n+++ b\n@@ -1,2 +0,0 @@\n-x\n-y\n");
+    chkEq("insert after line 2: -2,0", Diff.Unified("a\nb\nc\n", "a\nb\nN\nc\n", { context: 0 }),
+        "--- a\n+++ b\n@@ -2,0 +3 @@\n+N\n");
+    chkEq("names", Diff.Unified("a\n", "b\n", { oldName: "a/f.txt", newName: "b/f.txt" }),
+        "--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-a\n+b\n");
+    chkEq("no newline, old side", Diff.Unified("a\nb", "a\nb\n"),
+        "--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+b\n");
+    chkEq("no newline, both (context)", Diff.Unified("a\nb", "A\nb", { context: 1 }),
+        "--- a\n+++ b\n@@ -1,2 +1,2 @@\n-a\n+A\n b\n\\ No newline at end of file\n");
+    let nums = [];
+    iter (i from 1 to 31) { nums.Append(str(i)); }
+    let base = String.Join(nums, "\n") + "\n";
+    let two = String.Replace(String.Replace(base, "\n5\n", "\nFIVE\n"), "\n25\n", "\nTWENTYFIVE\n");
+    chkEq("two hunks", len(String.Split(Diff.Unified(base, two), "@@ -")), 3);
+    chkEq("context 10 merges them", len(String.Split(Diff.Unified(base, two, { context: 10 }), "@@ -")), 2);
+    chkEq("context 0", Diff.Unified(base, two, { context: 0 }),
+        "--- a\n+++ b\n@@ -5 +5 @@\n-5\n+FIVE\n@@ -25 +25 @@\n-25\n+TWENTYFIVE\n");
+    chk("context 0 applies", Diff.Apply(base, Diff.Unified(base, two, { context: 0 })) == two);
+    chk("context 1000000 ok", Diff.Unified(base, two, { context: 1000000 }) != nil);
+
+    chk("context negative", Diff.Unified("a", "b", { context: -1 }) == nil);
+    chk("context too large", Diff.Unified("a", "b", { context: 1000001 }) == nil);
+    chk("context string", Diff.Unified("a", "b", { context: "3" }) == nil);
+    chk("name with newline", Diff.Unified("a", "b", { oldName: "x\ny" }) == nil);
+    chk("name not a string", Diff.Unified("a", "b", { newName: 7 }) == nil);
+    chk("opts array", Diff.Unified("a", "b", [1]) == nil);
+    chk("Unified non-string", Diff.Unified(nil, "b") == nil);
+}
+
+// ============================================================
+// Apply
+// ============================================================
+
+fn testApply() {
+    Console.WriteLine("--- Apply ---");
+    let nums = [];
+    iter (i from 1 to 41) { nums.Append("line " + str(i)); }
+    let a = String.Join(nums, "\n") + "\n";
+    let b = String.Replace(String.Replace(a, "line 10\n", "ten\n"), "line 30\n", "thirty\n");
+    let p = Diff.Unified(a, b);
+    chkEq("round trip", Diff.Apply(a, p), b);
+    chkEq("empty patch -> text", Diff.Apply(a, ""), a);
+    // the text moved: hunks found by offset search (5 lines added at the top, 2 removed in the middle)
+    let shifted = "new 1\nnew 2\nnew 3\nnew 4\nnew 5\n" + String.Replace(a, "line 20\nline 21\n", "");
+    let want = "new 1\nnew 2\nnew 3\nnew 4\nnew 5\n" + String.Replace(b, "line 20\nline 21\n", "");
+    chkEq("offset search", Diff.Apply(shifted, p), want);
+    chkEq("offset search, earlier", Diff.Apply(String.Replace(a, "line 2\nline 3\nline 4\n", ""), p),
+        String.Replace(b, "line 2\nline 3\nline 4\n", ""));
+    chk("context changed -> nil", Diff.Apply(String.Replace(a, "line 9\n", "nine\n"), p) == nil);
+
+    // git diff headers
+    let git = "diff --git a/f.txt b/f.txt\nindex 3b18e51..1f1e9c4 100644\n--- a/f.txt\n+++ b/f.txt\n"
+        + "@@ -1,3 +1,3 @@ fn header()\n x\n-y\n+Y\n z\n";
+    chkEq("git diff", Diff.Apply("x\ny\nz\n", git), "x\nY\nz\n");
+    let created = "diff --git a/n b/n\nnew file mode 100644\nindex 0000000..e69de29\n--- /dev/null\n+++ b/n\n"
+        + "@@ -0,0 +1,2 @@\n+one\n+two\n";
+    chkEq("git new file", Diff.Apply("", created), "one\ntwo\n");
+    chkEq("git deleted file", Diff.Apply("one\ntwo\n", "--- a/n\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-two\n"), "");
+    chkEq("mail before the diff ignored", Diff.Apply("x\n", "From: someone\nSubject: fix\n\n---\n f | 2 +-\n\n"
+        + "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-x\n+y\n"), "y\n");
+    chkEq("blank line as empty context", Diff.Apply("a\n\nb\n", "--- a\n+++ b\n@@ -1,3 +1,3 @@\n a\n\n-b\n+c\n"), "a\n\nc\n");
+    chkEq("adds the final newline", Diff.Apply("a\nb", "--- a\n+++ b\n@@ -2 +2 @@\n-b\n\\ No newline at end of file\n+b\n"), "a\nb\n");
+    chkEq("removes the final newline", Diff.Apply("a\nb\n", "--- a\n+++ b\n@@ -2 +2 @@\n-b\n+b\n\\ No newline at end of file\n"), "a\nb");
+    chkEq("patch without final newline", Diff.Apply("x\n", "--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y"), "y\n");
+    chkEq("insertion at the end", Diff.Apply("a\n", "--- a\n+++ b\n@@ -1,0 +2 @@\n+b\n"), "a\nb\n");
+
+    // malformed or not applicable -> nil
+    let h = "--- a\n+++ b\n";
+    chk("no header", Diff.Apply("x\n", "@@ -1 +1 @@\n-x\n+y\n") == nil);
+    chk("header without hunks", Diff.Apply("x\n", h) == nil);
+    chk("garbage", Diff.Apply("x\n", "hello\n") == nil);
+    chk("bad header numbers", Diff.Apply("x\n", h + "@@ -a +1 @@\n-x\n+y\n") == nil);
+    chk("bad header: sign", Diff.Apply("x\n", h + "@@ -1,-1 +1 @@\n-x\n+y\n") == nil);
+    chk("bad header: line 0 with lines", Diff.Apply("x\n", h + "@@ -0 +1 @@\n-x\n+y\n") == nil);
+    chk("bad header: 10 digits", Diff.Apply("x\n", h + "@@ -1000000000 +1 @@\n-x\n+y\n") == nil);
+    chk("bad header: no closing @@", Diff.Apply("x\n", h + "@@ -1 +1\n-x\n+y\n") == nil);
+    chk("truncated hunk", Diff.Apply("x\ny\n", h + "@@ -1,2 +1,2 @@\n-x\n+y\n") == nil);
+    chk("body longer than counts", Diff.Apply("x\n", h + "@@ -1 +1 @@\n-x\n+y\n+z\n") == nil);
+    chk("too many deletions", Diff.Apply("x\ny\n", h + "@@ -1 +1,2 @@\n-x\n-y\n+z\n") == nil);
+    chk("junk line in body", Diff.Apply("x\n", h + "@@ -1 +1 @@\n*x\n+y\n") == nil);
+    chk("hunk out of range", Diff.Apply("x\n", h + "@@ -5 +5 @@\n-q\n+y\n") == nil);
+    chk("insertion out of range", Diff.Apply("x\n", h + "@@ -5,0 +6 @@\n+y\n") == nil);
+    chk("overlapping hunks", Diff.Apply("a\nb\nc\nd\n", h + "@@ -1,2 +1,2 @@\n a\n-b\n+B\n@@ -2,2 +2,2 @@\n b\n-c\n+C\n") == nil);
+    chk("hunks out of order", Diff.Apply("a\nb\nc\nd\n", h + "@@ -3 +3 @@\n-c\n+C\n@@ -1 +1 @@\n-a\n+A\n") == nil);
+    chk("marker with no line", Diff.Apply("x\n", h + "@@ -1 +1 @@\n\\ No newline at end of file\n-x\n+y\n") == nil);
+    chk("no-newline line not last", Diff.Apply("x\ny\n", h + "@@ -1 +1 @@\n-x\n+X\n\\ No newline at end of file\n") == nil);
+    chk("no-newline mismatch", Diff.Apply("x\n", h + "@@ -1 +1 @@\n-x\n\\ No newline at end of file\n+y\n") == nil);
+    chk("second file", Diff.Apply("x\n", h + "@@ -1 +1 @@\n-x\n+y\ndiff --git a/g b/g\n--- a/g\n+++ b/g\n") == nil);
+    chk("Apply non-string", Diff.Apply(nil, h) == nil && Diff.Apply("x", 5) == nil);
+}
+
+// ============================================================
+// Limits and a long file
+// ============================================================
+
+fn testLimits() {
+    Console.WriteLine("--- limits ---");
+    chkEq("maxCost equal to the cost", len(Diff.Seq([1, 2, 3], [4, 5, 6], { maxCost: 6 })), 6);
+    chk("maxCost below the cost", Diff.Seq([1, 2, 3], [4, 5, 6], { maxCost: 5 }) == nil);
+    chk("maxCost 0, equal", Diff.Seq([1, 2], [1, 2], { maxCost: 0 }) != nil);
+    chk("maxCost 0, one change", Diff.Lines("a\n", "b\n", { maxCost: 1 }) == nil);
+    chk("Unified maxCost", Diff.Unified("a\nb\n", "c\n", { maxCost: 2 }) == nil);
+
+    // hostile: two swapped blocks of 20000 lines (cost 40000), refused early by maxCost
+    let x = String.Repeat("x\n", 20000) + String.Repeat("y\n", 20000);
+    let y = String.Repeat("y\n", 20000) + String.Repeat("x\n", 20000);
+    var t0 = Time.Ticks();
+    chk("swapped blocks over maxCost -> nil", Diff.Lines(x, y, { maxCost: 2000 }) == nil);
+    let ms = Time.TicksToMs(Time.Ticks() - t0);
+    chk("... quickly (" + str(int(ms)) + " ms)", ms < 5000.0);
+
+    let big = Array.Create(1000001, Type.Int);
+    chk("1000001 elements -> nil", Diff.Seq(big, []) == nil);
+    chk("1000001 lines -> nil", Diff.Lines(String.Repeat("\n", 1000001), "") == nil);
+    chk("Apply text of 1000001 lines -> nil", Diff.Apply(String.Repeat("\n", 1000001), "--- a\n+++ b\n@@ -1 +1 @@\n-\n+x\n") == nil);
+
+    // 1,000,000 elements per side, 200 scattered edits: within limits, bounded time
+    let r = Random.New(99);
+    let a = Array.Create(1000000, Type.Int);
+    iter (i from 0 to 1000000) { a[i] = i % 5000; }
+    let b = Array.Clone(a);
+    iter (e from 0 to 200) { b[r.NextInt(0, 999999)] = 100000 + e; }
+    t0 = Time.Ticks();
+    let s = Diff.Seq(a, b);
+    let ms2 = Time.TicksToMs(Time.Ticks() - t0);
+    let c = scriptCost(a, b, s);
+    chk("1M elements: valid, cost <= 400 (" + str(c) + ")", c >= 0 && c <= 400);
+    chk("... in bounded time (" + str(int(ms2)) + " ms)", ms2 < 30000.0);
+}
+
+// A seeded 20000-line file and an edited copy: script valid, round trips through Unified/Apply.
+fn testLongFile() {
+    Console.WriteLine("--- long file ---");
+    let r = Random.New(4242);
+    let la = [];
+    iter (i from 0 to 20000) { la.Append("    value_" + str(r.NextInt(0, 3000)) + " = " + str(i % 17) + ";"); }
+    let lb = Array.Clone(la);
+    iter (e from 0 to 400) {
+        let p = r.NextInt(0, len(lb) - 1);
+        let k = r.NextInt(0, 3);
+        if (k == 0) { lb.RemoveAt(p); }
+        else if (k == 1) { lb.InsertAt(p, "    // inserted " + str(e)); }
+        else if (k == 2) { lb[p] = "    changed_" + str(e) + ";"; }
+        else { lb.InsertAt(p, lb[r.NextInt(0, len(lb) - 1)]); }        // a repeated line
+    }
+    let a = String.Join(la, "\n") + "\n";
+    let b = String.Join(lb, "\n");                                      // and no final newline
+    let t0 = Time.Ticks();
+    let s = Diff.Lines(a, b);
+    let u = Diff.Unified(a, b);
+    let back = Diff.Apply(a, u);
+    let ms = Time.TicksToMs(Time.Ticks() - t0);
+    let c = scriptCost(tlines(a), tlines(b), s);
+    chk("20000 lines: valid script, cost <= 801 (" + str(c) + ")", c >= 0 && c <= 801);
+    chkEq("cost equals the hunk lines", patchCost(u), c);
+    chk("Apply(a, Unified(a, b)) == b", back == b);
+    chk("... in bounded time (" + str(int(ms)) + " ms)", ms < 20000.0);
+}
+
+// ============================================================
+
+global _sink = 0;
+
+fn bench(name: string, f: fn, n: int) {
+    f(); f(); f();
+    let t0: int = Time.Ticks();
+    iter (i from 0 to n) { f(); }
+    let dt: int = Time.Ticks() - t0;
+    Console.WriteLine(
+        String.PadRight(name, 48),
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToMs(dt)]), 9), " ms  ",
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToUs(dt) / float(n)]), 11), " µs/call"
+    );
+}
+
+fn benchmarks() {
+    Console.WriteLine("");
+    Console.WriteLine("--- Benchmarks ---");
+    let r = Random.New(5);
+    let la = [];
+    iter (i from 0 to 2000) { la.Append("line " + str(r.NextInt(0, 500))); }
+    let lb = Array.Clone(la);
+    iter (e from 0 to 100) { lb[r.NextInt(0, 1999)] = "edit " + str(e); }
+    let a = String.Join(la, "\n") + "\n";
+    let b = String.Join(lb, "\n") + "\n";
+    let u = Diff.Unified(a, b);
+    bench("Diff.Lines 2000 lines, 100 edits", fn() { _sink = _sink + len(Diff.Lines(a, b)); }, 20);
+    bench("Diff.Unified 2000 lines, 100 edits", fn() { _sink = _sink + len(Diff.Unified(a, b)); }, 20);
+    bench("Diff.Apply 2000 lines, 100 edits", fn() { _sink = _sink + len(Diff.Apply(a, u)); }, 20);
+    bench("Diff.Chars 60 bytes", fn() { _sink = _sink + len(Diff.Chars("The quick brown fox jumps over the lazy dog, again and again",
+        "The quick brown cat jumped over a lazy dog again, and again")); }, 2000);
+}
+
+fn Main() {
+    testFixture();
+    testSeq();
+    testProperties();
+    testUnified();
+    testApply();
+    testLimits();
+    testLongFile();
+
+    benchmarks();
+    Console.WriteLine("");
+    Console.WriteLine("Tests run: " + str(passed + failed) + "  failed: " + str(failed));
+    if (failed == 0) {
+        Console.Ok("All Diff tests passed!");
+    } else {
+        Console.WriteLine("Some tests FAILED.");
+    }
+    return failed;
+}

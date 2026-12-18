@@ -1,8 +1,5 @@
 # Flaris FFI - Foreign Function Interface
 
-Version: 1.0.0.9
-Spec Revision: 2026-07-25
-
 > **About this document**  
 > This is the complete reference for writing, compiling, and calling native C plugins from Flaris.  
 > Prerequisites: basic C, ability to compile shared libraries.
@@ -292,7 +289,7 @@ of scope, so a plugin that hands out handles must expose a close entry point,
 and script must call it. A handle used after close is a use-after-free the VM
 cannot detect - keep the tag check, but note it cannot catch this case.
 
-**Strings** are passed zero-copy: `string.data` points at the live Flaris string (marked with the `FFI_FLAG_BORROWED` flag bit). It is valid for the duration of the call only - `memcpy` the bytes if you need them after your function returns, and never `free()` or write through the pointer. An **object** argument carries the same flag: its keys are borrowed in the same way. The container structure of **arrays and objects** (element and pair nodes) is still built per call and freed by the VM after the function returns, so large nested structures have proportional marshalling cost.
+**Strings** are passed zero-copy: `string.data` points at the live Flaris string (marked with the `FFI_FLAG_BORROWED` flag bit). It is valid for the duration of the call only - `memcpy` the bytes if you need them after your function returns, and never `free()` it. The field is `const char *`, so a write through it does not compile. An **object** argument carries the same flag: its keys are borrowed in the same way, and `key` is `const char *` too. The container structure of **arrays and objects** (element and pair nodes) is still built per call and freed by the VM after the function returns, so large nested structures have proportional marshalling cost.
 
 **Blocks** also alias VM memory directly (`block.memory`) - zero-copy and writable by convention, but the plugin must **never free or reallocate** that pointer. Total byte size is `block.block_size * block.block_count`. Blocks are by far the cheapest way to move bulk data across the boundary; prefer them over big arrays in hot paths.
 
@@ -326,8 +323,8 @@ struct FfiObject {
         int64_t  ival;    // FFIVAL_INT, FFIVAL_BOOL, FFIVAL_CHAR
 
         struct {
-            char    *data;
-            uint32_t length;
+            const char *data;
+            uint32_t    length;
         } string;          // FFIVAL_STRING
 
         struct {
@@ -360,7 +357,7 @@ struct FfiObject {
 
 ```c
 struct FfiKV {
-    char     *key;    // null-terminated, malloc'd string key
+    const char *key;  // null-terminated, malloc'd string key
     FfiObject value;  // embedded by value, not a pointer
 };
 ```

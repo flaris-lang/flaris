@@ -1,0 +1,443 @@
+// test_hexfile.fls - Test suite for HexFile.fls
+//
+// Every expected value comes from tests/make_hexfile_fixtures.py: llvm-objcopy encoded the seeded images
+// in tests/hexfile/ (Intel HEX and S-record), cases.json holds each file's segments as [address, length,
+// SHA-256], its start and its S0 header (hex), and lists one corrupt file per nil rule. The writers are
+// checked byte for byte against objcopy's files (modulo its CRLF and the documented differences), then
+// round-tripped on seeded random images; truncation, character flips, the segment limit and bad
+// argument types are built here.
+//
+// Run: flarisvm --libs=./libs tests/test_hexfile.fls
+
+import { HexFile } from library("HexFile", "1.0");
+
+const DIR = "tests/hexfile/";
+const TOP = 4294967296;
+
+global passed = 0;
+global failed = 0;
+global _rng = 20261211;
+global _pool: block = nil;     // 256 KiB of seeded bytes; random data is sliced from it
+
+fn chk(label: string, cond: bool) {
+    if (cond) { passed++; }
+    else { failed++; Console.WriteLine("[FAIL] " + label); }
+}
+
+fn chkEq(label: string, got, expected) {
+    if (got == expected) { passed++; }
+    else {
+        failed++;
+        Console.WriteLine("[FAIL] " + label + " - expected: " + str(expected) + "  got: " + str(got));
+    }
+}
+
+// Seeded 31-bit LCG: 0 <= rnd(n) < n.
+fn rnd(n: int): int {
+    _rng = ((_rng * 1103515245) + 12345) & 0x7fffffff;
+    return (_rng >> 8) % n;
+}
+
+fn bytes(n: int): block {
+    if (_pool == nil) {
+        _pool = Buffer.Create(262144, 1);
+        iter (i from 0 to 262144) { _pool[i] = rnd(256); }
+    }
+    let out = Buffer.Create(n, 1);
+    var p = 0;
+    while (p < n) {
+        let k = Math.Min(n - p, 262144 - 4096);
+        Buffer.Copy(_pool, rnd(4096), out, p, k);
+        p += k;
+    }
+    return out;
+}
+
+fn hexOf(s: string): string {
+    let hx = "0123456789abcdef";
+    var out = "";
+    iter (i from 0 to len(s)) {
+        let b = (u8)s[i];
+        out = out + hx[b >> 4] + hx[b & 15];
+    }
+    return out;
+}
+
+fn lf(s: string): string { return String.Replace(s, "\r\n", "\n"); }
+
+// Same segments, start and header?
+fn sameImage(a, b): bool {
+    if (a == nil || b == nil || len(a.segments) != len(b.segments)) { return false; }
+    iter (k from 0 to len(a.segments)) {
+        let x = a.segments[k];
+        let y = b.segments[k];
+        if (x.address != y.address || !Buffer.Equals(x.data, y.data)) { return false; }
+    }
+    return a.start == b.start && a.header == b.header;
+}
+
+fn segsText(img): string {
+    var s = "";
+    foreach (g in img.segments) { s += "[" + str(g.address) + "+" + str(len(g.data)) + "]"; }
+    return s;
+}
+
+// ============================================================
+// Fixtures
+// ============================================================
+
+fn testFixtures(cases) {
+    Console.WriteLine("--- fixtures parse to the recorded segments ---");
+    foreach (c in cases.cases) {
+        let img = HexFile.Parse(File.ReadText(DIR + c.file));
+        if (img == nil) { chk(c.file + " parses", false); continue; }
+        var ok = len(img.segments) == len(c.segments);
+        if (ok) {
+            iter (k from 0 to len(c.segments)) {
+                let e = c.segments[k];
+                let g = img.segments[k];
+                if (g.address != e[0] || len(g.data) != e[1] || Hash.Sha256(g.data) != e[2]) { ok = false; }
+            }
+        }
+        chk(c.file + " segments " + segsText(img), ok);
+        chkEq(c.file + " start", img.start, c.start);
+        var h = nil;
+        if (img.header != nil) { h = hexOf(img.header); }
+        chkEq(c.file + " header", h, c.header);
+    }
+
+    Console.WriteLine("--- corrupt files -> nil ---");
+    foreach (f in cases.bad) {
+        chk(f + " -> nil", HexFile.Parse(File.ReadText(DIR + f)) == nil);
+    }
+}
+
+// The writers reproduce objcopy's files: Intel HEX exactly (after its CRLF) unless objcopy used 02
+// records (data or start below 1 MiB), S-record exactly but for our S5 count record.
+fn testWritersMatchObjcopy(cases) {
+    Console.WriteLine("--- writers match llvm-objcopy ---");
+    foreach (c in cases.cases) {
+        let name = c.file;
+        if (String.StartsWith(name, "e_")) { continue; }
+        let text = File.ReadText(DIR + name);
+        let img = HexFile.Parse(text);
+        if (String.EndsWith(name, ".hex")) {
+            if (String.Contains(text, ":02000002")) {
+                let back = HexFile.Parse(HexFile.ToIntelHex(img));
+                chk(name + " (objcopy used 02) round-trips", sameImage(back, img));
+            } else {
+                chkEq(name + " ToIntelHex == objcopy", HexFile.ToIntelHex(img), lf(text));
+            }
+        } else {
+            var ours = "";
+            foreach (ln in String.Split(HexFile.ToSrec(img), "\n")) {
+                if (len(ln) > 0 && !String.StartsWith(ln, "S5") && !String.StartsWith(ln, "S6")) { ours += ln + "\n"; }
+            }
+            chkEq(name + " ToSrec == objcopy (minus S5)", ours, lf(text));
+        }
+    }
+}
+
+// ============================================================
+// Writers: fixed choices
+// ============================================================
+
+fn testWriterChoices() {
+    Console.WriteLine("--- writer choices ---");
+    let d = bytes(40);
+    let low = HexFile.FromBlock(d, 0xFFF0);
+    let hx = HexFile.ToIntelHex(low);
+    chk("no 04 below 64 KiB", !String.Contains(HexFile.ToIntelHex(HexFile.FromBlock(d, 0x100)), ":02000004"));
+    chk("04 0001 when crossing 64 KiB", String.Contains(hx, ":020000040001F9\n"));
+    let lines = String.Split(hx, "\n");
+    chk("record split at 64 KiB", String.StartsWith(lines[0], ":10FFF000") && String.StartsWith(lines[2], ":10000000"));
+    chkEq("ends with 01", String.Right(hx, 12), ":00000001FF\n");
+    chk("S1 when the last byte is 0xFFFF", String.StartsWith(HexFile.ToSrec(HexFile.FromBlock(d, 0xFFFF - 39)), "S113"));
+    chk("S2 one byte higher", String.StartsWith(HexFile.ToSrec(HexFile.FromBlock(d, 0xFFFF - 38)), "S214"));
+    chk("S3 above 16 MiB", String.StartsWith(HexFile.ToSrec(HexFile.FromBlock(d, 0xFFFFFF - 38)), "S315"));
+    let st = HexFile.FromBlock(d, 0);
+    st.start = 0x08000000;
+    let s3 = HexFile.ToSrec(st);
+    chk("start picks S3/S7 too", String.StartsWith(s3, "S315") && String.Contains(s3, "S70508000000F2\n"));
+    chk("S5 count 3", String.Contains(s3, "S5030003F9\n"));
+    st.start = 0x1234;
+    chk("start <= 0xFFFFF -> 03", String.Contains(HexFile.ToIntelHex(st), ":0400000300001234B3\n"));
+    st.start = 0;
+    chk("start 0 -> 03 0000:0000", String.Contains(HexFile.ToIntelHex(st), ":0400000300000000F9\n"));
+    chkEq("start 0 round-trips", (HexFile.Parse(HexFile.ToIntelHex(st)) ?? {}).start, 0);
+    st.start = 0x100000;
+    chk("start > 0xFFFFF -> 05", String.Contains(HexFile.ToIntelHex(st), ":0400000500100000E7\n"));
+    chkEq("05 start round-trips", (HexFile.Parse(HexFile.ToIntelHex(st)) ?? {}).start, 0x100000);
+
+    let empty = { segments: [], start: nil, header: nil };
+    chkEq("empty ihex", HexFile.ToIntelHex(empty), ":00000001FF\n");
+    chkEq("empty srec", HexFile.ToSrec(empty), "S5030000FC\nS9030000FC\n");
+    chk("empty round-trip", sameImage(HexFile.Parse(":00000001FF\n"), empty));
+
+    let hd = HexFile.FromBlock(d, 0);
+    hd.header = String.Repeat("h", 252);
+    chk("252-byte header written", String.StartsWith(HexFile.ToSrec(hd), "S0FF0000"));
+    hd.header = String.Repeat("h", 253);
+    chk("253-byte header -> nil", HexFile.ToSrec(hd) == nil);
+    hd.header = "a" + Buffer.ToString(Buffer.Create(1, 1)) + "b";
+    let hb = HexFile.Parse(HexFile.ToSrec(hd));
+    chk("header with NUL round-trips", hb != nil && hexOf(hb.header) == "610062");
+
+    // 65,536 data records -> S6 with a 24-bit count
+    let big = HexFile.FromBlock(bytes(65536 * 16), 0);
+    let s6 = HexFile.ToSrec(big);
+    chk("S6 above 65,535 records", String.Contains(s6, "\nS604010000FA\n"));
+    chk("S6 file parses back", sameImage(HexFile.Parse(s6), { segments: big.segments, start: 0, header: nil }));
+}
+
+// ============================================================
+// Round trips on seeded random images
+// ============================================================
+
+fn randomImage() {
+    let anchors = [0, 0x10000, 0x1000000, TOP - 1];
+    let segs = [];
+    var end = 0;
+    let n = 1 + rnd(3);
+    iter (k from 0 to n) {
+        var a = anchors[rnd(4)] - rnd(80000) + rnd(1000);
+        if (a < end + 1) { a = end + 1 + rnd(100); }
+        if (k == 0 && rnd(4) == 0) { a = 0; }
+        var size = rnd(70001);
+        if (a + size > TOP) { size = TOP - a; }
+        if (size <= 0 || a >= TOP) { continue; }
+        segs.Append({ address: a, data: bytes(size) });
+        end = a + size;
+    }
+    var start = nil;
+    if (rnd(2) == 0) { start = rnd(65536) * 65536 + rnd(65536); }
+    return { segments: segs, start: start, header: nil };
+}
+
+fn testRoundTrips() {
+    Console.WriteLine("--- random round trips ---");
+    var ihexOk = 0;
+    var srecOk = 0;
+    let n = 24;
+    iter (t from 0 to n) {
+        let img = randomImage();
+        if (sameImage(HexFile.Parse(HexFile.ToIntelHex(img)), img)) { ihexOk++; }
+        else { Console.WriteLine("  ihex mismatch: " + segsText(img) + " start " + str(img.start)); }
+        let s = HexFile.Parse(HexFile.ToSrec(img));
+        let want = { segments: img.segments, start: img.start ?? 0, header: nil };
+        if (sameImage(s, want)) { srecOk++; }
+        else { Console.WriteLine("  srec mismatch: " + segsText(img) + " start " + str(img.start)); }
+    }
+    chkEq("ToIntelHex -> Parse", ihexOk, n);
+    chkEq("ToSrec -> Parse", srecOk, n);
+
+    // the very top: last byte at 0xFFFFFFFF in both formats; one more byte is invalid
+    let topImg = HexFile.FromBlock(bytes(300), TOP - 300);
+    chk("top ihex", sameImage(HexFile.Parse(HexFile.ToIntelHex(topImg)), topImg));
+    chkEq("FromBlock past 2^32 - 1", HexFile.FromBlock(bytes(300), TOP - 299), nil);
+}
+
+// ============================================================
+// Reading rules built in-script
+// ============================================================
+
+fn testReading() {
+    Console.WriteLine("--- reading rules ---");
+    let three = File.ReadText(DIR + "three.hex");
+    let threeS = File.ReadText(DIR + "three.srec");
+    let ref = HexFile.Parse(three);
+    let refS = HexFile.Parse(threeS);
+
+    // truncation at every line: nil until the end record is in
+    foreach (pair in [[three, "ihex"], [threeS, "srec"]]) {
+        let ls = String.Split(pair[0], "\n");
+        var nils = 0;
+        var cuts = 0;
+        var text = "";
+        iter (k from 0 to len(ls) - 1) {      // the last element is "" after the final LF
+            text += ls[k] + "\n";
+            cuts++;
+            if (HexFile.Parse(text) == nil) { nils++; }
+        }
+        chkEq(pair[1] + " truncated at every line before the end -> nil", nils, cuts - 1);
+        chk(pair[1] + " complete parses", HexFile.Parse(text) != nil);
+    }
+    // truncation at every character of a small file
+    let small = File.ReadText(DIR + "two.srec");
+    let endAt = String.LastIndexOf(small, "\r\n");
+    var bad = 0;
+    iter (p from 0 to endAt) {
+        if (HexFile.Parse(String.Substr(small, 0, p)) != nil) { bad++; }
+    }
+    chkEq("two.srec cut at every character -> nil", bad, 0);
+    chk("two.srec cut at the final CRLF parses", HexFile.Parse(String.Substr(small, 0, endAt)) != nil);
+
+    // seeded character flips: nil or an image, never a raise
+    let alphabet = ":S0123456789ABCDEFabcdefG \r\n";
+    var nil1 = 0;
+    var img1 = 0;
+    iter (t from 0 to 400) {
+        let src = (t % 2 == 0) ? three : threeS;
+        let s = Object.Clone(src);
+        s[rnd(len(s))] = alphabet[rnd(len(alphabet))];
+        let r = HexFile.Parse(s);
+        if (r == nil) { nil1++; } else { img1++; }
+    }
+    chkEq("400 flips -> nil or image", nil1 + img1, 400);
+    chk("most flips -> nil", nil1 > 300);
+
+    chk("lower-case S1 type char -> nil", HexFile.Parse("s1" + String.Substr(threeS, 2, len(threeS) - 2)) == nil);
+    chk("CR-only line ends", sameImage(HexFile.Parse(String.Replace(three, "\r\n", "\r")), ref));
+    chk("no final line end", sameImage(HexFile.Parse(String.TrimRight(three)), ref));
+    chk("S-record blank lines", sameImage(HexFile.Parse("\n\n" + String.Replace(threeS, "\r\n", "\n\n")), refS));
+    chk("empty text -> nil", HexFile.Parse("") == nil);
+    let e1 = HexFile.Parse(":00000001FF");
+    chk("only EOF -> empty image", e1 != nil && len(e1.segments) == 0 && e1.start == nil);
+    let e2 = HexFile.Parse("S9030000FC");
+    chk("only S9 -> empty image, start 0", e2 != nil && len(e2.segments) == 0 && e2.start == 0);
+}
+
+// 65,536 segments parse; the 65,537th scattered record makes the file invalid.
+fn testSegmentLimit() {
+    Console.WriteLine("--- segment limit ---");
+    let segs = [];
+    let one = bytes(65536);
+    iter (k from 0 to 65536) { segs.Append({ address: 2 * k, data: Buffer.Slice(one, k, 1) }); }
+    let img = { segments: segs, start: nil, header: nil };
+    let text = HexFile.ToIntelHex(img);
+    chk("65,536 segments written", text != nil);
+    let back = HexFile.Parse(text);
+    chk("65,536 segments parse", back != nil && len(back.segments) == 65536 && back.segments[65535].address == 131070);
+    let extra = HexFile.ToIntelHex(HexFile.FromBlock("x", 0x00F00000));
+    let more = String.Left(text, len(text) - 12) + String.Left(extra, len(extra) - 12) + ":00000001FF\n";
+    chk("65,537 segments -> nil", HexFile.Parse(more) == nil);
+    segs.Append({ address: 0x00F00000, data: Buffer.FromString("x") });
+    chk("writer refuses 65,537 segments", HexFile.ToIntelHex(img) == nil && HexFile.ToSrec(img) == nil);
+    // 800 MiB of data (one shared 1 MiB block): text past the 256 MiB cap -> nil, not a 2 GiB buffer that raises
+    let blk = Buffer.Create(1048576, 1);
+    let huge = [];
+    iter (k from 0 to 800) { huge.Append({ address: k * 2097152, data: blk }); }
+    let hugeImg = { segments: huge, start: nil, header: nil };
+    chk("writers refuse text past the cap", HexFile.ToIntelHex(hugeImg) == nil && HexFile.ToSrec(hugeImg) == nil);
+}
+
+// ============================================================
+// FromBlock, Flatten, bad arguments
+// ============================================================
+
+fn testFlatten() {
+    Console.WriteLine("--- FromBlock / Flatten ---");
+    let img = HexFile.Parse(File.ReadText(DIR + "two.hex"));
+    let f = HexFile.Flatten(img, 0xFF);
+    chkEq("span", len(f), 0x200 + 33);
+    chk("first segment", Buffer.Equals(Buffer.Slice(f, 0, 40), img.segments[0].data));
+    chk("second segment", Buffer.Equals(Buffer.Slice(f, 0x200, 33), img.segments[1].data));
+    var gap = true;
+    iter (i from 40 to 0x200) { if (f[i] != 0xFF) { gap = false; } }
+    chk("gap filled with 0xFF", gap);
+    chkEq("fill 0", HexFile.Flatten(img, 0)[100], 0);
+    chkEq("empty image -> empty block", len(HexFile.Flatten({ segments: [] }, 0)), 0);
+    let far = { segments: [{ address: 0, data: Buffer.FromString("a") }, { address: 0x10000000, data: Buffer.FromString("b") }] };
+    chkEq("span 256 MiB + 1 -> nil", HexFile.Flatten(far, 0), nil);
+
+    let fb = HexFile.FromBlock("hello", 0x08000000);
+    chk("FromBlock string", fb != nil && fb.segments[0].address == 0x08000000 && Buffer.ToString(fb.segments[0].data) == "hello");
+    chkEq("FromBlock empty -> no segments", len(HexFile.FromBlock("", 5).segments), 0);
+    chk("FromBlock at 2^32 - 2", HexFile.FromBlock("ab", TOP - 2) != nil);
+    let rt = HexFile.Parse(HexFile.ToSrec(HexFile.FromBlock(f, 0x2000)));
+    chk("Flatten -> FromBlock -> ToSrec -> Parse", rt != nil && Buffer.Equals(rt.segments[0].data, f));
+}
+
+fn testBadArgs() {
+    Console.WriteLine("--- bad arguments -> nil ---");
+    let d = Buffer.FromString("abc");
+    let wide = Buffer.Create(4, 2);
+    chk("Parse(nil)", HexFile.Parse(nil) == nil);
+    chk("Parse(42)", HexFile.Parse(42) == nil);
+    chk("Parse(block)", HexFile.Parse(Buffer.FromString(":00000001FF")) == nil);
+    chk("Parse(array)", HexFile.Parse([":00000001FF"]) == nil);
+    let imgs = [
+        nil, 5, "x", [], {}, { segments: 5 }, { segments: [5] },
+        { segments: [{ address: "0", data: d }] },
+        { segments: [{ address: 0, data: "abc" }] },
+        { segments: [{ address: 0, data: wide }] },
+        { segments: [{ address: 0, data: Buffer.Create(0, 1) }] },
+        { segments: [{ address: -1, data: d }] },
+        { segments: [{ address: TOP - 2, data: d }] },
+        { segments: [{ address: 9223372036854775807, data: d }] },
+        { segments: [{ address: 10, data: d }, { address: 0, data: d }] },
+        { segments: [{ address: 0, data: d }, { address: 2, data: d }] },
+        { segments: [{ address: 0, data: d }], start: -1 },
+        { segments: [{ address: 0, data: d }], start: TOP },
+        { segments: [{ address: 0, data: d }], start: "0" },
+        { segments: [{ address: 0, data: d }], start: 1.5 }
+    ];
+    var nils = 0;
+    foreach (im in imgs) {
+        if (HexFile.ToIntelHex(im) == nil && HexFile.ToSrec(im) == nil && HexFile.Flatten(im, 0) == nil) { nils++; }
+    }
+    chkEq("invalid images -> nil from all three", nils, len(imgs));
+    chk("adjacent segments are valid", HexFile.ToIntelHex({ segments: [{ address: 0, data: d }, { address: 3, data: d }] }) != nil);
+    chk("ToSrec header 5", HexFile.ToSrec({ segments: [], header: 5 }) == nil);
+    let ok = HexFile.FromBlock(d, 0);
+    chk("Flatten fill -1", HexFile.Flatten(ok, -1) == nil);
+    chk("Flatten fill 256", HexFile.Flatten(ok, 256) == nil);
+    chk("Flatten fill 1.0", HexFile.Flatten(ok, 1.0) == nil);
+    chk("Flatten fill nil", HexFile.Flatten(ok, nil) == nil);
+    chk("FromBlock(nil, 0)", HexFile.FromBlock(nil, 0) == nil);
+    chk("FromBlock(d, -1)", HexFile.FromBlock(d, -1) == nil);
+    chk("FromBlock(d, \"0\")", HexFile.FromBlock(d, "0") == nil);
+    chk("FromBlock(d, 2^32 - 2)", HexFile.FromBlock(d, TOP - 2) == nil);
+    chk("FromBlock(d, huge)", HexFile.FromBlock(d, 9223372036854775807) == nil);
+    chk("FromBlock(wide block)", HexFile.FromBlock(wide, 0) == nil);
+    chk("FromBlock(array)", HexFile.FromBlock([1, 2], 0) == nil);
+}
+
+// ============================================================
+// Benchmarks
+// ============================================================
+
+fn benchmarks() {
+    Console.WriteLine("");
+    Console.WriteLine("== Benchmark (1 MiB image) ==");
+    let img = HexFile.FromBlock(bytes(1048576), 0x08000000);
+    var t0 = Time.Ticks();
+    let hx = HexFile.ToIntelHex(img);
+    Console.WriteLine("  ToIntelHex  " + str(Time.TicksToUs(Time.Ticks() - t0) / 1000) + " ms (" + str(len(hx)) + " chars)");
+    t0 = Time.Ticks();
+    let sr = HexFile.ToSrec(img);
+    Console.WriteLine("  ToSrec      " + str(Time.TicksToUs(Time.Ticks() - t0) / 1000) + " ms (" + str(len(sr)) + " chars)");
+    t0 = Time.Ticks();
+    let a = HexFile.Parse(hx);
+    Console.WriteLine("  Parse ihex  " + str(Time.TicksToUs(Time.Ticks() - t0) / 1000) + " ms");
+    t0 = Time.Ticks();
+    let b = HexFile.Parse(sr);
+    Console.WriteLine("  Parse srec  " + str(Time.TicksToUs(Time.Ticks() - t0) / 1000) + " ms");
+    chk("bench images agree", sameImage(a, img) && Buffer.Equals(b.segments[0].data, img.segments[0].data));
+}
+
+fn Main(): int {
+    let cases = Json.Parse(File.ReadText(DIR + "cases.json"));
+    if (cases == nil) {
+        Console.WriteLine("cannot read " + DIR + "cases.json (run from the repo root)");
+        return 1;
+    }
+    testFixtures(cases);
+    testWritersMatchObjcopy(cases);
+    testWriterChoices();
+    testRoundTrips();
+    testReading();
+    testSegmentLimit();
+    testFlatten();
+    testBadArgs();
+    benchmarks();
+
+    Console.WriteLine("");
+    Console.WriteLine("Tests run: " + str(passed + failed) + "  failed: " + str(failed));
+    if (failed == 0) {
+        Console.Ok("All HexFile tests passed!");
+    } else {
+        Console.WriteLine("Some tests FAILED.");
+    }
+    return failed;
+}

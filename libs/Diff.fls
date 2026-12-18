@@ -1,0 +1,565 @@
+// Diff.fls - Text and sequence diff: a minimal edit script (Myers O(ND), linear space), unified diff output
+//   as `diff -u` writes it, and a patch applier for the unified diffs `diff -u` and `git diff` produce.
+//   Pure Flaris, no --unsafe. Class: Diff.
+// Version: 1.0
+// Category: text
+// Keywords: diff patch unified myers lcs edit-script compare changes
+//
+// Usage:
+//   import { Diff } from library("Diff", "1.0");
+//
+//   let ops = Diff.Seq(["a", "b", "c"], ["a", "c", "d"]);
+//   // [{op: "=", a: 0, b: 0}, {op: "-", a: 1, b: -1}, {op: "=", a: 2, b: 1}, {op: "+", a: -1, b: 2}]
+//   let u = Diff.Unified("one\ntwo\n", "one\n2\n", { oldName: "x.txt", newName: "x.txt" });
+//   // "--- x.txt\n+++ x.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+2\n"
+//   let t = Diff.Apply("one\ntwo\n", u);          // "one\n2\n"; nil when the patch does not apply
+//   let c = Diff.Chars("kitten", "sitting");      // the same script shape over bytes
+//
+// API (every entry point returns nil instead of raising):
+//   Diff.Seq(a, b, opts?)          -> edit script turning array a into array b; each element a string or
+//                                     an int (1 and "1" differ)
+//   Diff.Lines(oldText, newText, opts?) -> the same over the lines of two strings
+//   Diff.Unified(oldText, newText, opts?) -> unified diff string; "" when the texts are equal
+//   Diff.Apply(text, patch)        -> the patched text, or nil when the patch is malformed or a hunk does
+//                                     not apply
+//   Diff.Chars(a, b)               -> edit script over the bytes of two short strings
+//   opts: { maxCost: int >= 0 (default 100000) } on Seq/Lines/Unified; Unified also takes
+//         { context: int 0..1000000 (default 3), oldName: string (default "a"), newName: string (default "b") }
+//         (names without "\n"). A missing key takes its default; anything else invalid -> nil.
+//
+// Edit script: an array of { op, a, b } objects in order. op "=" keeps a[a] (equal to b[b]), "-" deletes
+// a[a] (b is -1), "+" inserts b[b] (a is -1). Every index of a and of b appears exactly once, ascending.
+// It is minimal: the fewest "-" plus "+" ops (the edit cost D = len(a) + len(b) - 2 * LCS). Between two
+// kept elements the deletions come before the insertions. Where several scripts are minimal the choice
+// is Myers' (diff-match-patch's bisect), which can differ from what GNU or BSD diff print.
+//
+// Lines: a text is split at "\n"; each line keeps its terminator, so "x" (no final newline) and "x\n"
+// are different lines, as in `diff -u` with its "\ No newline at end of file". "" has no lines, "\n" one
+// empty line. "\r" is an ordinary byte: CRLF text diffs line by line with the "\r" in each line. The
+// script's a/b are 0-based line numbers.
+//
+// Unified: `--- <oldName>` and `+++ <newName>` (no timestamps), then hunks `@@ -l,s +l,s @@` with up to
+// `context` lines of context; changes at most 2 * context unchanged lines apart share a hunk (as GNU
+// diff). A count of 1 is written as just `l`; an empty side as `l,0` with l the line before it (0 at the
+// start). A line without a final newline is followed by `\ No newline at end of file`.
+//
+// Apply: reads the first `--- ` line followed by a `+++ ` line (everything before it - `diff --git`,
+// `index`, mode lines, mail headers - is ignored; file names are not used) and the hunks after it. A
+// hunk's body must hold exactly the line counts of its header; an empty body line counts as an empty
+// context line (as patch(1) reads diffs whose trailing blanks were stripped); `\` lines mark the line
+// before them as having no final newline. Hunks must be in order and their stated old ranges must not
+// overlap. Each hunk applies where its old lines (context and deletions) match the text exactly: first
+// at its stated line moved by the previous hunk's offset, then the nearest line after, then before, and
+// so on (like patch's offset search; no fuzz). A hunk without old lines applies only at that line. Only
+// the end of the patch may follow the last hunk, so a patch for several files -> nil. An empty patch ""
+// returns the text unchanged.
+//
+// Error contract: nothing raises on bad input. nil for a wrong argument type, an element that is not a
+// string or int, invalid opts, a limit exceeded (below), a minimal edit cost above maxCost, a malformed
+// patch or a hunk that does not apply.
+//
+// Limits: Seq/Lines/Unified at most 1,000,000 elements or lines per side; Chars at most 10,000 bytes
+// per string (its maxCost is the default). Time is O(N + M + D * D) for typical input, O((N + M) * D) at
+// worst, and maxCost caps D: a pair costing more returns nil after about the work a pair costing
+// maxCost would take, so hostile input cannot run O(N * M). Measured (Apple M5) on the worst
+// shape found, random lines from a 4-line alphabet: D = 20,000 takes ~2.1 s with the JIT, ~7 s interpreted,
+// growing as D * D (the default 100,000: ~55 s / ~3 min, extrapolated; two swapped blocks cost a third of
+// that); pass a smaller maxCost for untrusted input. 1,000,000 lines
+// with a few hundred edits take ~0.1 s. Memory is O(N + M + min(N + M, maxCost)); the steps run on an
+// explicit stack, never deep recursion. Apply: text at most 1,000,000 lines, patch at most 3,000,000
+// lines, and at most 50,000,000 line comparisons while searching for hunk positions (more -> nil).
+
+class Diff {
+
+    const _MAX_LEN = 1000000;           // elements / lines per side
+    const _MAX_CHARS = 10000;           // Chars: bytes per string
+    const _DEF_COST = 100000;           // maxCost default
+    const _DEF_CONTEXT = 3;
+    const _MAX_PATCH_LINES = 3000000;
+    const _MAX_SEARCH = 50000000;       // Apply: line comparisons
+    const _NO_EOL = "\\ No newline at end of file\n";
+
+    // =========================================================================
+    // Public API
+    // =========================================================================
+
+    fn static Seq(a, b, opts?) {
+        if (type(a) != Type.Array || type(b) != Type.Array) { return nil; }
+        if (len(a) > Diff._MAX_LEN || len(b) > Diff._MAX_LEN) { return nil; }
+        let mc = Diff._maxCost(opts);
+        if (mc < 0) { return nil; }
+        let m = Collections.HashMap();
+        let ia = Diff._ids(a, m);
+        let ib = Diff._ids(b, m);
+        if (ia == nil || ib == nil) { return nil; }
+        return Diff._run(ia, ib, mc);
+    }
+
+    fn static Lines(oldText, newText, opts?) {
+        if (type(oldText) != Type.String || type(newText) != Type.String) { return nil; }
+        let mc = Diff._maxCost(opts);
+        if (mc < 0) { return nil; }
+        let ka = Diff._keys(oldText);
+        let kb = Diff._keys(newText);
+        if (len(ka) > Diff._MAX_LEN || len(kb) > Diff._MAX_LEN) { return nil; }
+        let m = Collections.HashMap();
+        return Diff._run(Diff._ids(ka, m), Diff._ids(kb, m), mc);
+    }
+
+    fn static Chars(a, b) {
+        if (type(a) != Type.String || type(b) != Type.String) { return nil; }
+        if (len(a) > Diff._MAX_CHARS || len(b) > Diff._MAX_CHARS) { return nil; }
+        return Diff._run(Diff._bytes(a), Diff._bytes(b), Diff._DEF_COST);
+    }
+
+    fn static Unified(oldText, newText, opts?) {
+        if (type(oldText) != Type.String || type(newText) != Type.String) { return nil; }
+        let mc = Diff._maxCost(opts);
+        if (mc < 0) { return nil; }
+        var ctx = Diff._DEF_CONTEXT;
+        var oldName = "a";
+        var newName = "b";
+        if (opts != nil) {
+            if (opts.context != nil) {
+                ctx = opts.context;
+                if (type(ctx) != Type.Int || ctx < 0 || ctx > Diff._MAX_LEN) { return nil; }
+            }
+            if (opts.oldName != nil) { oldName = opts.oldName; }
+            if (opts.newName != nil) { newName = opts.newName; }
+            if (type(oldName) != Type.String || type(newName) != Type.String) { return nil; }
+            if (String.Contains(oldName, "\n") || String.Contains(newName, "\n")) { return nil; }
+        }
+        let ka = Diff._keys(oldText);
+        let kb = Diff._keys(newText);
+        if (len(ka) > Diff._MAX_LEN || len(kb) > Diff._MAX_LEN) { return nil; }
+        let m = Collections.HashMap();
+        let ia = Diff._ids(ka, m);
+        let ib = Diff._ids(kb, m);
+        let ma = Array.Create(len(ia), Type.Int);
+        if (Diff._match(ia, ib, ma, mc) < 0) { return nil; }
+        let ops = Diff._ops(ma, len(ib));
+        if (len(ops) == Diff._countEq(ma)) { return ""; }
+        let out = ["--- ", oldName, "\n+++ ", newName, "\n"];
+        Diff._hunks(ops, ka, kb, ctx, out);
+        return String.Join(out, "");
+    }
+
+    fn static Apply(text, patch) {
+        if (type(text) != Type.String || type(patch) != Type.String) { return nil; }
+        if (patch == "") { return text; }
+        let tl = Diff._keys(text);
+        if (len(tl) > Diff._MAX_LEN) { return nil; }
+        let pl = String.Split(patch, "\n");
+        if (len(pl) > 0 && pl[len(pl) - 1] == "") { pl.RemoveAt(len(pl) - 1); }
+        if (len(pl) > Diff._MAX_PATCH_LINES) { return nil; }
+        let hunks = Diff._parse(pl);
+        if (hunks == nil) { return nil; }
+        return Diff._apply(tl, hunks);
+    }
+
+    // =========================================================================
+    // Input -> int ids
+    // =========================================================================
+
+    // opts.maxCost, the default, or -1 when opts is invalid.
+    fn static _maxCost(opts): int {
+        if (opts == nil) { return Diff._DEF_COST; }
+        if (type(opts) != Type.Object) { return -1; }
+        let c = opts.maxCost;
+        if (c == nil) { return Diff._DEF_COST; }
+        if (type(c) != Type.Int || c < 0) { return -1; }
+        return c;
+    }
+
+    // Each element as a small int id (equal values, equal ids), or nil for an element that is not a
+    // string or an int.
+    fn static _ids(xs, m) {
+        let n = len(xs);
+        let out = Array.Create(n, Type.Int);
+        iter (i from 0 to n) {
+            let x = xs[i];
+            let t = type(x);
+            if (t != Type.String && t != Type.Int) { return nil; }
+            out[i] = m.GetOrAdd(x, m.Size());
+        }
+        return out;
+    }
+
+    fn static _bytes(s: string): [int] {
+        let n: int = len(s);
+        let out = Array.Create(n, Type.Int);
+        iter (i from 0 to n) { out[i] = int(s[i]); }
+        return out;
+    }
+
+    // The lines of a text, without their "\n"; an unterminated last line is keyed "\n" + line, which no
+    // terminated line can equal.
+    fn static _keys(text: string) {
+        let parts = String.Split(text, "\n");
+        let k = len(parts);
+        if (k == 0) { return parts; }
+        if (parts[k - 1] == "") { parts.RemoveAt(k - 1); }
+        else { parts[k - 1] = "\n" + parts[k - 1]; }
+        return parts;
+    }
+
+    // =========================================================================
+    // Myers, linear space
+    // =========================================================================
+
+    // The edit script for two id arrays, or nil when the minimal cost is above maxCost.
+    fn static _run(ia: [int], ib: [int], maxCost: int) {
+        let ma = Array.Create(len(ia), Type.Int);
+        if (Diff._match(ia, ib, ma, maxCost) < 0) { return nil; }
+        let out = [];
+        let m: int = len(ib);
+        var j: int = 0;
+        iter (i from 0 to len(ma)) {
+            let t: int = ma[i];
+            if (t < 0) { out.Append({ op: "-", a: i, b: -1 }); continue; }
+            while (j < t) { out.Append({ op: "+", a: -1, b: j }); j++; }
+            out.Append({ op: "=", a: i, b: j });
+            j++;
+        }
+        while (j < m) { out.Append({ op: "+", a: -1, b: j }); j++; }
+        return out;
+    }
+
+    // Fills ma[i] with the index in b that a[i] is kept as, or -1 when a[i] is deleted, along a minimal
+    // script. Returns 0, or -1 when the minimal cost is above maxCost. The subproblems wait on an explicit
+    // stack (no recursion); each is trimmed of its common prefix and suffix and split at its middle snake.
+    fn static _match(a: [int], b: [int], ma: [int], maxCost: int): int {
+        let n: int = len(a);
+        let m: int = len(b);
+        Array.Fill(ma, -1);
+        var dmax: int = (n + m + 1) / 2;
+        if (dmax > maxCost / 2 + 2) { dmax = maxCost / 2 + 2; }
+        let off: int = dmax + 2;
+        let v1 = Array.Create(2 * off + 1, Type.Int);
+        let v2 = Array.Create(2 * off + 1, Type.Int);
+        let sp = Array.Create(2, Type.Int);
+        let st = Array.Create(64, Type.Int);
+        st[0] = 0; st[1] = n; st[2] = 0; st[3] = m;
+        var top: int = 4;
+        while (top > 0) {
+            top -= 4;
+            var aLo: int = st[top];
+            var aHi: int = st[top + 1];
+            var bLo: int = st[top + 2];
+            var bHi: int = st[top + 3];
+            while (aLo < aHi && bLo < bHi && a[aLo] == b[bLo]) { ma[aLo] = bLo; aLo++; bLo++; }
+            while (aLo < aHi && bLo < bHi && a[aHi - 1] == b[bHi - 1]) { aHi--; bHi--; ma[aHi] = bHi; }
+            if (aLo == aHi || bLo == bHi) { continue; }
+            let r: int = Diff._bisect(a, b, aLo, aHi, bLo, bHi, v1, v2, off, maxCost, sp);
+            if (r < 0) { return -1; }
+            if (r == 0) { continue; }            // nothing in common
+            if (top + 8 > len(st)) { iter (k from 0 to 64) { st.Append(0); } }
+            st[top] = sp[0]; st[top + 1] = aHi; st[top + 2] = sp[1]; st[top + 3] = bHi;
+            st[top + 4] = aLo; st[top + 5] = sp[0]; st[top + 6] = bLo; st[top + 7] = sp[1];
+            top += 8;
+        }
+        return (n + m - 2 * Diff._countEq(ma) > maxCost) ? -1 : 0;
+    }
+
+    fn static _countEq(ma: [int]): int {
+        var c: int = 0;
+        iter (i from 0 to len(ma)) { if (ma[i] >= 0) { c++; } }
+        return c;
+    }
+
+    // Myers' middle snake of a[aLo..aHi) x b[bLo..bHi): the forward and the reverse search run in turn
+    // until they overlap (the shape of diff-match-patch's bisect). Writes the split point (absolute) to
+    // sp and returns 1; 0 when the two have nothing in common; -1 when the cost would pass maxCost.
+    // v1/v2 are shared by all subproblems: an entry is valid only once this call has cleared or written
+    // it, so the vectors are cleared one diagonal pair per step and a cross read outside that range
+    // counts as "not reached".
+    fn static _bisect(a: [int], b: [int], aLo: int, aHi: int, bLo: int, bHi: int,
+                      v1: [int], v2: [int], off: int, maxCost: int, sp: [int]): int {
+        let n: int = aHi - aLo;
+        let m: int = bHi - bLo;
+        let maxD: int = (n + m + 1) / 2;
+        let delta: int = n - m;
+        let front: bool = (delta & 1) != 0;
+        var k1start: int = 0;
+        var k1end: int = 0;
+        var k2start: int = 0;
+        var k2end: int = 0;
+        v1[off - 1] = -1; v1[off] = -1; v1[off + 1] = 0;
+        v2[off - 1] = -1; v2[off] = -1; v2[off + 1] = 0;
+        iter (d from 0 to maxD) {
+            // a meet in this step's forward pass costs 2d - 1, in its reverse pass 2d
+            let cost: int = front ? 2 * d - 1 : 2 * d;
+            if (cost > maxCost) { return -1; }
+            if (d > 0) { v1[off + d + 1] = -1; v1[off - d - 1] = -1; }
+            let r2: int = (d > 1) ? d : 1;           // v2 is valid on diagonals -r2..r2
+            var k1: int = k1start - d;
+            while (k1 <= d - k1end) {
+                let i1: int = off + k1;
+                var x1: int = 0;
+                if (k1 == -d || (k1 != d && v1[i1 - 1] < v1[i1 + 1])) { x1 = v1[i1 + 1]; }
+                else { x1 = v1[i1 - 1] + 1; }
+                var y1: int = x1 - k1;
+                while (x1 < n && y1 < m && a[aLo + x1] == b[bLo + y1]) { x1++; y1++; }
+                v1[i1] = x1;
+                if (x1 > n) { k1end += 2; }
+                else if (y1 > m) { k1start += 2; }
+                else if (front) {
+                    let kr: int = delta - k1;
+                    if (kr >= -r2 && kr <= r2) {
+                        let xr: int = v2[off + kr];
+                        if (xr != -1 && x1 >= n - xr) { sp[0] = aLo + x1; sp[1] = bLo + y1; return 1; }
+                    }
+                }
+                k1 += 2;
+            }
+            if (d > 0) { v2[off + d + 1] = -1; v2[off - d - 1] = -1; }
+            var k2: int = k2start - d;
+            while (k2 <= d - k2end) {
+                let i2: int = off + k2;
+                var x2: int = 0;
+                if (k2 == -d || (k2 != d && v2[i2 - 1] < v2[i2 + 1])) { x2 = v2[i2 + 1]; }
+                else { x2 = v2[i2 - 1] + 1; }
+                var y2: int = x2 - k2;
+                while (x2 < n && y2 < m && a[aHi - 1 - x2] == b[bHi - 1 - y2]) { x2++; y2++; }
+                v2[i2] = x2;
+                if (x2 > n) { k2end += 2; }
+                else if (y2 > m) { k2start += 2; }
+                else if (!front) {
+                    let kf: int = delta - k2;
+                    if (kf >= -d - 1 && kf <= d + 1) {
+                        let xf: int = v1[off + kf];
+                        if (xf != -1 && xf >= n - x2) { sp[0] = aLo + xf; sp[1] = bLo + xf - kf; return 1; }
+                    }
+                }
+                k2 += 2;
+            }
+        }
+        return 0;
+    }
+
+    // =========================================================================
+    // Unified output
+    // =========================================================================
+
+    // The script as op codes: 0 keep, 1 delete, 2 insert.
+    fn static _ops(ma: [int], m: int): [int] {
+        let out = Array.Create(0, Type.Int);
+        var j: int = 0;
+        iter (i from 0 to len(ma)) {
+            let t: int = ma[i];
+            if (t < 0) { out.Append(1); continue; }
+            while (j < t) { out.Append(2); j++; }
+            out.Append(0);
+            j++;
+        }
+        while (j < m) { out.Append(2); j++; }
+        return out;
+    }
+
+    fn static _hunks(ops: [int], ka, kb, ctx: int, out) {
+        let t: int = len(ops);
+        var i: int = 0;
+        var a: int = 0;
+        var b: int = 0;
+        var lastEnd: int = 0;
+        while (i < t) {
+            if (ops[i] == 0) { i++; a++; b++; continue; }
+            let back: int = (i - lastEnd < ctx) ? i - lastEnd : ctx;
+            let s: int = i - back;
+            let sa: int = a - back;
+            let sb: int = b - back;
+            var j: int = i;
+            var ca: int = a;
+            var cb: int = b;
+            while (true) {
+                while (j < t && ops[j] != 0) { if (ops[j] == 1) { ca++; } else { cb++; } j++; }
+                var r: int = 0;
+                while (j + r < t && ops[j + r] == 0) { r++; }
+                if (j + r < t && r <= 2 * ctx) { j += r; ca += r; cb += r; continue; }
+                let tail: int = (r < ctx) ? r : ctx;
+                j += tail; ca += tail; cb += tail;
+                break;
+            }
+            out.Append("@@ -" + Diff._range(sa, ca - sa) + " +" + Diff._range(sb, cb - sb) + " @@\n");
+            var pa: int = sa;
+            var pb: int = sb;
+            iter (q from s to j) {
+                let op: int = ops[q];
+                if (op == 0) { Diff._line(out, " ", ka[pa]); pa++; pb++; }
+                else if (op == 1) { Diff._line(out, "-", ka[pa]); pa++; }
+                else { Diff._line(out, "+", kb[pb]); pb++; }
+            }
+            i = j; a = ca; b = cb; lastEnd = j;
+        }
+    }
+
+    fn static _range(start: int, count: int): string {
+        if (count == 1) { return str(start + 1); }
+        if (count == 0) { return str(start) + ",0"; }
+        return str(start + 1) + "," + str(count);
+    }
+
+    fn static _line(out, prefix: string, key: string) {
+        out.Append(prefix);
+        if (String.CharAt(key, 0) == '\n') {
+            out.Append(String.Substr(key, 1));
+            out.Append("\n" + Diff._NO_EOL);
+        } else {
+            out.Append(key);
+            out.Append("\n");
+        }
+    }
+
+    // =========================================================================
+    // Apply
+    // =========================================================================
+
+    // The hunks of a patch's lines as [{ at, olds, news }] (at: the stated 0-based position), or nil.
+    fn static _parse(pl) {
+        let n = len(pl);
+        var i = 0;
+        while (i + 1 < n && !(String.StartsWith(pl[i], "--- ") && String.StartsWith(pl[i + 1], "+++ "))) { i++; }
+        if (i + 1 >= n) { return nil; }
+        i += 2;
+        if (i >= n) { return nil; }
+        let hunks = [];
+        var prevEnd = 0;
+        while (i < n) {
+            let h = Diff._header(pl[i]);
+            if (h == nil) { return nil; }
+            i++;
+            var ro = h[1];
+            var rn = h[3];
+            let olds = [];
+            let news = [];
+            var last = 0;                       // the previous body line: 1 old, 2 new, 3 both
+            while (ro > 0 || rn > 0 || (i < n && String.CharAt(pl[i], 0) == '\\')) {
+                if (i >= n) { return nil; }     // truncated
+                let s = pl[i];
+                i++;
+                let c = String.CharAt(s, 0);
+                if (c == '\\') {
+                    if (last == 0) { return nil; }
+                    if ((last & 1) != 0) { olds[len(olds) - 1] = "\n" + olds[len(olds) - 1]; }
+                    if ((last & 2) != 0) { news[len(news) - 1] = "\n" + news[len(news) - 1]; }
+                    last = 0;
+                    continue;
+                }
+                let body = String.Substr(s, 1);
+                if (c == ' ' || s == "") {
+                    if (ro == 0 || rn == 0) { return nil; }
+                    olds.Append(body); news.Append(body); ro--; rn--; last = 3;
+                } else if (c == '-') {
+                    if (ro == 0) { return nil; }
+                    olds.Append(body); ro--; last = 1;
+                } else if (c == '+') {
+                    if (rn == 0) { return nil; }
+                    news.Append(body); rn--; last = 2;
+                } else {
+                    return nil;
+                }
+            }
+            let at = (h[1] > 0) ? h[0] - 1 : h[0];
+            if (at < prevEnd) { return nil; }   // out of order or overlapping
+            prevEnd = at + h[1];
+            hunks.Append({ at: at, olds: olds, news: news });
+            if (i < n && !String.StartsWith(pl[i], "@@")) { return nil; }
+        }
+        return hunks;
+    }
+
+    // "@@ -l[,s] +l[,s] @@..." as [oldLine, oldCount, newLine, newCount], or nil.
+    fn static _header(s: string) {
+        if (!String.StartsWith(s, "@@ -")) { return nil; }
+        let e = String.IndexOfFrom(s, " @@", 4);
+        if (e < 0) { return nil; }
+        let sides = String.Split(String.Substr(s, 4, e - 4), " +");
+        if (len(sides) != 2) { return nil; }
+        let o = Diff._side(sides[0]);
+        let w = Diff._side(sides[1]);
+        if (o == nil || w == nil) { return nil; }
+        return [o[0], o[1], w[0], w[1]];
+    }
+
+    // "l" or "l,s" as [l, s]; a nonempty side starts at line 1 or later.
+    fn static _side(s: string) {
+        let p = String.Split(s, ",");
+        if (len(p) > 2) { return nil; }
+        let l = Diff._num(p[0]);
+        let c = (len(p) == 2) ? Diff._num(p[1]) : 1;
+        if (l < 0 || c < 0 || (c > 0 && l == 0)) { return nil; }
+        return [l, c];
+    }
+
+    // 1-9 decimal digits as an int, else -1.
+    fn static _num(p: string): int {
+        let n: int = len(p);
+        if (n < 1 || n > 9) { return -1; }
+        var v: int = 0;
+        iter (i from 0 to n) {
+            let c: int = int(p[i]);
+            if (c < 48 || c > 57) { return -1; }
+            v = v * 10 + c - 48;
+        }
+        return v;
+    }
+
+    fn static _apply(tl, hunks) {
+        let n = len(tl);
+        let out = [];
+        var pos = 0;                            // next text line not yet copied
+        var offset = 0;                         // where the previous hunk landed minus where it said
+        var budget = Diff._MAX_SEARCH;
+        iter (h from 0 to len(hunks)) {
+            let hk = hunks[h];
+            let olds = hk.olds;
+            let k = len(olds);
+            let hi = n - k;
+            if (hi < pos) { return nil; }
+            var p0 = hk.at + offset;
+            var found = -1;
+            if (k == 0) {
+                if (p0 >= pos && p0 <= hi) { found = p0; }
+            } else {
+                if (p0 < pos) { p0 = pos; }
+                if (p0 > hi) { p0 = hi; }
+                let far = (hi - p0 > p0 - pos) ? hi - p0 : p0 - pos;
+                iter (s from 0 to 2 * far + 1) {       // p0, p0 + 1, p0 - 1, p0 + 2, ...
+                    let p = ((s & 1) == 1) ? p0 + (s + 1) / 2 : p0 - s / 2;
+                    if (p < pos || p > hi) { continue; }
+                    let j = Diff._agree(tl, p, olds);
+                    budget -= j + 1;
+                    if (budget < 0) { return nil; }
+                    if (j == k) { found = p; break; }
+                }
+            }
+            if (found < 0) { return nil; }
+            while (pos < found) { out.Append(tl[pos]); pos++; }
+            let news = hk.news;
+            iter (j from 0 to len(news)) { out.Append(news[j]); }
+            pos = found + k;
+            offset = found - hk.at;
+        }
+        while (pos < n) { out.Append(tl[pos]); pos++; }
+        // at most one unterminated line, and only at the end
+        let m = len(out);
+        iter (j from 0 to m - 1) { if (String.CharAt(out[j], 0) == '\n') { return nil; } }
+        if (m == 0) { return ""; }
+        if (String.CharAt(out[m - 1], 0) == '\n') {
+            out[m - 1] = String.Substr(out[m - 1], 1);
+        } else {
+            out.Append("");
+        }
+        return String.Join(out, "\n");
+    }
+
+    // How many of olds match the text from line p on, before the first difference.
+    fn static _agree(tl, p, olds): int {
+        var j = 0;
+        let k = len(olds);
+        while (j < k && tl[p + j] == olds[j]) { j++; }
+        return j;
+    }
+}
+
+export { Diff };

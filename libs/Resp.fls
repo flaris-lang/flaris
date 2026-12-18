@@ -1,5 +1,8 @@
-// Resp.fls - Redis client in pure Flaris: RESP2 and RESP3 over a Stream socket.
+// Resp.fls - Redis client in pure Flaris - RESP2 and RESP3, AUTH, TLS, pipelines, MULTI/EXEC, Pub/Sub and a
+//   pool. No plugin, no `--unsafe`.
 // Version: 1.0
+// Category: data
+// Keywords: valkey keydb cache key value kv database pubsub
 //
 // Speaks the Redis serialization protocol directly, so it needs no plugin and
 // no --unsafe, and every wait parks only the calling fiber: a BLPOP holds up
@@ -121,6 +124,7 @@
 const _CRLF = "\r\n";
 const _DEFAULT_PORT = 6379;
 const _DEFAULT_TIMEOUT_MS = 10000;
+const _MAX_DEPTH = 32; // nested replies (and attribute prefixes) a reply may hold; each costs a call frame
 
 class RespError : Exception {
     let Kind: string = "server";   // server | connect | tls | auth | timeout | closed | protocol
@@ -138,10 +142,11 @@ fn _err(kind: string, msg: string) {
 }
 
 // The length or count after a reply's type byte: -1 (nil), 0 and up, or -2
-// when the rest of the line is not such a number.
+// when the rest of the line is not such a number. Ten digits at most: no real
+// reply comes near that, and a count from the wire never overflows an int.
 fn _len(line: string): int {
     let n: int = String.Length(line);
-    if (n < 2 || n > 20) { return -2; }
+    if (n < 2 || n > 11) { return -2; }
     if (n == 3 && String.CharAt(line, 1) == '-' && String.CharAt(line, 2) == '1') { return -1; }
     var v: int = 0;
     iter (i from 1 to n) {
@@ -203,7 +208,7 @@ fn _gather(cmd, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15
     if (Type.IsArray(cmd)) { return cmd; }
     let all = [cmd, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15];
     var n = 16;
-    while (n > 1 && all[n - 1] == nil) { n -= 1; }
+    while (n > 1 && all[n - 1] == nil) { n--; }
     if (n == 16) { return all; }
     return Array.Slice(all, 0, n);
 }
@@ -237,11 +242,11 @@ fn _pctDecode(s: string): string {
         let c = b[i];
         if (c == 37 && i + 2 < n) {
             let h = Convert.ParseRadix(Buffer.ToString(b, i + 1, 2), 16);
-            if (h != nil) { out[o] = h; o += 1; i += 3; continue; }
+            if (h != nil) { out[o] = h; o++; i += 3; continue; }
         }
         out[o] = c;
-        o += 1;
-        i += 1;
+        o++;
+        i++;
     }
     return Buffer.ToString(out, 0, o);
 }
@@ -336,7 +341,7 @@ class Resp {
         r._sock = Stream.Open(Type.IsString(data) ? Buffer.FromString(data) : Buffer.Slice(data, 0, len(data)), "r");
         let out = [];
         try {
-            while (Stream.Peek(r._sock) != nil) { Array.Append(out, r._read(r._binary)); }
+            while (Stream.Peek(r._sock) != nil) { Array.Append(out, r._read(r._binary, 0)); }
         } catch (e) {
             if (e is RespError && e.Kind == "closed") { throw _err("protocol", "Resp: truncated reply"); }
             throw e;
@@ -594,7 +599,7 @@ class Resp {
     fn _top(bin: bool) {
         while (true) {
             _pushed = false;
-            let v = this._read(bin);
+            let v = this._read(bin, 0);
             if (!_pushed) { return v; }
             _pushed = false;
             if (_onPush != nil) { _onPush(v); }
@@ -603,7 +608,8 @@ class Resp {
 
     // One value off the wire; an error reply comes back as a RespError
     // instance, raised by the caller.
-    fn _read(bin: bool) {
+    fn _read(bin: bool, depth: int) {
+        if (depth > _MAX_DEPTH) { this._protocol("reply nested deeper than " + str(_MAX_DEPTH)); }
         let line = Stream.ReadLine(_sock);
         if (line == nil) { this._lost(); }
         let t = String.CharAt(line, 0);
@@ -624,7 +630,7 @@ class Resp {
             if (n == -1) { return nil; }
             if (n < 0) { this._protocol("bad array length: " + line); }
             let a = [];
-            iter (i from 0 to n) { Array.Append(a, this._read(bin)); }
+            iter (i from 0 to n) { Array.Append(a, this._read(bin, depth + 1)); }
             if (t == '>') { _pushed = true; }
             return a;
         }
@@ -634,11 +640,11 @@ class Resp {
             if (n < 0) { this._protocol("bad map length: " + line); }
             let o = {};
             iter (i from 0 to n) {
-                let k = this._read(false);
-                let v = this._read(bin);
+                let k = this._read(false, depth + 1);
+                let v = this._read(bin, depth + 1);
                 o[Type.IsString(k) ? k : str(k)] = v;
             }
-            if (t == '|') { return this._read(bin); }
+            if (t == '|') { return this._read(bin, depth + 1); }
             return o;
         }
         if (t == '_') { return nil; }
@@ -801,7 +807,7 @@ class Resp {
     fn _subRead(waitMs: int) {
         if (_sock == nil) { return nil; }
         if (Stream.WaitReadable(_sock, (waitMs < 0) ? -1 : ((waitMs == 0) ? 1 : waitMs)) == nil) { return nil; }
-        return this._read(_binary);
+        return this._read(_binary, 0);
     }
 
     fn _isClosed(): bool { return _closed || _sock == nil; }
@@ -897,7 +903,7 @@ class RespSubscriber {
                 if (v == nil) { break; }
                 let m = this._message(v);
                 if (m == nil) {
-                    if (_confirmed == kind) { seen += 1; }
+                    if (_confirmed == kind) { seen++; }
                     continue;
                 }
                 Array.Append(_pending, m);
@@ -963,14 +969,14 @@ class RespPool {
                 let r = _idle[len(_idle) - 1];
                 Array.RemoveAt(_idle, len(_idle) - 1);
                 if (r.IsConnected()) { return r; }
-                _open -= 1;
+                _open--;
             }
             if (_open < _size) {
-                _open += 1;
+                _open++;
                 try {
                     return Resp.Connect(_host, _port, _opts);
                 } catch (e) {
-                    _open -= 1;
+                    _open--;
                     throw e;
                 }
             }
@@ -986,7 +992,7 @@ class RespPool {
         if (r == nil) { return; }
         if (_closed || !r.IsConnected()) {
             r.Close();
-            _open -= 1;
+            _open--;
         } else {
             Array.Append(_idle, r);
         }

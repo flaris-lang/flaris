@@ -261,4 +261,16 @@ EOF
 for s in *.sig.b64; do mv "$s" "sig-${s%.sig.b64}.b64"; done
 python3 -c "import json; d=json.load(open('expected.json')); d['signatures']={k: v for k, v in d['signatures'].items()}; json.dump(d, open('expected.json','w'), indent=1)"
 rm -f sig-*.b64
+
+# loop-pool.pem, outside expected.json: a leaf under CN=X, eight CAs named CN=X under one key (so each
+# signs every other) and an unrelated root - path building once tried them in every order.
+openssl genpkey -quiet -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$W/loop.key"
+for i in 1 2 3 4 5 6 7 8; do
+    openssl req -x509 -new -key "$W/loop.key" -subj /CN=X -config "$W/ext.cnf" -extensions root \
+        -not_before $NB -not_after $NA -set_serial $i -out "$W/loop$i.pem"
+done
+openssl req -new -key "$W/leaf-ec.key" -subj /CN=www.example.test -config "$W/ext.cnf" -out "$W/loop.csr"
+openssl x509 -req -in "$W/loop.csr" -CA "$W/loop1.pem" -CAkey "$W/loop.key" -set_serial 0x3001 \
+    -not_before $L -not_after $LE -extfile "$W/ext.cnf" -extensions leaf -out "$W/loop-leaf.pem"
+cat "$W/loop-leaf.pem" "$W"/loop[1-8].pem root-evil.pem > loop-pool.pem
 rm -rf "$W"

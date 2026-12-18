@@ -1,0 +1,508 @@
+// Cbor.fls - CBOR (RFC 8949) codec: Flaris values to and from Concise Binary Object Representation, the binary
+//   data format of CoAP, COSE, WebAuthn/FIDO and SenML. Preferred (shortest) serialization, a deterministic
+//   encoder (RFC 8949 4.2.1), indefinite lengths and tags on decode, diagnostic notation (RFC 8949 section 8),
+//   explicit limits. Pure Flaris, no --unsafe. Class: Cbor.
+// Version: 1.0
+// Category: data
+// Keywords: cbor rfc8949 binary serialization coap cose senml iot
+//
+// Usage:
+//   import { Cbor } from library("Cbor", "1.0");
+//
+//   let bytes = Cbor.Encode({ n: "temp", u: "Cel", v: 23.5 });   // -> block
+//   let back  = Cbor.Decode(bytes);                               // -> { n: "temp", u: "Cel", v: 23.5 }
+//   Console.WriteLine(Cbor.Diagnostic(bytes));                    // {"n": "temp", "u": "Cel", "v": 23.5}
+//
+//   let det = Cbor.EncodeCanonical(obj);          // same bytes whatever the key insertion order
+//   let t   = Cbor.Encode(Cbor.Tag(1, 1363896240));             // tag 1 (epoch time) -> c11a514b67b0
+//   let v   = Cbor.DecodeWith(data, { maxDepth: 8, maxItems: 1000, maxBytes: 4096 });
+//
+// API (every entry point returns nil instead of raising):
+//   Cbor.Encode(value)            -> block, or nil for a value it cannot encode
+//   Cbor.EncodeCanonical(value)   -> block: Encode plus map keys sorted by their encoded bytes (RFC 8949 4.2.1)
+//   Cbor.Decode(data)             -> value, or nil for malformed, truncated or over-limit input or trailing bytes
+//   Cbor.DecodeWith(data, opts)   -> Decode with limits { maxDepth, maxItems, maxBytes } (missing or nil: defaults)
+//   Cbor.Diagnostic(data)         -> RFC 8949 section 8 diagnostic notation string, or nil (same checks and
+//                                    default limits as Decode)
+//   Cbor.Tag(n, value)            -> { tag: n, value: value }, the shape Encode writes as tag n; nil unless n
+//                                    is an int >= 0
+//   data is a block or a string (its bytes); a block with multi-byte elements is read as its bytes.
+//
+// Encode (Flaris -> CBOR), preferred serialization (RFC 8949 4.2.2) throughout:
+//   nil -> null (f6)    bool -> false/true (f4/f5)    int -> major 0/1, shortest argument
+//   float -> the shortest of half/single/double that holds the value exactly; every NaN as f97e00,
+//            the infinities as half (f97c00, f9fc00)
+//   string -> text string (major 3, the bytes as they are)    block -> byte string (major 2, its bytes)
+//   array -> array    object -> map with text keys, in insertion order (EncodeCanonical: sorted)
+//   an object of exactly two keys, `tag` (an int >= 0) and `value`, -> tag `tag` around `value`
+//   anything else (function, instance, ...) -> Encode returns nil.
+//
+// Decode (CBOR -> Flaris):
+//   unsigned/negative int -> int; one outside the int64 range -> nil (whole result)
+//   byte string -> block    text string -> string (UTF-8 is not validated)
+//   indefinite-length strings, arrays and maps (5f/7f/9f/bf ... ff) -> the joined string / array / object
+//   array -> array    map -> object: a text key is the key, an int key becomes its decimal string (1 -> "1");
+//            any other key type, or a key that repeats (also "1" next to 1), -> nil
+//   false/true/null -> false/true/nil    undefined (f7) -> nil    any other simple value -> nil (whole result)
+//   half/single/double float -> float
+//   tag n -> { tag: n, value: v } for every tag, including 0/1 (dates, no Datetime dependency) and
+//            2/3 (bignums: { tag: 2|3, value: <block> }); a tag number above int64 -> nil
+//
+// Diagnostic follows RFC 8949 section 8 and Appendix A: [1, [2, 3]], {"a": 1}, h'0102', "text", 1.5, -0.0,
+// 1.0e+300, Infinity, NaN, undefined, simple(16), 24(h'6449455446'), (_ h'0102', h'03'), [_ 1, 2], {_ "a": 1},
+// ''_ and ""_ for indefinite strings without chunks. It prints what Decode refuses (ints past int64, simple
+// values, any map key), but bignums stay tagged byte strings (2(h'01...')) where Appendix A shows the decimal,
+// text is raw UTF-8 where Appendix A escapes as \u00fc, and invalid UTF-8 prints as \ufffd.
+//
+// Limits (DecodeWith options; Decode and Diagnostic use the defaults):
+//   maxDepth  32         arrays/maps/tags nested inside each other; at most 32: the walkers recurse, and
+//                        Decode at depth 32 takes 35 call frames (Encode 33), which leaves 29 of a 64-frame fiber
+//                        budget to the caller (a larger value is lowered to 32). Encode refuses nesting
+//                        deeper than 32 too, which also stops a self-referencing array or object.
+//   maxItems  1000000    data items in total (each key, value, container and string chunk counts one); at
+//                        most 2^24. The VM holds about 4 million live strings, blocks, arrays and objects at
+//                        its default --slabs=1024 and raises OutOfMemory past that: above ~4000000 items, run
+//                        with a larger --slabs.
+//   maxBytes  64 MiB     input size; at most 256 MiB (the VM's string limit)
+// A declared length or count larger than the bytes left is refused before anything is allocated.
+//
+// Decode returns nil for null and undefined as well as for a failure; Diagnostic tells them apart.
+// Encode builds one block, so its output must stay under the VM's 2 GiB block cap.
+//
+// Limits of the value model: an object holding just `tag` (int) and `value` encodes as a tag, so such a
+// map cannot be written as a map; a decoded map with those two keys reads back the same way. Encode
+// writes only text keys, and definite lengths. NaN payloads are not kept.
+
+
+const _CB_MAX_DEPTH = 32;              // the walkers recurse: see maxDepth in the header
+const _CB_MAX_ITEMS = 16777216;        // the VM's array cap
+const _CB_MAX_BYTES = 268435456;       // the VM's string cap
+
+// Decoder state, one typed array so the walkers stay native: [pos, end, items left, max depth, error].
+const _P = 0;
+const _END = 1;
+const _ITEMS = 2;
+const _DEPTH = 3;
+const _ERR = 4;
+
+// =============================================================================
+// Encoder - one pass into a block grown in place by doubling; every function
+// takes the write position and returns the new one, or -1 for an unencodable
+// value.
+// =============================================================================
+
+// shortcut: past the VM's 2 GiB block cap Reserve fails and the next write raises; check its result if
+// outputs that large ever matter.
+fn _cbGrow(buf: block, need: int) {
+    var c: int = len(buf) * 2;
+    if (c < need) { c = need; }
+    Buffer.Reserve(buf, c);
+}
+
+// Initial byte of major type `major` with argument n >= 0, in the shortest form.
+fn _cbHead(buf: block, pos: int, major: int, n: int): int {
+    if (pos + 9 > len(buf)) { _cbGrow(buf, pos + 9); }
+    let mt: int = major << 5;
+    if (n < 24) { buf[pos] = mt | n; return pos + 1; }
+    if (n < 256) { buf[pos] = mt | 24; buf[pos + 1] = n; return pos + 2; }
+    if (n < 65536) { buf[pos] = mt | 25; Buffer.WriteU16At(buf, pos + 1, n, true); return pos + 3; }
+    if (n < 4294967296) { buf[pos] = mt | 26; Buffer.WriteU32At(buf, pos + 1, n, true); return pos + 5; }
+    buf[pos] = mt | 27;
+    Buffer.WriteU64At(buf, pos + 1, n, true);
+    return pos + 9;
+}
+
+// Text string (major 3).
+fn _cbStr(buf: block, pos: int, s: string): int {
+    let n: int = len(s);
+    let p: int = _cbHead(buf, pos, 3, n);
+    if (p + n > len(buf)) { _cbGrow(buf, p + n); }
+    Buffer.CopyStringAt(buf, p, s);
+    return p + n;
+}
+
+// The bits (no sign) of the double with unbiased exponent e and 53-bit significand sig in a narrower binary
+// format of `mbits` fraction bits and normal exponents emin..emax, or -1 when it does not hold it exactly.
+fn _cbNarrow(e: int, sig: int, mbits: int, emin: int, emax: int): int {
+    if (e > emax) { return -1; }
+    let drop: int = 52 - mbits;
+    if (e >= emin) {
+        if ((sig & ((1 << drop) - 1)) != 0) { return -1; }
+        return ((e - emin + 1) << mbits) | ((sig >> drop) & ((1 << mbits) - 1));
+    }
+    let sh: int = drop + emin - e;        // a subnormal there: sig * 2^(e-52) = f * 2^(emin-mbits)
+    if (sh > 52) { return -1; }
+    if ((sig & ((1 << sh) - 1)) != 0) { return -1; }
+    return sig >> sh;
+}
+
+// Preferred serialization of a float: half, else single, else double (RFC 8949 4.2.2).
+fn _cbFloat(buf: block, pos: int, f: float): int {
+    if (pos + 9 > len(buf)) { _cbGrow(buf, pos + 9); }
+    Buffer.WriteFloat64At(buf, pos + 1, f, true);         // the double form; overwritten when a shorter one fits
+    let d: int = Buffer.ReadU64At(buf, pos + 1, true);
+    let sign: int = (d >> 63) & 1;
+    let exp: int = (d >> 52) & 2047;
+    let mant: int = d & 4503599627370495;                   // 2^52 - 1
+    var h: int = -1;
+    if (exp == 2047) {
+        h = (mant != 0) ? 32256 : ((sign << 15) | 31744);  // NaN 0x7e00, infinity 0x7c00
+    } else if (exp == 0) {
+        if (mant == 0) { h = sign << 15; }                  // +-0; a double subnormal stays double
+    } else {
+        let e: int = exp - 1023;
+        let sig: int = mant | 4503599627370496;             // the implicit 1 (2^52)
+        let hb: int = _cbNarrow(e, sig, 10, -14, 15);
+        if (hb >= 0) {
+            h = (sign << 15) | hb;
+        } else {
+            let sb: int = _cbNarrow(e, sig, 23, -126, 127);
+            if (sb >= 0) {
+                buf[pos] = 250;
+                Buffer.WriteU32At(buf, pos + 1, (sign << 31) | sb, true);
+                return pos + 5;
+            }
+        }
+    }
+    if (h >= 0) {
+        buf[pos] = 249;
+        Buffer.WriteU16At(buf, pos + 1, h, true);
+        return pos + 3;
+    }
+    buf[pos] = 251;
+    return pos + 9;
+}
+
+// Deterministic key order. Every key is a text string, and for those the encoded bytes sort by length
+// first (the head grows with it), then bytewise - which is what string < does.
+fn _cbKeyLess(a, b): bool {
+    if (len(a) != len(b)) { return len(a) < len(b); }
+    return a < b;
+}
+
+fn _cbEnc(v, buf: block, pos: int, depth: int, canon: bool): int {
+    let t = type(v);
+    if (t == Type.Int) {
+        if (v >= 0) { return _cbHead(buf, pos, 0, v); }
+        return _cbHead(buf, pos, 1, -1 - v);
+    }
+    if (t == Type.String) { return _cbStr(buf, pos, v); }
+    if (t == Type.Float) { return _cbFloat(buf, pos, v); }
+    if (v == nil || t == Type.Bool) {
+        if (pos + 1 > len(buf)) { _cbGrow(buf, pos + 1); }
+        buf[pos] = (v == nil) ? 246 : ((v == true) ? 245 : 244);
+        return pos + 1;
+    }
+    if (t == Type.Block) {
+        let raw = Buffer.Create(0, 1);
+        Buffer.Append(raw, v);                    // its bytes, whatever the element size
+        let n: int = len(raw);
+        let p: int = _cbHead(buf, pos, 2, n);
+        if (p + n > len(buf)) { _cbGrow(buf, p + n); }
+        Buffer.Copy(raw, 0, buf, p, n);
+        return p + n;
+    }
+    if (t != Type.Array && t != Type.Object) { return -1; }
+    if (depth >= _CB_MAX_DEPTH) { return -1; }
+    var p: int = pos;
+    if (t == Type.Array) {
+        let n: int = len(v);
+        p = _cbHead(buf, p, 4, n);
+        iter (i from 0 to n) {
+            p = _cbEnc(v[i], buf, p, depth + 1, canon);
+            if (p < 0) { return -1; }
+        }
+        return p;
+    }
+    let keys = Object.Keys(v);
+    let n: int = len(keys);
+    if (n == 2 && Object.HasKey(v, "tag") && Object.HasKey(v, "value")
+        && type(v.tag) == Type.Int && v.tag >= 0) {
+        p = _cbHead(buf, p, 6, v.tag);
+        return _cbEnc(v.value, buf, p, depth + 1, canon);
+    }
+    if (canon) { Array.Sort(keys, _cbKeyLess); }
+    p = _cbHead(buf, p, 5, n);
+    iter (i from 0 to n) {
+        let k = keys[i];
+        p = _cbStr(buf, p, k);
+        p = _cbEnc(v[k], buf, p, depth + 1, canon);
+        if (p < 0) { return -1; }
+    }
+    return p;
+}
+
+fn _cbEncode(value, canon: bool) {
+    let buf = Buffer.Create(64, 1);
+    let end: int = _cbEnc(value, buf, 0, 0, canon);
+    if (end < 0) { return nil; }
+    return Buffer.Slice(buf, 0, end);
+}
+
+// =============================================================================
+// Decoder - recursive descent over a byte block, depth capped (see the header).
+// One walker serves Decode and Diagnostic: with `diag` set every item returns
+// its diagnostic text instead of its value. Any failure sets st[_ERR] and
+// returns nil; every caller checks the flag after each child.
+// =============================================================================
+
+// The argument of an initial byte with additional info `ai` (0..27); sets the error flag on a reserved ai
+// (28..30) or a truncated argument. An 8-byte argument past int64 comes back negative.
+fn _cbArg(b: block, st: [int], ai: int): int {
+    if (ai < 24) { return ai; }
+    let pos: int = st[_P];
+    if (ai > 27) { st[_ERR] = 1; return 0; }
+    let w: int = 1 << (ai - 24);
+    if (w > st[_END] - pos) { st[_ERR] = 1; return 0; }
+    st[_P] = pos + w;
+    if (w == 1) { return b[pos]; }
+    if (w == 2) { return Buffer.ReadU16At(b, pos, true); }
+    if (w == 4) { return Buffer.ReadU32At(b, pos, true); }
+    return Buffer.ReadU64At(b, pos, true);
+}
+
+// Decimal of n read as an unsigned 64-bit integer.
+fn _cbUdec(n: int): string {
+    if (n >= 0) { return str(n); }
+    let q: int = (n >>> 1) / 5;
+    return str(q) + str(n - q * 10);
+}
+
+// Half-precision bits -> float; each product is exact (at most 11 significant bits times a power of two).
+fn _cbHalf(h: int): float {
+    let e: int = (h >> 10) & 31;
+    let m: int = h & 1023;
+    var v: float = 0.0;
+    if (e == 31) { v = (m == 0) ? Math.Infinity : Math.NaN; }
+    else if (e == 0) { v = float(m) * 5.9604644775390625e-8; }                 // m * 2^-24
+    else { v = float((1024 + m) << e) * 2.98023223876953125e-8; }               // (1024 + m) * 2^(e - 25)
+    if ((h & 32768) != 0) { v = -v; }
+    return v;
+}
+
+// A float in diagnostic notation: the shortest round-trip digits, with ".0" when there is no point.
+fn _cbFloatDiag(f: float): string {
+    if (Math.IsNaN(f)) { return "NaN"; }
+    if (!Math.IsFinite(f)) { return (f > 0.0) ? "Infinity" : "-Infinity"; }
+    let s: string = Json.Stringify(f);
+    if (String.IndexOf(s, ".") >= 0) { return s; }
+    let e: int = String.IndexOf(s, "e");
+    return String.Substr(s, 0, e) + ".0" + String.Substr(s, e, len(s) - e);
+}
+
+global _cbHexDigits: block = Buffer.FromString("0123456789abcdef");
+
+fn _cbStrDiag(b: block, p: int, n: int, major: int): string {
+    if (major == 3) { return Json.Stringify(Buffer.ToString(b, p, n)); }
+    let hx: block = _cbHexDigits;
+    let out: block = Buffer.Create(n * 2 + 3, 1);
+    out[0] = 104;                     // h'
+    out[1] = 39;
+    iter (i from 0 to n) {
+        let c: int = b[p + i];
+        out[2 + i * 2] = hx[c >> 4];
+        out[3 + i * 2] = hx[c & 15];
+    }
+    out[n * 2 + 2] = 39;
+    return Buffer.ToString(out);
+}
+
+// The chunks of an indefinite-length string, after its 5f/7f: definite strings of the same major type up
+// to the break.
+fn _cbChunks(b: block, st: [int], major: int, diag: bool) {
+    let parts = [];
+    while (true) {
+        let pos: int = st[_P];
+        if (pos >= st[_END]) { st[_ERR] = 1; return nil; }
+        let ib: int = b[pos];
+        st[_P] = pos + 1;
+        if (ib == 255) { break; }
+        if ((ib >> 5) != major || (ib & 31) == 31 || st[_ITEMS] <= 0) { st[_ERR] = 1; return nil; }
+        st[_ITEMS] = st[_ITEMS] - 1;                 // each chunk is one more string held
+        let n: int = _cbArg(b, st, ib & 31);
+        let p: int = st[_P];
+        if (st[_ERR] != 0 || n < 0 || n > st[_END] - p) { st[_ERR] = 1; return nil; }
+        st[_P] = p + n;
+        parts.Append(diag ? _cbStrDiag(b, p, n, major) : Buffer.ToString(b, p, n));
+    }
+    if (diag) {
+        if (len(parts) == 0) { return (major == 2) ? "''_" : "\"\"_"; }
+        return "(_ " + String.Join(parts, ", ") + ")";
+    }
+    let s = String.Join(parts, "");
+    return (major == 2) ? Buffer.FromString(s) : s;
+}
+
+// Array (major 4) or map (major 5) of n entries, n = -1 for indefinite length.
+fn _cbList(b: block, st: [int], depth: int, major: int, n: int, diag: bool) {
+    if (depth >= st[_DEPTH]) { st[_ERR] = 1; return nil; }
+    let isMap: bool = major == 5;
+    if (n > (st[_END] - st[_P]) / (isMap ? 2 : 1)) { st[_ERR] = 1; return nil; }   // each item takes a byte
+    let parts = [];
+    let obj = {};
+    var i: int = 0;
+    while (true) {
+        if (n >= 0) {
+            if (i >= n) { break; }
+        } else {
+            let pos: int = st[_P];
+            if (pos >= st[_END]) { st[_ERR] = 1; return nil; }
+            if (b[pos] == 255) { st[_P] = pos + 1; break; }
+        }
+        let k = _cbItem(b, st, depth + 1, diag);
+        if (st[_ERR] != 0) { return nil; }
+        if (isMap) {
+            let v = _cbItem(b, st, depth + 1, diag);
+            if (st[_ERR] != 0) { return nil; }
+            if (diag) {
+                parts.Append(k + ": " + v);
+            } else {
+                var key = k;
+                if (type(k) == Type.Int) { key = str(k); }
+                else if (type(k) != Type.String) { st[_ERR] = 1; return nil; }
+                if (Object.HasKey(obj, key)) { st[_ERR] = 1; return nil; }
+                obj[key] = v;
+            }
+        } else {
+            parts.Append(k);
+        }
+        i++;
+    }
+    if (!diag) { return isMap ? obj : parts; }
+    let ind: string = (n < 0) ? "_ " : "";
+    if (isMap) { return "{" + ind + String.Join(parts, ", ") + "}"; }
+    return "[" + ind + String.Join(parts, ", ") + "]";
+}
+
+// Major type 7: simple values and floats. ai 31 here is a break where an item was expected.
+fn _cbSimple(b: block, st: [int], ai: int, diag: bool) {
+    if (ai == 20) { return diag ? "false" : false; }
+    if (ai == 21) { return diag ? "true" : true; }
+    if (ai == 22) { return diag ? "null" : nil; }
+    if (ai == 23) { return diag ? "undefined" : nil; }
+    if (ai < 20) {
+        if (diag) { return "simple(" + str(ai) + ")"; }
+        st[_ERR] = 1;
+        return nil;
+    }
+    let pos: int = st[_P];
+    if (ai > 27) { st[_ERR] = 1; return nil; }
+    let w: int = 1 << (ai - 24);
+    if (w > st[_END] - pos) { st[_ERR] = 1; return nil; }
+    st[_P] = pos + w;
+    if (ai == 24) {
+        let sv: int = b[pos];
+        if (sv < 32 || !diag) { st[_ERR] = 1; return nil; }    // below 32 is malformed in two bytes
+        return "simple(" + str(sv) + ")";
+    }
+    var f: float = 0.0;
+    if (ai == 25) { f = _cbHalf(Buffer.ReadU16At(b, pos, true)); }
+    else if (ai == 26) { f = Buffer.ReadFloat32At(b, pos, true); }
+    else { f = Buffer.ReadFloat64At(b, pos, true); }
+    if (diag) { return _cbFloatDiag(f); }
+    return f;
+}
+
+fn _cbItem(b: block, st: [int], depth: int, diag: bool) {
+    let pos: int = st[_P];
+    if (pos >= st[_END] || st[_ITEMS] <= 0) { st[_ERR] = 1; return nil; }
+    st[_ITEMS] = st[_ITEMS] - 1;
+    let ib: int = b[pos];
+    st[_P] = pos + 1;
+    let major: int = ib >> 5;
+    let ai: int = ib & 31;
+    if (major == 7) { return _cbSimple(b, st, ai, diag); }
+    if (ai == 31) {
+        if (major == 2 || major == 3) { return _cbChunks(b, st, major, diag); }
+        if (major == 4 || major == 5) { return _cbList(b, st, depth, major, -1, diag); }
+        st[_ERR] = 1;                 // no indefinite int or tag
+        return nil;
+    }
+    let n: int = _cbArg(b, st, ai);
+    if (st[_ERR] != 0) { return nil; }
+    if (major == 0) {
+        if (diag) { return _cbUdec(n); }
+        if (n < 0) { st[_ERR] = 1; return nil; }
+        return n;
+    }
+    if (major == 1) {
+        if (diag) { return "-" + ((n == -1) ? "18446744073709551616" : _cbUdec(n + 1)); }
+        if (n < 0) { st[_ERR] = 1; return nil; }
+        return -1 - n;
+    }
+    if (major == 2 || major == 3) {
+        let p: int = st[_P];
+        if (n < 0 || n > st[_END] - p) { st[_ERR] = 1; return nil; }
+        st[_P] = p + n;
+        if (diag) { return _cbStrDiag(b, p, n, major); }
+        if (major == 2) { return Buffer.Slice(b, p, n); }
+        return Buffer.ToString(b, p, n);
+    }
+    if (major == 4 || major == 5) {
+        if (n < 0) { st[_ERR] = 1; return nil; }                 // a count past int64; -1 means indefinite
+        return _cbList(b, st, depth, major, n, diag);
+    }
+    if (depth >= st[_DEPTH]) { st[_ERR] = 1; return nil; }      // major 6, a tag
+    let inner = _cbItem(b, st, depth + 1, diag);
+    if (st[_ERR] != 0) { return nil; }
+    if (diag) { return _cbUdec(n) + "(" + inner + ")"; }
+    if (n < 0) { st[_ERR] = 1; return nil; }
+    return { tag: n, value: inner };
+}
+
+// Validate the options, normalise data to a byte block and walk it; nil on any failure.
+fn _cbRun(data, opts, diag: bool) {
+    var depth = _CB_MAX_DEPTH;
+    var items = 1000000;
+    var bytes = 67108864;
+    if (opts != nil) {
+        if (type(opts) != Type.Object) { return nil; }
+        depth = Object.TryGet(opts, "maxDepth", nil) ?? depth;     // a nil value counts as missing
+        items = Object.TryGet(opts, "maxItems", nil) ?? items;
+        bytes = Object.TryGet(opts, "maxBytes", nil) ?? bytes;
+        if (type(depth) != Type.Int || type(items) != Type.Int || type(bytes) != Type.Int) { return nil; }
+        if (depth < 0 || items < 0 || bytes < 0) { return nil; }
+    }
+    if (depth > _CB_MAX_DEPTH) { depth = _CB_MAX_DEPTH; }
+    if (items > _CB_MAX_ITEMS) { items = _CB_MAX_ITEMS; }
+    if (bytes > _CB_MAX_BYTES) { bytes = _CB_MAX_BYTES; }
+    let t = type(data);
+    if ((t != Type.String && t != Type.Block) || len(data) > bytes) { return nil; }
+    var b = nil;
+    if (t == Type.String) { b = Buffer.FromString(data); }
+    else {
+        b = Buffer.Create(0, 1);
+        Buffer.Append(b, data);                  // byte elements, whatever the block's element size
+        if (len(b) > bytes) { return nil; }
+    }
+    let st: [int] = [0, len(b), items, depth, 0];
+    let v = _cbItem(b, st, 0, diag);
+    if (st[_ERR] != 0 || st[_P] != st[_END]) { return nil; }
+    return v;
+}
+
+class Cbor {
+
+    // Encode(value) -> block | nil
+    fn static Encode(value) { return _cbEncode(value, false); }
+
+    // EncodeCanonical(value) -> block | nil  (deterministic: RFC 8949 4.2.1)
+    fn static EncodeCanonical(value) { return _cbEncode(value, true); }
+
+    // Decode(data) -> value | nil  (data: block or string)
+    fn static Decode(data) { return _cbRun(data, nil, false); }
+
+    // DecodeWith(data, { maxDepth, maxItems, maxBytes }) -> value | nil
+    fn static DecodeWith(data, opts) { return _cbRun(data, opts, false); }
+
+    // Diagnostic(data) -> string | nil  (RFC 8949 section 8)
+    fn static Diagnostic(data) { return _cbRun(data, nil, true); }
+
+    // Tag(n, value) -> { tag: n, value: value } | nil
+    fn static Tag(n, value) {
+        if (type(n) != Type.Int || n < 0) { return nil; }
+        return { tag: n, value: value };
+    }
+}
+
+export { Cbor };

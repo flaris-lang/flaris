@@ -426,7 +426,10 @@ back-edges and calls one call into the host may pass. Everything the call runs
 spends it — callbacks a builtin
 makes, fibers the script starts, detached ones too — and every
 `FlarisFunctionCall`, `FlarisFiberStep` and load starts with all of it again. A
-call made from inside one of your host functions shares its caller's.
+call made from inside one of your host functions shares its caller's. Work a
+single builtin does between two checkpoints is not counted: a loop that copies
+a growing array each pass (`a += x` copies the array) costs time in proportion
+to its size, up to what `maxSlabs` and `maxAlloc` let it hold.
 
 - **Spent, the script is stopped** with `Exception.Interrupted`, each fiber at
   its next checkpoint: every enclosing `finally` runs, no `catch` is offered
@@ -1242,21 +1245,30 @@ Two things are outside that guarantee, and both are yours to control:
   the object pool hits `opt.maxSlabs`, the allocation raises
   `Exception.OutOfMemory` out of one more slab that only the raise may use, so
   the script (and your call) sees an ordinary raise, and it is told again if it
-  exhausts the pool again. A script that catches it and keeps allocating until
-  that last slab is full as well is stopped like a spent budget: every enclosing
-  `finally` runs, no `catch` is offered the `OutOfMemory`, and your call returns
-  `FLARIS_ERR_RAISED`. Each such stop lets the pool grow one slab past the
-  ceiling. An allocation that would pass `opt.maxAlloc` is refused the same
-  way, as an ordinary `Exception.OutOfMemory`. Building that exception is never
-  refused, and neither is the rest of what the call that reached the ceiling
-  builds, so that one call can pass it by that much; an array, map or buffer the
-  script keeps does not grow past it. When the system itself refuses memory, the VM reports and exits —
+  exhausts the pool again. A `catch` runs with the pool still at its ceiling, so
+  it frees what the `try` built before it creates anything; otherwise its first
+  allocation raises `OutOfMemory` again. A script that catches it and keeps
+  allocating until that last slab is full as well is stopped like a spent
+  budget: every enclosing `finally` runs, no `catch` is offered the
+  `OutOfMemory`, and your call returns `FLARIS_ERR_RAISED`.
+  An allocation that would pass `opt.maxAlloc` is refused the same way, as an
+  ordinary `Exception.OutOfMemory`. Building that exception is never
+  refused, and neither is the rest of what the call that reached either ceiling
+  builds - a built-in that creates millions of objects finishes before its
+  exception reaches a `catch` - so that one call can pass it by that much; an
+  array, map or buffer the script keeps does not grow past it. The slabs the
+  pool takes past its ceiling, for such a call or a stop, go back to the OS
+  once nothing in them is live: at the script's next loop iteration or function
+  call after the exception is handled, or when your call returns (your next
+  one, when the call returned the raise). When the system itself refuses memory, the VM reports and exits —
   there is no memory left to build an exception in. Size `maxSlabs` and
   `maxAlloc` for your workload; the defaults are 1024 slabs and 64 GB.
 - **The signal handlers are opt-out.** With `installSignals` left on, a
   `SIGINT`, `SIGTERM` or `SIGHUP` that no script handler has claimed ends the
   process immediately (exit code 128 + signal number) with nothing torn down. Set
-  `opt.installSignals = FLARIS_OFF` to keep your own. The VM never handles
+  `opt.installSignals = FLARIS_OFF` to keep your own. A signal your process
+  ignores when the first host is created stays ignored until a script registers a
+  handler for it with `VM.OnSignal`. The VM never handles
   `SIGSEGV`: a fault inside it reaches your handler, or the default.
   Destroying the last host that installed them puts the dispositions they
   replaced back, so a signal afterwards reaches whatever handler you had before —

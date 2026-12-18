@@ -18,17 +18,17 @@ global testsRun    = 0;
 global testsFailed = 0;
 
 fn check(cond, msg) {
-    testsRun += 1;
+    testsRun++;
     if (!cond) {
-        testsFailed += 1;
+        testsFailed++;
         Console.WriteLine("FAIL: ", msg);
     }
 }
 
 fn checkEq(actual, expected, msg) {
-    testsRun += 1;
+    testsRun++;
     if (actual != expected) {
-        testsFailed += 1;
+        testsFailed++;
         Console.WriteLine("FAIL: ", msg, " expected=", expected, " got=", actual);
     }
 }
@@ -37,18 +37,18 @@ fn checkEq(actual, expected, msg) {
 global _calls = 0;
 
 fn _flaky() {
-    _calls += 1;
+    _calls++;
     if (_calls < 3) return { status: 503, headers: {}, body: "" };
     return { status: 200, headers: {}, body: "ok" };
 }
 
 fn _always500() {
-    _calls += 1;
+    _calls++;
     return { status: 500, headers: {}, body: "" };
 }
 
 fn _ioError() {
-    _calls += 1;
+    _calls++;
     return nil;   // transport failure
 }
 
@@ -187,6 +187,26 @@ fn test_stream_post_header_injection() {
     Stream.Close(l);
 }
 
+// A content type or method that would add a header or bend the request line
+// is refused before connecting.
+fn test_request_injection() {
+    Console.WriteLine("-- request line and Content-Type injection");
+    let l = Stream.Listen("tcp", 0, 16, "127.0.0.1");
+    let a: string = Stream.LocalAddr(l);
+    let url = "http://127.0.0.1:" + String.Substr(a, String.LastIndexOf(a, ":") + 1) + "/x";
+    let cases = [["POST", "text/plain\r\nX-Injected: 1", "a content type with CRLF"],
+                 ["POST", "text/plain\nX-Injected: 1", "a content type with LF"],
+                 ["GET /x HTTP/1.1\r\nX-Injected: 1\r\nX:", nil, "a method with CRLF"],
+                 ["GET /admin", nil, "a method with a space"]];
+    foreach (c in cases) {
+        checkEq(Http.Request(c[0], url, "x", c[1], nil, { timeoutMs: 300, keepAlive: false }), nil, c[2] + " is refused");
+        let s = Stream.Accept(l);
+        check(s == nil, "... before connecting");
+        if (s != nil) { Stream.Close(s); }
+    }
+    Stream.Close(l);
+}
+
 // ============================================================
 // Http.Retry
 // ============================================================
@@ -212,7 +232,7 @@ fn test_retry() {
     // custom retryOn: treat 404 as retryable, succeed on 2nd try
     _calls = 0;
     let r4 = Http.Retry(
-        fn() { _calls += 1; if (_calls < 2) return { status: 404, headers: {}, body: "" };
+        fn() { _calls++; if (_calls < 2) return { status: 404, headers: {}, body: "" };
                return { status: 200, headers: {}, body: "" }; },
         { attempts: 4, delayMs: 1, retryOn: fn(resp) { return resp != nil && resp.status == 404; } });
     checkEq(r4.status, 200, "custom retryOn drives retries");
@@ -220,7 +240,7 @@ fn test_retry() {
 
     // a 2xx is not retried by default
     _calls = 0;
-    let _r5 = Http.Retry(fn() { _calls += 1; return { status: 200, headers: {}, body: "" }; },
+    let _r5 = Http.Retry(fn() { _calls++; return { status: 200, headers: {}, body: "" }; },
                          { attempts: 3, delayMs: 1 });
     checkEq(_calls, 1, "successful response not retried");
 }
@@ -229,7 +249,7 @@ fn test_retry() {
 global _after = "";
 
 fn _limited() {
-    _calls += 1;
+    _calls++;
     if (_calls < 2) return { status: 429, headers: { "retry-after": _after }, body: "" };
     return { status: 200, headers: {}, body: "ok" };
 }
@@ -269,7 +289,7 @@ fn test_retry_after() {
     // Only 429 and 503 carry the meaning; a 500's Retry-After is not waited for.
     _calls = 0;
     let t0 = Time.Millis();
-    Http.Retry(fn() { _calls += 1; return { status: 500, headers: { "retry-after": "1" }, body: "" }; },
+    Http.Retry(fn() { _calls++; return { status: 500, headers: { "retry-after": "1" }, body: "" }; },
                { attempts: 2, delayMs: 1 });
     check(Time.Millis() - t0 < 400, "a 500's Retry-After is not waited for");
     return 0;
@@ -391,7 +411,7 @@ fn async peerServe(l) {
     while (Stream.WaitReadable(l, 10000) == true) {
         let c = Stream.Accept(l);
         if (c != nil) {
-            peerAccepted += 1;
+            peerAccepted++;
             Fiber.Run(fn() { peerConnection(c); });
         }
     }
@@ -487,6 +507,18 @@ fn async test_pool_framing() {
     checkEq(await getBody("/len"), "hello", "still in step after every framing");
     checkEq(peerAccepted - before, 1, "one connection carried all of them");
     checkEq(Http.PoolStats().idle, 1, "and waits idle in the pool");
+
+    // A chunk size of 16 or more hex digits would wrap the int to 0 or a small size.
+    route("/hex15", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n00000000000000a\r\n0123456789\r\n0\r\n\r\n");
+    route("/hexwrap0", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\nabcdefghij");
+    peerDrop["/hexwrap0"] = true;
+    route("/hexwrap5", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000005\r\nabcde\r\n0\r\n\r\n");
+    peerDrop["/hexwrap5"] = true;
+    checkEq(await getBody("/hex15"), "0123456789", "a chunk size of 15 hex digits");
+    checkEq(await getBody("/hexwrap0"), nil, "a chunk size that wraps to 0 is malformed, not an empty body");
+    checkEq(await getBody("/hexwrap5"), nil, "a chunk size that wraps to 5 is malformed");
+    let hs = await Http.OpenAsync("GET", peerBase + "/hexwrap5");
+    check(hs.Chunk() == nil && hs.Error() == "malformed", "... also on a stream");
     return 0;
 }
 
@@ -568,7 +600,7 @@ fn async test_pool_bounds() {
     iter (i from 0 to 6) { Array.Append(fibers, Http.GetAsync(peerBase + "/slow")); }
     let rs = Fiber.AwaitAll(fibers);
     var good = 0;
-    foreach (r in rs) { if (r != nil && r.body == "x") { good += 1; } }
+    foreach (r in rs) { if (r != nil && r.body == "x") { good++; } }
     checkEq(good, 6, "six concurrent requests answered");
     let opened = peerAccepted - before;
     check(opened >= 1 && opened <= 6, "no more connections than requests");
@@ -804,7 +836,7 @@ fn async test_streaming() {
 global sseServed = 0;
 
 fn sseEvents(c) {
-    sseServed += 1;
+    sseServed++;
     let resume = String.Contains(peerLastHead, "last-event-id: 1");
     let body = (sseServed == 1) ? "retry: 20\nid: 1\ndata: a\n\n"
              : (resume ? "id: 2\ndata: b\n\nid: 3\ndata: c\n\n" : "data: lost\n\n");
@@ -866,6 +898,7 @@ fn test_proxy_selection() {
     checkEq(proxyOf("https://example.com/", nil), nil, "http_proxy is not used for https");
     checkEq(proxyOf("http://localhost:8080/", nil), nil, "localhost is never sent to an environment proxy");
     checkEq(proxyOf("http://127.0.0.1/", nil), nil, "nor 127.0.0.1");
+    checkEq(proxyOf("http://127.evil.example/", nil).host, "proxy.test", "a host name starting 127. is no loopback");
     checkEq(proxyOf("http://example.com/", { proxy: false }), nil, "proxy: false");
     checkEq(proxyOf("http://127.0.0.1/", { proxy: "http://other:1" }).host, "other", "an explicit proxy covers loopback too");
     Os.SetEnv("no_proxy", "example.com");
@@ -952,6 +985,38 @@ fn async test_size_cap() {
     route("/someheaders", "HTTP/1.1 200 OK\r\n" + String.Repeat("X-A: b\r\n", 900) + "Content-Length: 2\r\n\r\nok");
     let some = await Http.RequestAsync("GET", peerBase + "/someheaders");
     check(some != nil && some.status == 200, "900 header lines are fine");
+
+    let half = String.Repeat("a", 600000);
+    route("/bighead", "HTTP/1.1 200 OK\r\nX-A: " + half + "\r\nX-B: " + half + "\r\nContent-Length: 2\r\n\r\nok");
+    check(await Http.RequestAsync("GET", peerBase + "/bighead") == nil, "a head of over 1 MiB fails");
+    route("/fullhead", "HTTP/1.1 200 OK\r\nX-A: " + String.Repeat("a", 1000000) + "\r\nContent-Length: 2\r\n\r\nok");
+    let full = await Http.RequestAsync("GET", peerBase + "/fullhead");
+    check(full != nil && len(full.headers["x-a"]) == 1000000, "a head just under 1 MiB is fine");
+    route("/folded", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-F: a\r\n  b \r\n \r\n\tc\r\nX-G: d\r\n e\r\n\r\nok");
+    let fo = await Http.RequestAsync("GET", peerBase + "/folded");
+    checkEq(fo.headers["x-f"], "a b c", "obs-fold lines join the value, one space each");
+    checkEq(fo.headers["x-g"], "d e", "... also on the last header");
+
+    // Line and Event hold one line or event; without maxBodyBytes it may not pass 64 MiB.
+    peerHandlers["/longline"] = endlessLine;
+    peerDrop["/longline"] = true;
+    let ls = await Http.OpenAsync("GET", peerBase + "/longline");
+    let line = ls.Line();
+    check(line == nil, "Line: a line past 64 MiB is not handed out (got " + str(line == nil ? 0 : len(line)) + " bytes)");
+    checkEq(ls.Error(), "too large", "... the stream fails \"too large\"");
+    let es = await Http.OpenAsync("GET", peerBase + "/longline");
+    check(es.Event() == nil, "Event: an event past 64 MiB is not handed out");
+    checkEq(es.Error(), "too large", "... the stream fails \"too large\"");
+    return 0;
+}
+
+// "data: " and then just over 64 MiB of "z" with no line end, until the client hangs up.
+fn endlessLine(c) {
+    Fiber.Await(Stream.WriteAsync(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: "));
+    let piece = String.Repeat("z", 65536);
+    iter (i from 0 to 1025) {
+        if (Fiber.Await(Stream.WriteAsync(c, piece)) == nil) { break; }
+    }
     return 0;
 }
 
@@ -962,6 +1027,7 @@ fn async Main() {
     test_cookiejar();
     test_multipart();
     test_stream_post_header_injection();
+    test_request_injection();
     test_retry();
     test_retry_after();
     test_transport_timeout();

@@ -1,5 +1,9 @@
-// Zip.fls - ZIP archive reading and writing.
+// Zip.fls - ZIP archives - read and write. Container (local headers, central directory, EOCD) built in
+//   Flaris; entry payloads use the built-in Compress DEFLATE codec. Interoperates with standard ZIP tools.
+//   Classes: Archive, ZipReader, ZipWriter.
 // Version: 1.0
+// Category: zip
+// Keywords: compression archive compress unzip
 //
 // The ZIP container - local headers, the central directory and the end-of-
 // central-directory record - is parsed and built here in Flaris, and entry
@@ -49,9 +53,12 @@
 //
 // ExtractAll(dir, opts?) checks the archive against two limits before it
 // writes anything, and returns -1 (writing nothing) when it is over either:
-//   maxBytes   - the files' sizes together (default 4 GiB). A few KB of ZIP
-//                can name the same compressed data from thousands of entries.
+//   maxBytes   - the files' sizes together, each the larger of its stored and
+//                unpacked size (default 4 GiB). A few KB of ZIP can name the
+//                same compressed data from thousands of entries.
 //   maxEntries - the number of files (default: no limit beyond the format's)
+// It also skips, as unsafe, a name over ZIP_MAX_NAME (4096) bytes: no
+// filesystem takes a longer path.
 //
 // Both reading and writing hold the whole archive in memory, so the practical
 // ceiling is well under the format's - which is also why ZIP64 would buy
@@ -82,6 +89,7 @@ const MAX_U32     = 4294967295;
 const MAX_ENTRIES = 65535;
 const EOCD_MIN    = 22;
 const ZIP_MAX_EXTRACT = 4294967296;   // ExtractAll's default maxBytes: 4 GiB
+const ZIP_MAX_NAME = 4096;            // the longest entry name ExtractAll writes
 
 // ---------------------------------------------------------------------------
 //  Helpers
@@ -169,7 +177,7 @@ fn _zipFindEocd(buf: block): int {
         if (buf[i] == 0x50 && buf[i + 1] == 0x4B && buf[i + 2] == 0x05 && buf[i + 3] == 0x06) {
             return i;
         }
-        i = i - 1;
+        i--;
     }
     return -1;
 }
@@ -247,7 +255,8 @@ fn _zipReadEntry(buf: block, e: object): block {
     let raw = Buffer.Slice(buf, dataOff, e.CompressedSize);
     if (e._method == METHOD_STORE)   return _zipVerify(raw, e);
     if (e._method != METHOD_DEFLATE) return nil;
-    return _zipVerify(Inflate.Raw(raw, e.Size), e);
+    // Inflate takes an expected 0 as unknown and decodes up to its cap; 1 fits an empty entry.
+    return _zipVerify(Inflate.Raw(raw, Math.Max(e.Size, 1)), e);
 }
 
 // The central directory states both the uncompressed length and a CRC-32 of the
@@ -278,7 +287,7 @@ fn _zipVerify(data: block, e: object): block {
 // every byte, but the filesystem stops at the NUL, so "evil.sh\0.png" would
 // list as a .png and be written as evil.sh.
 fn _zipSafeRel(name: string): string {
-    if (name == nil || len(name) == 0) return nil;
+    if (name == nil || len(name) == 0 || len(name) > ZIP_MAX_NAME) return nil;
     if (String.IndexOfAnyFrom(name, _zipNul(), 0) >= 0) return nil;
 
     // Archives written on Windows store "\\" separators. Normalising both ways
@@ -330,7 +339,7 @@ fn _zipCrossesSymlink(root: string, rel: string): bool {
     var i = 0;
     while (i < n - 1) {
         cur = cur + "/" + segs[i];
-        i += 1;
+        i++;
         let st = File.Stat(cur);
         if (st != nil && st.IsSymlink) return true;
     }
@@ -357,6 +366,7 @@ fn _zipEnsureParent(path: string): int {
 class ZipReader {
     let _buf = nil;
     let _entries = nil;
+    let _byName = nil;
     let _skipped = 0;
 
     fn Constructor(data: block) {
@@ -373,6 +383,9 @@ class ZipReader {
         if (this._entries == nil) {
             let e = _zipParse(this._buf);
             this._entries = e == nil ? [] : e;
+            // Of two entries with one name, Read and Extract take the first.
+            this._byName = {};
+            foreach (x in this._entries) { if (!(x.Name in this._byName)) { this._byName[x.Name] = x; } }
         }
         return 0;
     }
@@ -398,20 +411,16 @@ class ZipReader {
     // Payload of one entry by exact name; nil when absent or unreadable.
     fn Read(name: string): block {
         this._ensure();
-        foreach (e in this._entries) {
-            if (e.Name == name) { return _zipReadEntry(this._buf, e); }
-        }
-        return nil;
+        let e = this._byName[name];
+        return e == nil ? nil : _zipReadEntry(this._buf, e);
     }
 
     // Write one entry to `dest`, creating intermediate directories, and restore
     // the entry's modification time and executable bit.
     fn Extract(name: string, dest: string): bool {
         this._ensure();
-        foreach (e in this._entries) {
-            if (e.Name == name) { return this._writeEntry(e, dest); }
-        }
-        return false;
+        let e = this._byName[name];
+        return e != nil && this._writeEntry(e, dest);
     }
 
     // Shared tail of Extract and ExtractAll: decode, write, restore metadata.
@@ -442,8 +451,8 @@ class ZipReader {
     // first one twice.
     //
     // -1, with nothing written, when the files are over opts.maxBytes or
-    // opts.maxEntries (see the header). The sizes checked are the ones each
-    // entry is verified against when it is read, so an entry cannot exceed its own.
+    // opts.maxEntries (see the header). An entry is read only up to the sizes
+    // checked, so the work done stays within maxBytes too.
     fn ExtractAll(dir: string, opts?): int {
         this._ensure();
         this._skipped = 0;
@@ -453,8 +462,8 @@ class ZipReader {
         var files = 0;
         foreach (e in this._entries) {
             if (e.IsDir) { continue; }
-            total = total + e.Size;
-            files = files + 1;
+            total = total + Math.Max(e.Size, e.CompressedSize);
+            files++;
         }
         if (total > maxBytes || (maxEntries >= 0 && files > maxEntries)) return -1;
         let root = Path.Resolve(dir);
@@ -465,17 +474,17 @@ class ZipReader {
             if (e.IsDir) { continue; }
 
             let rel = _zipSafeRel(e.Name);
-            if (rel == nil) { this._skipped = this._skipped + 1; continue; }
+            if (rel == nil) { this._skipped++; continue; }
 
             // Second line of defence: the segment filter is purely lexical, so
             // confirm the path it produced really does resolve inside the root.
             let dest = Path.Resolve(Path.Combine(root, rel));
             if (dest == nil || !_zipIsUnder(dest, root)) {
-                this._skipped = this._skipped + 1;
+                this._skipped++;
                 continue;
             }
             if (_zipCrossesSymlink(root, rel)) {
-                this._skipped = this._skipped + 1;
+                this._skipped++;
                 continue;
             }
             // A symlink already sitting at the entry's own path would be
@@ -483,7 +492,7 @@ class ZipReader {
             let st = File.Stat(dest);
             if (st != nil && st.IsSymlink) { File.Delete(dest); }
 
-            if (this._writeEntry(e, dest)) { n = n + 1; }
+            if (this._writeEntry(e, dest)) { n++; }
         }
         return n;
     }
@@ -619,7 +628,7 @@ class ZipWriter {
             if (st == nil) { continue; }
             if (st.IsSymlink && !follow) { continue; }
             if (filter != nil && !filter(childRel, st)) { continue; }
-            if (this.AddFile(prefix + childRel, childAbs) == 0) { n = n + 1; }
+            if (this.AddFile(prefix + childRel, childAbs) == 0) { n++; }
         }
 
         foreach (nm in Directory.ListDirs(abs)) {

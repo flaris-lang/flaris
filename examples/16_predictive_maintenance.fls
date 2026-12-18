@@ -1,0 +1,178 @@
+// 16_predictive_maintenance.fls
+// Predictive maintenance on the edge device itself: a pump's bearing watched for 60 hours while a defect in its outer
+// race starts and grows.
+//
+//   flarisvm --libs=./libs examples/16_predictive_maintenance.fls
+//
+// Every hour the monitor asks the pump's vibration transmitter for a capture over Modbus TCP and computes six features
+// from it, the spectrum with Signals' FFT. A classifier trained in Python and exported as ONNX
+// (models/train_bearing_model.py) says whether the bearing is damaged. A Kalman filter follows the share of vibration
+// energy above 2 kHz, where a damaged bearing rings; its slope says how many hours are left before the danger limit.
+//
+// The transmitter is simulated in this process, from the physics the model was trained on, so the true damage is
+// known and printed alongside. Against a real one, point ModbusClient.Tcp at it; nothing else changes.
+
+import { ModbusClient, ModbusServer } from library("Modbus", "1.0");
+import { Signals } from library("Signals", "1.0");
+import { Kalman } from library("Control", "1.0");
+import { Onnx } from library("Onnx", "1.0");
+import { Util } from library("Util", "1.0");
+
+const FS = 12800.0;        // the transmitter samples at 12.8 kHz,
+const N = 2048;            // 2048 samples (0.16 s) a capture, in 1/1000 g per holding register
+const SHAFT = 25.0;        // 1500 rpm
+const BPFO = 89.5;         // the outer race's defect frequency: 3.58 x shaft speed
+const RES = 3000.0;        // the resonance each impact on the defect rings, Hz,
+const TAU = 0.0008;        // and how fast that ring decays, s
+const HOURS = 60;
+const DANGER = 0.4;        // the share of vibration energy above 2 kHz at which the pump must stop
+
+// The model train_bearing_model.py wrote (models/bearing_model.onnx), inline so the example runs from any directory.
+// An application loads the file: Onnx.Load("bearing_model.onnx").
+const MODEL_B64 = "CAcSFnRyYWluX2JlYXJpbmdfbW9kZWwucHk6nwUKHwoIZmVhdHVyZXMKBG1lYW4SCGNlbnRlcmVkIgNTdWIKHAoIY2VudGVyZWQKA3N0ZBIGc2NhbGVkIgNEaXYKKAoGc2NhbGVkCgJXMQoCYjESAWgiBEdlbW0qDQoGdHJhbnNCGAGgAQIKDAoBaBIBYSIEVGFuaAojCgFhCgJXMgoCYjISAXoiBEdlbW0qDQoGdHJhbnNCGAGgAQIKHAoBehIBcCIHU29mdG1heCoLCgRheGlzGAGgAQISB2JlYXJpbmcqJAgGEAFCBG1lYW5KGMtoT74mKRxAqfZNQLhxVD9//uc8UTkRPiojCAYQAUIDc3RkShhd8ug9lHczP2e9aD+cycQ95J/qO4LNuD0qzQEICAgGEAFCAlcxSsAB3ugdP5tfDr8wRee7f6R2v+S/nz5jeiY/moNDP5I6Nj8+09Y95I6Lv+qQuj4uwkg/Rt+WvlCQzL5m7sM81z4+P0Ozi730hSq+z0Q3P19J/j7oMhA/FX6hPUFC9T6QEJU/j+GLvmg1hT0VtyU+0lfUP3LhKD9XOAHAUN4gP6cmTb+PoLc+gxzHv0y7DL6iEOE/wiXPvQ7qAz+6wjI/rPHuv9Mwlb8qoLI/wmOZP7hQ773fyMw+7jngv2NN7D6jku4/KioICBABQgJiMUogvoVJPxYBBUCiTze/ckjXP00l578UpuY/QpsLQOKJQUAqTAgCCAgQAUICVzJKQGU2Lb+PgYm/W969PjFD/7+1t6Q/74q/v3cfw78YsCDAFM1mP05QwD/lw9++g776P7LB3L90xBI/AEEGQDh8RUAqEggCEAFCAmIySgjZnqi+2Z6oPlobCghmZWF0dXJlcxIPCg0IARIJCgMSAU4KAggGYhQKAXASDwoNCAESCQoDEgFOCgIIAkIECgAQDQ==";
+
+// ---------------------------------------------------------------------------------------------------------------------
+//  The transmitter (simulated): a write to holding register 0 takes a capture into registers 1..N.
+
+global gDevice = nil;
+
+// How damaged the bearing is at hour h: sound until hour 18, then a spall that grows.
+fn severity(h: int): float {
+    if (h < 18) { return 0.0; }
+    return Math.Pow((h - 18) / 36.0, 1.6);
+}
+
+// One capture in g: shaft and 2x running speed under a varying load, noise, and for a damaged bearing a decaying ring at
+// each impact on the defect.
+fn vibration(sev: float, rng): [float] {
+    let x: [float] = Array.Create(N, Type.Float);
+    let load = 0.8 + 0.4 * rng.NextFloat();
+    let p1 = 2.0 * Math.PI * rng.NextFloat();
+    let p2 = 2.0 * Math.PI * rng.NextFloat();
+    iter (i from 0 to N) {
+        let t = i / FS;
+        x[i] = load * (Math.Sin(2.0 * Math.PI * SHAFT * t + p1) + 0.3 * Math.Sin(4.0 * Math.PI * SHAFT * t + p2))
+             + 0.25 * rng.NextNormal();
+    }
+    if (sev > 0.0) {
+        var tk = rng.NextFloat() / BPFO;
+        while (tk < N / FS) {
+            let hit = tk + rng.NextNormal() * 0.01 / BPFO;
+            let i0 = Math.Max(0, int(Math.Ceil(hit * FS)));
+            iter (i from i0 to Math.Min(N, i0 + int(5.0 * TAU * FS))) {
+                let dt = i / FS - hit;
+                x[i] += 4.0 * sev * Math.Exp(-dt / TAU) * Math.Sin(2.0 * Math.PI * RES * dt);
+            }
+            tk += 1.0 / BPFO;
+        }
+    }
+    return x;
+}
+
+// The transmitter's Modbus handler: sees every request before the register map does.
+fn transmitter(_unit, pdu) {
+    if (pdu[0] == 6 && Buffer.ReadU16At(pdu, 1, true) == 0) {           // write single register 0: capture
+        let hour = Buffer.ReadU16At(pdu, 3, true);
+        let x = vibration(severity(hour), Random.New(7000 + hour));
+        let regs = gDevice.HoldingRegisters;
+        iter (i from 0 to N) { regs[1 + i] = (u16)int(Math.Round(x[i] * 1000.0)); }
+    }
+    return nil;                                                         // the write itself: the register map's
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+//  The monitor
+
+// A capture over Modbus: trigger it, then read the buffer 125 registers (the most one request carries) at a time.
+fn readCapture(plc, hour: int): [float] {
+    plc.WriteSingleRegister(0, hour);
+    let x: [float] = Array.Create(N, Type.Float);
+    var at = 0;
+    while (at < N) {
+        let n = Math.Min(125, N - at);
+        let regs = plc.ReadHoldingRegisters(1 + at, n);
+        iter (i from 0 to n) { x[at + i] = (i16)regs[i] / 1000.0; }
+        at += n;
+    }
+    return x;
+}
+
+// log RMS, kurtosis, crest factor, and the share of spectral power below 500 Hz, 500-2000 Hz and above 2 kHz: the
+// features the model was trained on, computed as train_bearing_model.py computes them.
+fn features(sig, x: [float]): array {
+    var mean = 0.0;
+    var sq = 0.0;
+    var peak = 0.0;
+    iter (i from 0 to N) { mean += x[i]; sq += x[i] * x[i]; peak = Math.MaxF(peak, Math.AbsF(x[i])); }
+    mean = mean / N;
+    let rms = Math.Sqrt(sq / N);
+    var m2 = 0.0;
+    var m4 = 0.0;
+    iter (i from 0 to N) { let d = x[i] - mean; m2 += d * d; m4 += d * d * d * d; }
+    m2 = m2 / N;
+    let power = sig.PowerSpectrum(sig.FFT(x));
+    var low = 0.0;
+    var mid = 0.0;
+    var high = 0.0;
+    iter (k from 1 to N / 2) {
+        let hz = k * FS / N;
+        if (hz < 500.0) { low += power[k]; } else if (hz < 2000.0) { mid += power[k]; } else { high += power[k]; }
+    }
+    let total = low + mid + high;
+    return [Math.Log(rms), m4 / N / (m2 * m2), peak / rms, low / total, mid / total, high / total];
+}
+
+fn Main() {
+    gDevice = new ModbusServer({ holdingRegisters: 1 + N, handler: transmitter });
+    let port = gDevice.ListenTcp(0, "127.0.0.1");
+    let plc = ModbusClient.Tcp("127.0.0.1", port, { unit: 1, timeoutMs: 2000 });
+
+    let model = Onnx.Parse(Util.Base64DecodeBlock(MODEL_B64));
+    let sig = new Signals();
+
+    // The trend of the high-frequency share: level and slope per hour, measured with a variance of 2e-4; the slope may
+    // change by about 0.003 an hour.
+    let kf = new Kalman(2, 1);
+    kf.SetTransition([1.0, 1.0, 0.0, 1.0]);
+    kf.SetProcessNoise([1e-6, 0.0, 0.0, 1e-5]);
+    kf.SetMeasurementNoise([2e-4]);
+
+    Console.WriteLine("hour  damage  p(damaged)  share > 2 kHz  trend/h  hours to danger");
+    var streak = 0;
+    var detected = -1;
+    var warned = -1;
+    var stopped = -1;
+    iter (hour from 0 to HOURS) {
+        let f = features(sig, readCapture(plc, hour));
+        let p = model.Run({ features: { shape: [1, 6], data: f } })["p"].data[1];
+        let share = f[5];
+        if (hour == 0) { kf.SetState([share, 0.0]); kf.SetCovariance([2e-4, 0.0, 0.0, 1e-4]); }
+        else { kf.Predict(); kf.Update([share]); }
+        let level = kf.State()[0];
+        let slope = kf.State()[1];
+        streak = p > 0.5 ? streak + 1 : 0;
+        let confirmed = detected < 0 && streak == 3;
+        if (confirmed) { detected = hour; }
+        // Time left, once there is damage to extrapolate: the trend's level and slope projected to the limit.
+        let left = detected >= 0 && slope > 0.0 && level < DANGER ? (DANGER - level) / slope : -1.0;
+        var event = "";
+        if (confirmed) { event = "  << bearing damage confirmed (3 captures in a row)"; }
+        else if (detected >= 0 && warned < 0 && left >= 0.0 && left < 12.0) { warned = hour; event = "  << plan the bearing change"; }
+        else if (stopped < 0 && level >= DANGER) { stopped = hour; event = "  << DANGER: stop the pump"; }
+
+        if (hour % 3 == 0 || event != "") {
+            Console.WriteLine(String.Format("{0,4}{1,8:F2}{2,12:F3}{3,15:F3}{4,9:F4}{5,17}", hour, severity(hour), p,
+                                            share, slope, left < 0.0 ? "-" : String.Format("{0:F1}", left)) + event);
+        }
+        if (stopped >= 0) { break; }
+    }
+    plc.Close();
+    gDevice.Stop();
+
+    Console.WriteLine("");
+    Console.WriteLine("The defect started at hour 18 (true damage 0.00 until then).");
+    Console.WriteLine("Confirmed at hour " + str(detected) + ", maintenance planned at hour " + str(warned) + ".");
+    if (stopped >= 0) { Console.WriteLine("Danger limit reached at hour " + str(stopped) + ": " + str(stopped - warned) + " hours of warning."); }
+    else { Console.WriteLine("Danger limit not reached in " + str(HOURS) + " hours."); }
+    return 0;
+}

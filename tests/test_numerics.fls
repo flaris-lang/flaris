@@ -10,20 +10,20 @@ global failed = 0;
 fn assert(name: string, cond: bool) {
     if (cond) {
         Console.WriteLine("[PASS] " + name);
-        passed += 1;
+        passed++;
     } else {
         Console.WriteLine("[FAIL] " + name);
-        failed += 1;
+        failed++;
     }
 }
 
 fn assertClose(name: string, a: float, b: float, tol: float) {
     if (Math.AbsF(a - b) <= tol) {
         Console.WriteLine("[PASS] " + name);
-        passed += 1;
+        passed++;
     } else {
         Console.WriteLine("[FAIL] " + name + "  got=" + str(a) + "  want=" + str(b));
-        failed += 1;
+        failed++;
     }
 }
 
@@ -123,6 +123,164 @@ fn test_interpolation(nm: Numerics) {
     assertClose("Interp clampR", nm.Interp(xs, ys, 9.0), 30.0, 1e-9);
 }
 
+fn test_fitting(nm: Numerics) {
+    Console.WriteLine("=== Spline & PolyFit ===");
+    // Natural spline through (0,0), (1,1), (2,0): m1 = -3, so S(0.5) = 0.5 + 0.375·3/6 = 0.6875.
+    let sp = nm.Spline([0.0, 1.0, 2.0], [0.0, 1.0, 0.0]);
+    assertClose("Spline known value", nm.SplineAt(sp, 0.5), 0.6875, 1e-12);
+    assertClose("Spline symmetric", nm.SplineAt(sp, 1.5), 0.6875, 1e-12);
+    assertClose("Spline at a knot", nm.SplineAt(sp, 1.0), 1.0, 1e-12);
+    assertClose("Spline clamps left", nm.SplineAt(sp, -3.0), 0.0, 1e-12);
+    assertClose("Spline clamps right", nm.SplineAt(sp, 9.0), 0.0, 1e-12);
+    let lin = nm.Spline([0, 1, 3, 4], [1, 3, 7, 9]);      // a line (int input): the spline is the line
+    assertClose("Spline of a line", nm.SplineAt(lin, 2.25), 5.5, 1e-12);
+    assertClose("Spline of two points", nm.SplineAt(nm.Spline([0.0, 2.0], [1.0, 5.0]), 0.5), 2.0, 1e-12);
+    let kx = [];
+    let ky = [];
+    iter(i from 0 to 17) { let x: float = i * Math.PI / 16.0; Array.Append(kx, x); Array.Append(ky, Math.Sin(x)); }
+    let ss = nm.Spline(kx, ky);
+    let worst: float = 0.0;
+    iter(i from 0 to 100) { let x: float = i * Math.PI / 100.0; let e: float = Math.AbsF(nm.SplineAt(ss, x) - Math.Sin(x)); if (e > worst) { worst = e; } }
+    assert("Spline of sin within 1e-4 (" + str(worst) + ")", worst < 1e-4);
+    assert("Spline not ascending -> nil", nm.Spline([0.0, 2.0, 1.0], [1.0, 2.0, 3.0]) == nil);
+    assert("Spline one point -> nil", nm.Spline([1.0], [1.0]) == nil);
+    assertClose("SplineAt nil", nm.SplineAt(nil, 1.0), 0.0, 0.0);
+
+    let q = nm.PolyFit([0.0, 1.0, 2.0, 3.0, 4.0], [3.0, 2.5, 3.0, 4.5, 7.0], 2);   // exactly 3 - x + 0.5x²
+    assertClose("PolyFit c0", q[0], 3.0, 1e-12);
+    assertClose("PolyFit c1", q[1], -1.0, 1e-12);
+    assertClose("PolyFit c2", q[2], 0.5, 1e-12);
+    let xs = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+    let ys = [1.1, 2.9, 5.2, 7.1, 8.8, 11.2];
+    let line = nm.PolyFit(xs, ys, 1);
+    let lr = new Stats().LinearRegression(xs, ys);
+    assertClose("PolyFit degree 1 = OLS slope", line[1], lr.slope, 1e-12);
+    let years = [];
+    let vals = [];
+    iter(i from 0 to 21) { let x: float = 2000.0 + i; Array.Append(years, x); Array.Append(vals, 0.5 * (x - 2010.0) * (x - 2010.0) + 3.0); }
+    let yc = nm.PolyFit(years, vals, 2);                     // x around 2000: the columns differ by 1e6
+    assertClose("PolyFit large x predicts", nm.EvalPoly(yc, 2013.5), 0.5 * 3.5 * 3.5 + 3.0, 1e-6);
+    assert("PolyFit too few points -> []", len(nm.PolyFit([1.0, 2.0], [1.0, 2.0], 2)) == 0);
+    assert("PolyFit repeated x -> []", len(nm.PolyFit([1.0, 1.0, 1.0], [1.0, 2.0, 3.0], 1)) == 0);
+}
+
+fn ode_osc(_t: float, y: array): array { return [y[1], -y[0]]; }            // y'' = -y
+fn ode_decay(_t: float, y: array): array { return [-2.0 * y[0]]; }
+fn ode_grow(_t: float, y: array): array { return [y[0]]; }
+fn ode_logistic(_t: float, y: array): array { return [y[0] * (1.0 - y[0])]; }
+fn ode_blowup(_t: float, y: array): array { return [y[0] * y[0]]; }         // y = 1/(1-t): singular at t = 1
+fn ode_forced(t: float, y: array): array { return [Math.Cos(t), 1]; }       // uses t; int slope
+fn ode_bad(_t: float, _y: array): array { return [1.0]; }
+
+// |y(T) - (cos T, -sin T)| for the oscillator started at (1, 0)
+fn oscErr(sol: object): float {
+    let k: int = len(sol.t) - 1;
+    let T: float = sol.t[k];
+    return Math.MaxF(Math.AbsF(sol.y[k][0] - Math.Cos(T)), Math.AbsF(sol.y[k][1] + Math.Sin(T)));
+}
+
+fn test_ode(nm: Numerics) {
+    Console.WriteLine("=== ODE ===");
+    let r = nm.OdeRk4(ode_osc, 0.0, [1.0, 0.0], 2.0 * Math.PI, 200);
+    assert("Rk4 ok and steps + 1 points", r.ok && len(r.t) == 201 && len(r.y) == 201);
+    assertClose("Rk4 ends at t1", r.t[200], 2.0 * Math.PI, 0.0);
+    let e200: float = oscErr(r);
+    let e400: float = oscErr(nm.OdeRk4(ode_osc, 0.0, [1.0, 0.0], 2.0 * Math.PI, 400));
+    assert("Rk4 oscillator within 1e-7 (" + str(e200) + ")", e200 < 1e-7);
+    assert("Rk4 is 4th order (ratio " + str(e200 / e400) + ")", e200 / e400 > 14.0 && e200 / e400 < 18.0);
+    let d = nm.OdeRk4(ode_decay, 0.0, [1], 1.0, 50);                          // int y0
+    assertClose("Rk4 decay e^-2", d.y[50][0], Math.Exp(-2.0), 1e-7);
+    let fo = nm.OdeRk4(ode_forced, 0.0, [0.0, 0.0], 1.5, 30);
+    assertClose("Rk4 t-dependent f", fo.y[30][0], Math.Sin(1.5), 1e-8);
+    assertClose("Rk4 int slope", fo.y[30][1], 1.5, 1e-12);
+    let bad = nm.OdeRk4(ode_bad, 0.0, [1.0, 2.0], 1.0, 10);
+    assert("Rk4 wrong shape -> not ok", !bad.ok && len(bad.t) == 1);
+    assert("Rk4 no steps -> not ok", !nm.OdeRk4(ode_decay, 0.0, [1.0], 1.0, 0).ok);
+
+    let a = nm.OdeRk45(ode_osc, 0.0, [1.0, 0.0], 10.0, 1e-8);
+    let k: int = len(a.t) - 1;
+    assert("Rk45 ok", a.ok);
+    assertClose("Rk45 ends at t1 exactly", a.t[k], 10.0, 0.0);
+    assert("Rk45 oscillator within 1e-6 (" + str(oscErr(a)) + ")", oscErr(a) < 1e-6);
+    let up: bool = true;
+    iter(i from 1 to len(a.t)) { if (a.t[i] <= a.t[i - 1]) { up = false; } }
+    assert("Rk45 times ascending", up);
+    let loose = nm.OdeRk45(ode_osc, 0.0, [1.0, 0.0], 10.0, 1e-4);
+    assert("Rk45 tighter tol, smaller error", oscErr(a) < oscErr(loose) / 100.0);
+    assert("Rk45 tighter tol, more steps (" + str(len(loose.t)) + " < " + str(len(a.t)) + ")", len(loose.t) < len(a.t));
+    let g = nm.OdeRk45(ode_logistic, 0.0, [0.1], 5.0, 1e-9);
+    assertClose("Rk45 logistic", g.y[len(g.t) - 1][0], 1.0 / (1.0 + 9.0 * Math.Exp(-5.0)), 1e-8);
+    let b = nm.OdeRk45(ode_grow, 1.0, [Math.E], 0.0, 1e-10);
+    assert("Rk45 backward ok and descending", b.ok && b.t[1] < b.t[0]);
+    assertClose("Rk45 backward e -> 1", b.y[len(b.t) - 1][0], 1.0, 1e-8);
+    let z = nm.OdeRk45(ode_decay, 0.0, [0.0], 3.0, 1e-6);                     // y0 = 0: the 1e-6 first step
+    assertClose("Rk45 zero state stays zero", z.y[len(z.t) - 1][0], 0.0, 0.0);
+    let s = nm.OdeRk45(ode_blowup, 0.0, [1.0], 2.0, 1e-8);
+    let ls: float = s.t[len(s.t) - 1];
+    assert("Rk45 singularity -> not ok, stops at t = 1 (" + str(ls) + ")", !s.ok && Math.AbsF(ls - 1.0) < 1e-6);
+    assert("Rk45 wrong shape -> not ok", !nm.OdeRk45(ode_bad, 0.0, [1.0, 2.0], 1.0, 1e-6).ok);
+    assert("Rk45 tol 0 -> not ok", !nm.OdeRk45(ode_decay, 0.0, [1.0], 1.0, 0.0).ok);
+    let same = nm.OdeRk45(ode_decay, 2.0, [1.0], 2.0, 1e-6);
+    assert("Rk45 t0 = t1 -> just y0", same.ok && len(same.t) == 1);
+}
+
+fn nm_rosen(x: array): float { let a: float = 1.0 - x[0]; let b: float = x[1] - x[0] * x[0]; return a * a + 100.0 * b * b; }
+fn nm_bowl(x: array): float { return (x[0] - 1.0) * (x[0] - 1.0) + (x[1] + 2.0) * (x[1] + 2.0) + 4.0 * (x[2] - 3.0) * (x[2] - 3.0) + 7.0; }
+fn nm_kink(x: array): float { return Math.AbsF(x[0] - 2.0); }                 // not differentiable at the minimum
+fn nm_sqrt(x: array): float { return Math.Sqrt(x[0]) + (x[0] - 4.0) * (x[0] - 4.0); }   // NaN for x < 0
+fn cf_exp(x: float, p: array): float { return p[0] * Math.Exp(-p[1] * x) + p[2]; }
+fn cf_quad(x: float, p: array): float { return p[0] + p[1] * x + p[2] * x * x; }
+fn cf_gauss(x: float, p: array): float { let d: float = (x - p[1]) / p[2]; return p[0] * Math.Exp(-0.5 * d * d); }
+fn cf_flat(_x: float, p: array): float { return p[0] + 0.0 * p[1]; }          // p[1] has no effect
+
+fn test_optimize(nm: Numerics) {
+    Console.WriteLine("=== Optimization ===");
+    let r = nm.NelderMead(nm_rosen, [-1.2, 1.0], 0.5, 1e-10, 5000);
+    assert("NelderMead Rosenbrock converged (" + str(r.iterations) + " iterations)", r.converged);
+    assertClose("NelderMead Rosenbrock x0", r.x[0], 1.0, 1e-4);
+    assertClose("NelderMead Rosenbrock x1", r.x[1], 1.0, 1e-4);
+    assertClose("NelderMead Rosenbrock fx", r.fx, 0.0, 1e-8);
+    let q = nm.NelderMead(nm_bowl, [0, 0, 0], 1.0, 1e-10, 5000);                  // int x0
+    assert("NelderMead 3-D bowl", q.converged && maxDiff(q.x, [1.0, -2.0, 3.0], 3) < 1e-4);
+    assertClose("NelderMead 3-D fx", q.fx, 7.0, 1e-8);
+    let k = nm.NelderMead(nm_kink, [10.0], 1.0, 1e-9, 1000);
+    assertClose("NelderMead |x - 2|", k.x[0], 2.0, 1e-8);
+    let s = nm.NelderMead(nm_sqrt, [-1.0], 5.0, 1e-9, 1000);                     // x0 = -1: f is NaN there
+    let ds: float = 0.5 / Math.Sqrt(s.x[0]) + 2.0 * (s.x[0] - 4.0);
+    assert("NelderMead from a NaN vertex: f'(x) ~ 0 (" + str(s.x[0]) + ")", s.converged && Math.AbsF(ds) < 1e-4);
+    let cap = nm.NelderMead(nm_rosen, [-1.2, 1.0], 0.5, 1e-12, 10);
+    assert("NelderMead iteration cap -> not converged", !cap.converged && cap.iterations == 10);
+    assert("NelderMead empty x0 -> not converged", !nm.NelderMead(nm_rosen, [], 1.0, 1e-8, 10).converged);
+
+    let xs = [];
+    let ys = [];
+    iter(i from 0 to 25) { let x: float = i * 0.2; Array.Append(xs, x); Array.Append(ys, 3.0 * Math.Exp(-0.7 * x) + 0.5); }
+    let e = nm.CurveFit(cf_exp, xs, ys, [1.0, 0.1, 0.0], 1e-12, 200);
+    assert("CurveFit exp converged (" + str(e.iterations) + " iterations)", e.converged);
+    assert("CurveFit exp recovers 3, 0.7, 0.5", maxDiff(e.params, [3.0, 0.7, 0.5], 3) < 1e-6);
+    assert("CurveFit exp ssr ~ 0", e.ssr < 1e-12);
+    let noisy = [];
+    iter(i from 0 to 25) { Array.Append(noisy, ys[i] + 0.01 * Math.Sin(i * 7.3)); }
+    let en = nm.CurveFit(cf_exp, xs, noisy, [1.0, 0.1, 0.0], 1e-12, 200);
+    assert("CurveFit noisy exp near truth", en.converged && maxDiff(en.params, [3.0, 0.7, 0.5], 3) < 0.05);
+    let qy = [];
+    iter(i from 0 to 25) { Array.Append(qy, 1.0 + 0.3 * xs[i] - 0.2 * xs[i] * xs[i] + 0.05 * Math.Cos(i * 3.1)); }
+    let qf = nm.CurveFit(cf_quad, xs, qy, [0, 0, 0], 1e-14, 100);                  // int p0
+    assert("CurveFit quadratic = PolyFit", qf.converged && maxDiff(qf.params, nm.PolyFit(xs, qy, 2), 3) < 1e-6);
+    let gx = [];
+    let gy = [];
+    iter(i from 0 to 41) { let x: float = -5.0 + i * 0.25; Array.Append(gx, x); Array.Append(gy, 2.5 * Math.Exp(-0.5 * (x - 1.2) * (x - 1.2) / (0.8 * 0.8))); }
+    let gf = nm.CurveFit(cf_gauss, gx, gy, [1.0, 0.0, 2.0], 1e-12, 200);
+    assert("CurveFit Gaussian peak", gf.converged && maxDiff(gf.params, [2.5, 1.2, 0.8], 3) < 1e-6);
+    let fl = nm.CurveFit(cf_flat, [0.0, 1.0, 2.0], [1.0, 2.0, 3.0], [0.0, 5.0], 1e-12, 100);
+    assertClose("CurveFit with an idle parameter", fl.params[0], 2.0, 1e-6);
+    assertClose("CurveFit idle parameter unchanged", fl.params[1], 5.0, 0.0);
+    let ex = nm.CurveFit(cf_quad, [0.0, 1.0, 2.0], [1.0, 1.0, 1.0], [1.0, 0.0, 0.0], 1e-12, 100);
+    assert("CurveFit exact start -> converged, 0 iterations", ex.converged && ex.iterations == 0);
+    let bad = nm.CurveFit(cf_exp, [], [], [1.0], 1e-8, 10);
+    assert("CurveFit no points -> not converged", !bad.converged && len(bad.params) == 0);
+}
+
 fn test_functions(nm: Numerics) {
     Console.WriteLine("=== User functions ===");
 
@@ -208,6 +366,9 @@ fn test_stats(st: Stats) {
     assertClose("BinomialPmf p=0", st.BinomialPmf(0, 10, 0.0), 1.0, 1e-12);
     assertClose("PoissonPmf lambda=0", st.PoissonPmf(0, 0.0), 1.0, 1e-12);
     assertClose("StudentTQuantile heavy tail", st.StudentTQuantile(0.9999, 1.0), 3183.0988, 1e-2);
+    // Near 0 the CDF is 0.5 + t * density, not a flat 0.5, so the median is 0.
+    assertClose("StudentTQuantile median", st.StudentTQuantile(0.5, 3.0), 0.0, 1e-15);
+    assertClose("StudentTCdf near 0", (st.StudentTCdf(1e-9, 3.0) - 0.5) * 1e9, 0.3675525969478614, 1e-6);
     assertClose("ExponentialCdf", st.ExponentialCdf(1.0, 1.0), 0.6321206, 1e-6);
 
     let lr = st.LinearRegression([1.0, 2.0, 3.0, 4.0, 5.0], [2.0, 4.0, 6.0, 8.0, 10.0]);
@@ -254,6 +415,80 @@ fn test_linalg(la: LinAlg) {
     // Singular matrix -> empty result
     let sing = la.Solve([1.0, 2.0, 2.0, 4.0], [1.0, 2.0], 2);
     assert("Singular -> []", len(sing) == 0);
+}
+
+// Largest |a[i] - b[i]| over n entries.
+fn maxDiff(a: array, b: array, n: int): float {
+    let d: float = 0.0;
+    iter(i from 0 to n) { let e: float = Math.AbsF(a[i] - b[i]); if (e > d) { d = e; } }
+    return d;
+}
+
+fn test_linalg_decomp(la: LinAlg) {
+    Console.WriteLine("=== LinAlg decompositions ===");
+    let A = [2.0, -1.0, 0.5,  1.0, 3.0, -2.0,  0.0, 1.0, 4.0,  -1.5, 2.0, 1.0,  3.0, 0.0, -1.0];   // 5x3
+    let qr = la.QR(A, 5, 3);
+    assert("QR shapes", len(qr.q) == 15 && len(qr.r) == 9);
+    assertClose("QR: Q·R = A", maxDiff(la.MatMul(qr.q, qr.r, 5, 3, 3), A, 15), 0.0, 1e-12);
+    let qt = Matrix.FromFlat(qr.q, 5, 3).Transpose().Flat();
+    assertClose("QR: QᵀQ = I", maxDiff(la.MatMul(qt, qr.q, 3, 5, 3), [1.0,0.0,0.0, 0.0,1.0,0.0, 0.0,0.0,1.0], 9), 0.0, 1e-12);
+    assert("QR: R upper triangular", qr.r[3] == 0.0 && qr.r[6] == 0.0 && qr.r[7] == 0.0);
+    assert("QR: m < n -> empty", len(la.QR([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2, 3).q) == 0);
+
+    // A consistent overdetermined system recovers its solution; an inconsistent one matches LinearRegression.
+    let x = la.LeastSquares(A, la.MatVec(A, [1.0, -2.0, 0.5], 5, 3), 5, 3);
+    assertClose("LeastSquares exact", maxDiff(x, [1.0, -2.0, 0.5], 3), 0.0, 1e-12);
+    let xs = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+    let ys = [1.1, 2.9, 5.2, 7.1, 8.8, 11.2];
+    let design = [];
+    iter(i from 0 to 6) { Array.Append(design, 1.0); Array.Append(design, xs[i]); }
+    let line = la.LeastSquares(design, ys, 6, 2);
+    let lr = new Stats().LinearRegression(xs, ys);
+    assertClose("LeastSquares intercept = OLS", line[0], lr.intercept, 1e-12);
+    assertClose("LeastSquares slope = OLS", line[1], lr.slope, 1e-12);
+    assert("LeastSquares int input", len(la.LeastSquares([1, 0, 0, 1, 1, 1], [1, 2, 3], 3, 2)) == 2);
+    assert("LeastSquares rank-deficient -> []", len(la.LeastSquares([1.0, 2.0, 2.0, 4.0, 3.0, 6.0], [1.0, 2.0, 3.0], 3, 2)) == 0);
+
+    // [[2,1,0],[1,2,1],[0,1,2]]: eigenvalues 2+√2, 2, 2-√2.
+    let S = [2.0, 1.0, 0.0,  1.0, 2.0, 1.0,  0.0, 1.0, 2.0];
+    let eg = la.EigenSym(S, 3);
+    assertClose("EigenSym λ0", eg.values[0], 2.0 + Math.Sqrt(2.0), 1e-12);
+    assertClose("EigenSym λ1", eg.values[1], 2.0, 1e-12);
+    assertClose("EigenSym λ2", eg.values[2], 2.0 - Math.Sqrt(2.0), 1e-12);
+    let av = la.MatMul(S, eg.vectors, 3, 3, 3);
+    let vl = la.MatMul(eg.vectors, [eg.values[0],0.0,0.0, 0.0,eg.values[1],0.0, 0.0,0.0,eg.values[2]], 3, 3, 3);
+    assertClose("EigenSym A·V = V·Λ", maxDiff(av, vl, 9), 0.0, 1e-12);
+    let vt = Matrix.FromFlat(eg.vectors, 3, 3).Transpose().Flat();
+    assertClose("EigenSym VᵀV = I", maxDiff(la.MatMul(vt, eg.vectors, 3, 3, 3), [1.0,0.0,0.0, 0.0,1.0,0.0, 0.0,0.0,1.0], 9), 0.0, 1e-12);
+    assert("EigenSym not symmetric -> empty", len(la.EigenSym([1.0, 2.0, 3.0, 4.0], 2).values) == 0);
+    let big = [];                          // a 12x12 symmetric matrix: A·V = V·Λ to rounding
+    iter(i from 0 to 12) { iter(j from 0 to 12) { Array.Append(big, Math.Cos((i + 1) * (j + 1) + 0.0) + (i == j ? 3.0 : 0.0)); } }
+    let eb = la.EigenSym(big, 12);
+    let lam = Array.Create(144, Type.Float);
+    iter(i from 0 to 12) { lam[i * 12 + i] = eb.values[i]; }
+    assertClose("EigenSym 12x12 A·V = V·Λ", maxDiff(la.MatMul(big, eb.vectors, 12, 12, 12), la.MatMul(eb.vectors, lam, 12, 12, 12), 144), 0.0, 1e-11);
+    assert("EigenSym 12x12 descending", eb.values[0] >= eb.values[5] && eb.values[5] >= eb.values[11]);
+
+    // [[3,0],[4,5]]: singular values 3√5 and √5.
+    let sv = la.SVD([3.0, 0.0, 4.0, 5.0], 2, 2);
+    assertClose("SVD σ0", sv.s[0], 3.0 * Math.Sqrt(5.0), 1e-12);
+    assertClose("SVD σ1", sv.s[1], Math.Sqrt(5.0), 1e-12);
+    iter(shape from 0 to 2) {             // tall 5x3 and wide 3x5: A = U·Σ·Vᵀ
+        let m: int = 5;
+        let n: int = 3;
+        let M = A;
+        if (shape == 1) { m = 3; n = 5; M = Matrix.FromFlat(A, 5, 3).Transpose().Flat(); }
+        let d = la.SVD(M, m, n);
+        let k: int = 3;
+        let us = Array.Create(m * k, Type.Float);
+        iter(i from 0 to m) { iter(j from 0 to k) { us[i * k + j] = d.u[i * k + j] * d.s[j]; } }
+        let vtd = Matrix.FromFlat(d.v, n, k).Transpose().Flat();
+        assertClose("SVD " + str(m) + "x" + str(n) + " U·Σ·Vᵀ = A", maxDiff(la.MatMul(us, vtd, m, k, n), M, m * n), 0.0, 1e-12);
+        assert("SVD " + str(m) + "x" + str(n) + " descending", d.s[0] >= d.s[1] && d.s[1] >= d.s[2]);
+    }
+    let rd = la.SVD([1.0, 2.0, 2.0, 4.0], 2, 2);          // rank 1: σ = 5, 0
+    assertClose("SVD rank-1 σ0", rd.s[0], 5.0, 1e-12);
+    assertClose("SVD rank-1 σ1", rd.s[1], 0.0, 1e-12);
 }
 
 fn test_chart() {
@@ -606,10 +841,14 @@ fn Main() {
     test_polynomials(nm);
     test_calculus(nm);
     test_interpolation(nm);
+    test_fitting(nm);
+    test_ode(nm);
+    test_optimize(nm);
     test_functions(nm);
     test_special();
     test_stats(st);
     test_linalg(la);
+    test_linalg_decomp(la);
     test_matrix();
     test_vec();
     test_numeric_inputs();

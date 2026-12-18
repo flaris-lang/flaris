@@ -1,0 +1,324 @@
+// Framing.fls - COBS (Cheshire & Baker 1999) and SLIP (RFC 1055) packet framing for byte streams: cut a
+//   serial/UART/RS-485/USB CDC byte stream into packets and back, one-shot or with a streaming decoder that
+//   keeps partial frames across reads, drops and counts bad frames, and stays bounded on garbage. Class: Framing.
+// Version: 1.0
+// Category: hw
+// Keywords: cobs slip rfc1055 serial uart rs485 packet frame delimiter byte-stuffing stream
+//
+// Usage:
+//   import { Framing } from library("Framing", "1.0");
+//
+//   let wire = Framing.CobsEncode(packet);       // packet: string or block -> block ending in 0x00
+//   Stream.WriteBytes(port, wire, len(wire));
+//   Framing.CobsDecode(wire);                     // -> the packet (block), or nil when malformed
+//
+//   let dec = Framing.NewDecoder("cobs");         // or "slip"; opts: { maxFrame: 4096 }
+//   while (true) {
+//       let chunk = Stream.ReadBytes(port, 4096); // any split of the stream gives the same frames
+//       if (chunk == nil) { break; }
+//       let frames = dec.Push(chunk);             // [block], decoded; [] while a frame is incomplete
+//       iter (i from 0 to len(frames)) { handle(frames[i]); }
+//   }
+//   dec.Errors();                                 // frames dropped so far (malformed or too long)
+//
+// API (every entry point returns nil on a bad argument; none raises):
+//   Framing.CobsEncode(data)        -> block  COBS encoding of data followed by the 0x00 delimiter
+//   Framing.CobsDecode(frame)       -> block  the packet; nil when malformed
+//   Framing.SlipEncode(data)        -> block  END + data with END/ESC escaped + END
+//   Framing.SlipDecode(frame)       -> block  the packet; nil when malformed
+//   Framing.NewDecoder(kind, opts?) -> decoder for kind "cobs" or "slip"; opts { maxFrame: int }
+//     .Push(data)  -> [block]  the frames completed by this chunk, decoded, in order
+//     .Errors()    -> int      malformed or oversize frames dropped since NewDecoder
+//     .Reset()     -> decoder  forget the partial frame (Errors() keeps counting)
+// data, frame and chunks are strings or blocks (a block of 2-, 4- or 8-byte elements counts every byte,
+// in memory order). Results are byte blocks.
+//
+// COBS: every 0x00 of the packet is removed by splitting it into blocks of at most 254 non-zero bytes,
+// each led by a code byte (block length + 1; 0xFF = 254 bytes and no zero follows). The encoding has no
+// 0x00, so 0x00 ends a frame. Overhead for n bytes of data: exactly 1 byte for n <= 254, at most
+// ceil(n/254) beyond, plus the delimiter. As on the Wikipedia page, a packet ending in a full 254-byte block gets no trailing 0x01
+// code (the paper's encoder adds one; both decode to the same packet). CobsDecode takes the frame with or
+// without its one trailing 0x00. Malformed: an empty frame, any other 0x00, or a code byte pointing past
+// the end.
+//
+// SLIP: END = 0xC0, ESC = 0xDB; a 0xC0 in the packet is sent as DB DC, a 0xDB as DB DD. SlipEncode puts an
+// END at the start as well as the end, as RFC 1055 recommends: the receiver then flushes line noise as a
+// separate (usually empty) frame. SlipDecode takes the frame with or without one leading and one trailing
+// END. Malformed: an END inside, an ESC followed by anything but DC/DD, or an ESC at the end. "" and END
+// END decode to an empty block.
+//
+// Decoder: Push cuts the stream at the delimiter (0x00 or END) and decodes each frame. Empty frames (two
+// delimiters in a row) are skipped silently: the leading END of every SLIP frame makes one. A COBS frame
+// 0x01 is a real empty packet and comes out as an empty block; SLIP cannot carry an empty packet. A
+// malformed frame, or one that decodes to more than maxFrame bytes (default 65536, at most 2^28), is
+// dropped and counted - Push never raises - and decoding resumes after the next delimiter. A frame is
+// judged by its length on the wire while it arrives: more than maxFrame + floor(maxFrame/254) + 1 bytes
+// (COBS) or 2 * maxFrame bytes (SLIP) can only decode to more than maxFrame, so it is counted at once and
+// its bytes are discarded up to the next delimiter: the decoder holds at most that many bytes on any
+// input. Bytes before the first delimiter (a decoder joining mid-stream) form a frame like any other;
+// SLIP and COBS carry no checksum, so check packets with Crc where the link can corrupt them.
+//
+// Limits: one-shot calls take up to 2^28 bytes (256 MiB) of data (nil beyond); maxFrame is an int
+// 1..2^28; kind is exactly "cobs" or "slip"; opts, when given, is an object (other fields ignored).
+// Push returns one block per frame, so a chunk of millions of tiny frames is millions of blocks: past
+// about 4 million live objects (the VM's default --slabs=1024) that raises OutOfMemory. Push what one
+// read returns, not a whole capture file at once.
+
+const _END = 0xC0;
+const _ESC = 0xDB;
+const _ESC_END = 0xDC;
+const _ESC_ESC = 0xDD;
+const _MAX = 268435456;   // 2^28: data per one-shot call, and the largest maxFrame
+
+// A string or block as a byte block, or nil. A block of wider elements is rebuilt from its string form so
+// len() counts bytes.
+fn _bytes(x) {
+    if (type(x) == Type.String) { return Buffer.FromString(x); }
+    if (type(x) != Type.Block) { return nil; }
+    let s = Buffer.ToString(x);
+    if (len(s) == len(x)) { return x; }
+    return Buffer.FromString(s);
+}
+
+// out[0, k) as its own block (out itself when it is exactly k long).
+fn _trim(out: block, k: int): block {
+    if (k == len(out)) { return out; }
+    return Buffer.Slice(out, 0, k);
+}
+
+// COBS-encode src[0, n) plus the 0x00 delimiter into out (at least n + n/254 + 2 bytes); returns the bytes
+// written. Walks the zero-separated segments with memchr and copies each block with memmove.
+fn _cobsEnc(src: block, n: int, out: block): int {
+    var o: int = 0;
+    var pos: int = 0;
+    while (true) {
+        var z: int = Buffer.IndexOf(src, 0, pos);
+        let last: bool = z < 0;
+        if (last) { z = n; }
+        let seg: int = z - pos;
+        var k: int = seg;
+        while (k >= 254) {
+            out[o] = 255;
+            Buffer.Copy(src, pos, out, o + 1, 254);
+            o += 255;
+            pos += 254;
+            k -= 254;
+        }
+        // a final segment that ended on a full 254-byte block needs no closing code
+        if (!last || k > 0 || seg == 0) {
+            out[o] = k + 1;
+            if (k > 0) { Buffer.Copy(src, pos, out, o + 1, k); }
+            o += k + 1;
+            pos += k;
+        }
+        if (last) { break; }
+        pos++;
+    }
+    out[o] = 0;
+    return o + 1;
+}
+
+// Decode the COBS frame src[off, off + n) (no 0x00 in it; the caller checks) into out (at least n bytes);
+// returns the decoded length, or -1 when a code byte points past the end.
+fn _cobsDec(src: block, off: int, n: int, out: block): int {
+    let end: int = off + n;
+    var p: int = off;
+    var o: int = 0;
+    while (p < end) {
+        let c: int = src[p];
+        if (p + c > end) { return -1; }
+        if (c > 1) { Buffer.Copy(src, p + 1, out, o, c - 1); }
+        o += c - 1;
+        p += c;
+        if (c < 255 && p < end) {
+            out[o] = 0;
+            o++;
+        }
+    }
+    return o;
+}
+
+// SLIP-encode src[0, n) between two ENDs into out (at least 2n + 2 bytes); returns the bytes written.
+fn _slipEnc(src: block, n: int, out: block): int {
+    out[0] = _END;
+    var o: int = 1;
+    iter (i from 0 to n) {
+        let c: int = src[i];
+        if (c == _END) {
+            out[o] = _ESC;
+            out[o + 1] = _ESC_END;
+            o += 2;
+        } else if (c == _ESC) {
+            out[o] = _ESC;
+            out[o + 1] = _ESC_ESC;
+            o += 2;
+        } else {
+            out[o] = c;
+            o++;
+        }
+    }
+    out[o] = _END;
+    return o + 1;
+}
+
+// Decode the SLIP frame body src[off, off + n) into out (at least n bytes); returns the decoded length,
+// or -1 for an END inside or a bad or truncated escape.
+fn _slipDec(src: block, off: int, n: int, out: block): int {
+    let end: int = off + n;
+    var i: int = off;
+    var o: int = 0;
+    while (i < end) {
+        var c: int = src[i];
+        if (c == _ESC) {
+            if (i + 1 == end) { return -1; }
+            let e: int = src[i + 1];
+            if (e == _ESC_END) { c = _END; }
+            else if (e == _ESC_ESC) { c = _ESC; }
+            else { return -1; }
+            i++;
+        } else if (c == _END) {
+            return -1;
+        }
+        out[o] = c;
+        o++;
+        i++;
+    }
+    return o;
+}
+
+// Decode one frame body (no delimiters; COBS: no 0x00) as a block, or nil when malformed.
+fn _decode(slip: bool, src: block, off: int, n: int) {
+    let out = Buffer.Create(n, 1);
+    let k: int = slip ? _slipDec(src, off, n, out) : _cobsDec(src, off, n, out);
+    if (k < 0) { return nil; }
+    return _trim(out, k);
+}
+
+// A streaming decoder; made by Framing.NewDecoder.
+class FramingDecoder {
+    let _slip = false;
+    let _delim = 0;
+    let _max = 0;          // largest decoded frame
+    let _cap = 0;          // largest frame on the wire that can decode to _max bytes
+    let _buf = nil;        // the partial frame's bytes, _buf[0, _n); grows to at most _cap
+    let _n = 0;
+    let _skip = false;     // discarding an oversize frame up to the next delimiter
+    let _errors = 0;
+
+    fn Constructor(slip, max) {
+        this._slip = slip;
+        this._delim = slip ? _END : 0;
+        this._max = max;
+        this._cap = slip ? 2 * max : max + max / 254 + 1;
+        this._buf = Buffer.Create(0, 1);
+    }
+
+    // Decode the complete frame src[off, off + n) into frames; an empty one is skipped.
+    fn _emit(src, off, n, frames) {
+        if (n == 0) { return; }
+        let f = _decode(this._slip, src, off, n);
+        if (f == nil || len(f) > this._max) { this._errors++; }
+        else { frames.Append(f); }
+    }
+
+    // Feed the next bytes of the stream. Returns the frames this chunk completed, or nil (decoder unchanged)
+    // when data is not a string or block.
+    fn Push(data) {
+        let b = _bytes(data);
+        if (b == nil) { return nil; }
+        let frames = [];
+        let n = len(b);
+        var pos = 0;
+        while (true) {
+            let d = Buffer.IndexOf(b, this._delim, pos);
+            let end = (d < 0) ? n : d;
+            let k = end - pos;
+            if (!this._skip) {
+                if (this._n + k > this._cap) {
+                    this._errors++;
+                    this._skip = true;
+                    this._n = 0;
+                } else if (this._n == 0 && d >= 0) {
+                    this._emit(b, pos, k, frames);      // the whole frame is in this chunk
+                } else if (k > 0) {
+                    if (this._n + k > len(this._buf)) {
+                        Buffer.Reserve(this._buf, Math.Min(this._cap, Math.Max(2 * len(this._buf), this._n + k)));
+                    }
+                    Buffer.Copy(b, pos, this._buf, this._n, k);
+                    this._n += k;
+                }
+                if (d >= 0 && this._n > 0) { this._emit(this._buf, 0, this._n, frames); }
+            }
+            if (d < 0) { return frames; }
+            this._n = 0;
+            this._skip = false;
+            pos = d + 1;
+        }
+    }
+
+    fn Errors() { return this._errors; }
+
+    fn Reset() {
+        this._n = 0;
+        this._skip = false;
+        return this;
+    }
+}
+
+class Framing {
+
+    fn static CobsEncode(data) {
+        let b = _bytes(data);
+        if (b == nil || len(b) > _MAX) { return nil; }
+        let n: int = len(b);
+        let out = Buffer.Create(n + n / 254 + 2, 1);
+        return _trim(out, _cobsEnc(b, n, out));
+    }
+
+    fn static CobsDecode(frame) {
+        let b = _bytes(frame);
+        if (b == nil || len(b) > _MAX) { return nil; }
+        var n: int = len(b);
+        let z: int = Buffer.IndexOf(b, 0, 0);
+        if (z >= 0 && z != n - 1) { return nil; }   // a 0x00 other than the delimiter
+        if (z >= 0) { n--; }
+        if (n == 0) { return nil; }
+        return _decode(false, b, 0, n);
+    }
+
+    fn static SlipEncode(data) {
+        let b = _bytes(data);
+        if (b == nil || len(b) > _MAX) { return nil; }
+        let n: int = len(b);
+        let out = Buffer.Create(2 * n + 2, 1);
+        return _trim(out, _slipEnc(b, n, out));
+    }
+
+    fn static SlipDecode(frame) {
+        let b = _bytes(frame);
+        if (b == nil || len(b) > _MAX) { return nil; }
+        var off: int = 0;
+        var n: int = len(b);
+        if (n > 0 && b[0] == _END) {
+            off = 1;
+            n--;
+        }
+        if (n > 0 && b[off + n - 1] == _END) { n--; }
+        return _decode(true, b, off, n);
+    }
+
+    fn static NewDecoder(kind, opts?) {
+        if (kind != "cobs" && kind != "slip") { return nil; }
+        var max = 65536;
+        if (opts != nil) {
+            if (type(opts) != Type.Object) { return nil; }
+            if (opts.maxFrame != nil) {
+                max = opts.maxFrame;
+                if (type(max) != Type.Int || max < 1 || max > _MAX) { return nil; }
+            }
+        }
+        return new FramingDecoder(kind == "slip", max);
+    }
+}
+
+export { Framing };

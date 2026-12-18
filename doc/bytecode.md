@@ -1,8 +1,5 @@
 # Flaris Virtual Machine — Bytecode Specification
 
-Version: 1.0.0.9
-Spec Revision: 2026-07-25
-
 Covers the `.flx` container format and the complete instruction set of the
 Flaris VM.
 
@@ -43,8 +40,8 @@ It does **not** cover: the Flaris source language (see [guide.md](guide.md) and
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
-| `SYS_VERSION` / `CHUNK_VERSION` | `0x01020000` (1.2.0.0) | version written into produced chunks |
-| `MIN_SUPPORTED_BYTECODE_VERSION` | `0x01020000` (1.2.0.0) | oldest chunk version a loader MUST accept |
+| `SYS_VERSION` / `CHUNK_VERSION` | `0x01030000` (1.3.0.0) | version written into produced chunks |
+| `MIN_SUPPORTED_BYTECODE_VERSION` | `0x01030000` (1.3.0.0) | oldest chunk version a loader MUST accept |
 | `DEFAULT_LIB_VERSION` | `0x01000000` | default module version when unspecified |
 
 Version words pack four bytes `major.minor.patch.revision`, most-significant byte
@@ -570,7 +567,7 @@ A *chunk* is one function body (the top level is a chunk too). On the wire:
 
 Debug info is off by default. Compiling with `-g` (alias `--no-strip`) sets
 `CHUNK_FLAG_DBG`, writes the debug section and emits `OP_DBG_LINE`; `--strip`
-restates the default (it also overrides the `-g` that `--debug` implies).
+restates the default (it also overrides the `-g` that `--dap` implies).
 `OP_DBG_FILE_NAME` and `OP_DBG_BREAK` are emitted either way. There is no
 separate line table: source lines are the inline `OP_DBG_LINE` instructions.
 
@@ -746,7 +743,7 @@ Every opcode appears in exactly one row, in opcode-number order within the row.
 | --- | --- |
 | 1 | `NOP`, `NIL`, `TRUE`, `FALSE`, `POP`, `DUP`, `NEGATE`, `NOT`, `BITWISE_NOT`, `ADD`, `SUBTRACT`, `MULTIPLY`, `DIVIDE`, `MODULO`, `POWER`, `BITWISE_AND`, `BITWISE_OR`, `XOR`, `SHL`, `SHR`, `USHR`, `IS_NIL`, `IS_NOT_NIL`, `EQUAL`, `NOT_EQUAL`, `LESS`, `LESS_EQUAL`, `GREATER`, `GREATER_EQUAL`, `APPROX_EQ`, `CMP_IS`, `GET_LOCAL0`, `GET_LOCAL1`, `GET_LOCAL2`, `GET_LOCAL3`, `GET_ARG1`, `GET_ARG2`, `SET_LOCAL0`, `SET_LOCAL1`, `SET_LOCAL2`, `SET_LOCAL3`, `GET_INDEX`, `SET_INDEX`, `MAKE_CONST`, `RETURN`, `RETURN_NONE`, `RETURN_NIL`, `YIELD`, `AWAIT`, `BIND_THIS`, `TRY_END`, `CATCH_BEGIN`, `CATCH_END`, `FINALLY_BEGIN`, `FINALLY_END`, `THROW`, `LEN`, `TYPE`, `HAS_KEY`, `TO_STRING`, `TO_INT`, `TO_FLOAT`, `TO_CHAR`, `TO_I8`, `TO_U8`, `TO_I16`, `TO_U16`, `TO_I32`, `TO_U32`, `SUPER`, `GUARD`, `CONCAT` |
 | 2 | `IMM8`, `GET_LOCAL`, `SET_LOCAL`, `INC_LOCAL`, `DEC_LOCAL`, `GET_ARR_LI`, `GET_INDEX_LOCAL`, `SET_INDEX_LOCAL`, `CALL`, `CALL_SELF`, `TAIL_SELF`, `TAIL_CALL`, `RETURN_L`, `NEW`, `GET_BLK_LI`, `CONCAT_N`, `NIL_LOCAL`, `CALL_WITH_THIS` |
-| 3 | `CONSTANT`, `IMM16`, `JUMP_IF_FALSE`, `JUMP_IF_TRUE`, `JUMP`, `LOOP`, `DEFINE_GLOBAL`, `GET_GLOBAL`, `SET_GLOBAL`, `ARITH_L`, `ARITH_IMM8`, `GET_ARR_LC`, `GET_ARR_LL`, `SET_ARR_LC`, `SET_ARR_LL`, `GET_THIS_PROP`, `SET_THIS_PROP`, `FN`, `PUSH_BUILTIN`, `DBG_LINE`, `DBG_FILE_NAME`, `DBG_BREAK`, `GET_BLK_LL`, `SET_BLK_LL`, `GET_THIS_SLOT`, `SET_THIS_SLOT`, `GET_THIS_CONST`, `CONSTANT_REF`, `JUMP_IF_NIL`, `JUMP_IF_NOT_NIL`, `COALESCE` |
+| 3 | `CONSTANT`, `IMM16`, `JUMP_IF_FALSE`, `JUMP_IF_TRUE`, `JUMP`, `LOOP`, `DEFINE_GLOBAL`, `GET_GLOBAL`, `SET_GLOBAL`, `ARITH_L`, `ARITH_IMM8`, `GET_ARR_LC`, `GET_ARR_LL`, `SET_ARR_LC`, `SET_ARR_LL`, `GET_THIS_PROP`, `SET_THIS_PROP`, `FN`, `PUSH_BUILTIN`, `DBG_LINE`, `DBG_FILE_NAME`, `DBG_BREAK`, `GET_BLK_LL`, `SET_BLK_LL`, `GET_THIS_SLOT`, `SET_THIS_SLOT`, `GET_THIS_CONST`, `JUMP_IF_NIL`, `JUMP_IF_NOT_NIL`, `COALESCE` |
 | 4 | `ARITH_LC`, `ARITH_LL`, `ARITH_L_IMM8`, `ARITH_LL_PUSH`, `SET_ARR_LLC`, `SET_ARR_LLL`, `LOCAL_ARR_LC`, `LOCAL_ARR_LL`, `SET_BLK_LLL`, `ARITH_IMM16` (aop:u8 imm:i16), `CMP_C`, `GET_MAT_LLL`, `SET_MAT_LLL`, `SET_GET` (a:u8 + its `GET_LOCAL b`) |
 | 5 | `IMM32`, `IMM_CHAR` (u32 codepoint), `GET_PROPERTY`, `SET_PROPERTY` (key:u16 idx:u16), `ARITH_ELC`, `ARITH_ELL`, `ARITH_EIC`, `ARITH_EIL`, `THIS_ARITH_L`, `THIS_ARITH_C`, `BUILD_OBJECT`, `BUILD_ARRAY` (count:u16 + elemType:u16), `TRY_LEAVE`, `ITER_BEGIN`, `ITER_NEXT`, `ARITH_FMA_LLL`, `THIS_ARITH_SLOT_L`, `THIS_ARITH_SLOT_C`, `STEP_LOOP` |
 | 6 | `CMP_JUMP_LL`, `CMP_JUMP_LC`, `SET_OBJ_L` (obj:u8 key:u16 idx:u16), `TRY_BEGIN`, `GET_LOCAL_PROP` (slot:u8 key:u16 idx:u16), `ARITH_MLL` (m:u8 i:u8 j:u8 aop:u8 src:u8), `ARITH_MLC` (m:u8 i:u8 j:u8 aop:u8 imm:i8), `ARITH_LLL`, `ARITH_LLC` (their last two bytes are a `SET_LOCAL`) |
@@ -788,18 +785,9 @@ replace unless a difference is stated.
 **`OP_NOP`** — 1 byte. Stack `→`. No operation. Traps: —
 
 **`OP_CONSTANT`** `<idx:const:u16>` — 3 bytes. Stack `→ v`.
-Pushes constant `idx`. A **string** constant is pushed as a fresh copy
-(strings are mutable; the pool object must not be aliased); other values are
-pushed by reference. Traps: —
-
-**`OP_CONSTANT_REF`** `<idx:const:u16>` — 3 bytes. Stack `→ v`.
-Pushes constant `idx` by reference, a string included. The compiler emits it
-for a string literal whose consumer only reads it: an argument of a builtin call
-(`OP_CALLXC` naming a builtin) whose builtin is pure and returns a scalar or an always-new
-string or block; an operand of a comparison, of `in` or `is`, of a `+` proven to
-be text concatenation or of an `OP_CONCAT_N` chain; the key of an index read;
-a `switch` case label. Nothing can keep or change the literal there; string
-constants are immutable, so a write raises instead of reaching the pool. Traps: —
+Pushes constant `idx` by reference, a **string** included. String constants are
+read-only: an index store into one raises `ConstAssign`, so nothing writes
+through the pool. Traps: —
 
 **`OP_NIL` / `OP_TRUE` / `OP_FALSE`** — 1 byte. Stack `→ v`.
 Push `nil` / `true` / `false`. Traps: —
@@ -2009,7 +1997,7 @@ Per-instruction depth deltas (net effect; branch seeds in parentheses):
 
 | Delta | Instructions |
 | --- | --- |
-| +1 | `NIL` `TRUE` `FALSE` `DUP` `SUPER` `CONSTANT` `CONSTANT_REF` `IMM8/16/32` `IMM_CHAR` `GET_LOCAL` `GET_LOCAL0-3` `GET_ARG1/2` `GET_GLOBAL` `GET_THIS_PROP` `GET_THIS_SLOT` `GET_THIS_CONST` `FN` `FN_CAPTURE` `GET_ARR_LC/LL` `GET_LOCAL_PROP` `GET_BLK_LL` `PUSH_BUILTIN` `PUSH_HOST` `ARITH_L_IMM8` `ARITH_LL_PUSH` `GET_MAT_LLL` |
+| +1 | `NIL` `TRUE` `FALSE` `DUP` `SUPER` `CONSTANT` `IMM8/16/32` `IMM_CHAR` `GET_LOCAL` `GET_LOCAL0-3` `GET_ARG1/2` `GET_GLOBAL` `GET_THIS_PROP` `GET_THIS_SLOT` `GET_THIS_CONST` `FN` `FN_CAPTURE` `GET_ARR_LC/LL` `GET_LOCAL_PROP` `GET_BLK_LL` `PUSH_BUILTIN` `PUSH_HOST` `ARITH_L_IMM8` `ARITH_LL_PUSH` `GET_MAT_LLL` |
 | 0 | unary ops, `TO_*` converters, `GET_PROPERTY` `GET_ARR_LI` `GET_BLK_LI` `GET_INDEX_LOCAL` `SET_GET` `ARITH_IMM8/IMM16/LC/LL/ELC/ELL/EIC/EIL` `OBJ_ARITH_L` `INC/DEC_LOCAL` `NIL_LOCAL` `SET_ARR_LLC/LLL` `SET_OBJ_LL` `THIS_ARITH_*` `LOCAL_ARR_*` `SET_BLK_LLL` `DBG_*` `EXPORT` `CHECK_TYPE` `ARITH_FMA_LLL` `CATCH_END` `FINALLY_BEGIN/END` `TRY_END` `CAPTURE` `CAPTURE_END` `MAKE_CONST` `GUARD` `BIND_THIS` `AWAIT` `CMP_C` `NOP` `ARITH_MLL/MLC` `ARITH_LLL/LLC` (one above `d` counts towards `maxStack`: the result the `SET_LOCAL` takes) |
 | −1 | `POP`, binary arithmetic and comparisons, `HAS_KEY` `GET_INDEX` `CONCAT` `SET_LOCAL` `SET_LOCAL0-3` `SET_GLOBAL` `DEFINE_GLOBAL` `SET_ARR_LC/LL` `SET_OBJ_L` `SET_THIS_PROP` `SET_THIS_SLOT` `SET_BLK_LL` `ARITH_L` `CATCH_BEGIN` `YIELD` `SET_MAT_LLL` |
 | −2 | `SET_PROPERTY` `SET_INDEX_LOCAL` |
@@ -2040,9 +2028,9 @@ over the arguments.
 
 ## Appendix A. Opcode map
 
-Dense numbering for the current opcode set. `OP_LAST` = 182
-(not a real instruction). Any opcode ≥ 182 MUST be rejected, and so MUST
-`OP_JIT_ENTER` (181): the VM uses it internally while a function has native code, and it is never valid in a chunk.
+Dense numbering for the current opcode set. `OP_LAST` = 181
+(not a real instruction). Any opcode ≥ 181 MUST be rejected, and so MUST
+`OP_JIT_ENTER` (180): the VM uses it internally while a function has native code, and it is never valid in a chunk.
 
 | # | Hex | Mnemonic | # | Hex | Mnemonic |
 | --- | --- | --- | --- | --- | --- |
@@ -2120,17 +2108,17 @@ Dense numbering for the current opcode set. `OP_LAST` = 182
 | 71 | 0x47 | `OP_GET_ARR_LL` | 168 | 0xA8 | `OP_SET_MAT_LLL` |
 | 72 | 0x48 | `OP_GET_ARR_LI` | 169 | 0xA9 | `OP_ARITH_MLL` |
 | 73 | 0x49 | `OP_GET_INDEX_LOCAL` | 170 | 0xAA | `OP_ARITH_MLC` |
-| 74 | 0x4A | `OP_SET_ARR_LC` | 171 | 0xAB | `OP_CONSTANT_REF` |
-| 75 | 0x4B | `OP_SET_ARR_LL` | 172 | 0xAC | `OP_STEP_LOOP` |
-| 76 | 0x4C | `OP_SET_ARR_LLC` | 173 | 0xAD | `OP_ARITH_LLL` |
-| 77 | 0x4D | `OP_SET_ARR_LLL` | 174 | 0xAE | `OP_ARITH_LLC` |
-| 78 | 0x4E | `OP_SET_INDEX_LOCAL` | 175 | 0xAF | `OP_SET_GET` |
-| 79 | 0x4F | `OP_ARITH_ELC` | 176 | 0xB0 | `OP_JUMP_IF_NIL` |
-| 80 | 0x50 | `OP_ARITH_ELL` | 177 | 0xB1 | `OP_JUMP_IF_NOT_NIL` |
-| 81 | 0x51 | `OP_ARITH_EIC` | 178 | 0xB2 | `OP_COALESCE` |
-| 82 | 0x52 | `OP_ARITH_EIL` | 179 | 0xB3 | `OP_CAPTURE` |
-| 83 | 0x53 | `OP_SET_OBJ_L` | 180 | 0xB4 | `OP_CAPTURE_END` |
-| 84 | 0x54 | `OP_SET_OBJ_LL` | 181 | 0xB5 | `OP_JIT_ENTER` (never in a chunk) |
+| 74 | 0x4A | `OP_SET_ARR_LC` | 171 | 0xAB | `OP_STEP_LOOP` |
+| 75 | 0x4B | `OP_SET_ARR_LL` | 172 | 0xAC | `OP_ARITH_LLL` |
+| 76 | 0x4C | `OP_SET_ARR_LLC` | 173 | 0xAD | `OP_ARITH_LLC` |
+| 77 | 0x4D | `OP_SET_ARR_LLL` | 174 | 0xAE | `OP_SET_GET` |
+| 78 | 0x4E | `OP_SET_INDEX_LOCAL` | 175 | 0xAF | `OP_JUMP_IF_NIL` |
+| 79 | 0x4F | `OP_ARITH_ELC` | 176 | 0xB0 | `OP_JUMP_IF_NOT_NIL` |
+| 80 | 0x50 | `OP_ARITH_ELL` | 177 | 0xB1 | `OP_COALESCE` |
+| 81 | 0x51 | `OP_ARITH_EIC` | 178 | 0xB2 | `OP_CAPTURE` |
+| 82 | 0x52 | `OP_ARITH_EIL` | 179 | 0xB3 | `OP_CAPTURE_END` |
+| 83 | 0x53 | `OP_SET_OBJ_L` | 180 | 0xB4 | `OP_JIT_ENTER` (never in a chunk) |
+| 84 | 0x54 | `OP_SET_OBJ_LL` | | | |
 | 85 | 0x55 | `OP_GET_THIS_PROP` | | | |
 | 86 | 0x56 | `OP_SET_THIS_PROP` | | | |
 | 87 | 0x57 | `OP_THIS_ARITH_L` | | | |

@@ -318,6 +318,10 @@ A few things worth stating plainly, because benchmark pages usually do not:
   are absent there. Rhai's command-line runner cannot read the input files, so
   Rhai takes part in the kernels, the string build and the scenarios only; it
   is here as the engine Rust programs usually embed.
+- MicroPython takes part in the kernels, file I/O and the scenarios, from its
+  own `_mpy.py` ports (it has no `time.perf_counter` or `functools`). It sits
+  out the map lookup and k-nucleotide: its 16-bit string hashes make maps of
+  200,000 keys and more too slow to time.
 - JavaScript appears as three engines with very different answers, and the
   kernels are where they diverge most. QuickJS is a compact interpreter; V8
   (Node) and JavaScriptCore (Bun) are full optimising JITs, and Bun runs the

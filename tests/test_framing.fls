@@ -1,0 +1,460 @@
+// test_framing.fls - Test suite for Framing.fls (COBS and SLIP framing)
+//
+// The oracle is generated, not typed: tests/framing/cases.json comes from tests/make_framing_fixtures.py,
+// whose COBS is the C code on the Wikipedia page (checked there against the page's own example table) and
+// whose SLIP is RFC 1055's send_packet/recv_packet. It holds wire encodings of zero runs, the 254-byte block
+// boundaries, all byte values, random and END/ESC-heavy inputs, and the decoder's verdict on hand-built and
+// randomly mutated frames. On top: seeded round trips, the structural properties of both encodings, the
+// streaming decoder under every kind of chunk split, bad and oversize frames, bounded memory on garbage,
+// and bad arguments.
+//
+// Run from the repo root: flarisvm --libs=./libs tests/test_framing.fls
+
+import { Framing } from library("Framing", "1.0");
+import { Util } from library("Util", "1.0");
+
+const FIXTURES = "tests/framing/cases.json";
+
+global passed = 0;
+global failed = 0;
+global _rng = 20261211;
+global _sink = 0;
+
+fn chk(label: string, cond: bool) {
+    if (cond) { passed++; }
+    else { failed++; Console.WriteLine("[FAIL] " + label); }
+}
+
+fn chkEq(label: string, got, expected) {
+    if (got == expected) { passed++; }
+    else {
+        failed++;
+        Console.WriteLine("[FAIL] " + label + " - expected: " + str(expected) + "  got: " + str(got));
+    }
+}
+
+fn hex(b) {
+    if (b == nil) { return nil; }
+    return Util.BinToHex(b);
+}
+
+fn unhex(s: string): block { return Util.HexToBin(s); }
+
+// Seeded 31-bit LCG: 0 <= rnd(n) < n.
+fn rnd(n: int): int {
+    _rng = ((_rng * 1103515245) + 12345) & 0x7fffffff;
+    return (_rng >> 8) % n;
+}
+
+// n random bytes; zeros/specials roughly one in `every` (every 0: uniform bytes).
+fn randomBlock(n: int, every: int, special: int): block {
+    let b = Buffer.Create(n, 1);
+    iter (i from 0 to n) {
+        if (every > 0 && rnd(every) == 0) { b[i] = special; }
+        else { b[i] = rnd(256); }
+    }
+    return b;
+}
+
+fn sameBytes(a, b: block): bool { return a != nil && Buffer.Equals(a, b); }
+
+fn countByte(b: block, v: int): int {
+    var c = 0;
+    iter (i from 0 to len(b)) { if (b[i] == v) { c++; } }
+    return c;
+}
+
+fn joinHex(frames): string {
+    let parts = [];
+    iter (i from 0 to len(frames)) { parts.Append(hex(frames[i])); }
+    return String.Join(parts, ",");
+}
+
+// ============================================================
+// Fixtures: every case both ways
+// ============================================================
+
+fn testFixtures(cases) {
+    Console.WriteLine("--- fixtures (" + str(len(cases)) + " cases, both ways) ---");
+    iter (i from 0 to len(cases)) {
+        let c = cases[i];
+        let data = unhex(c.data);
+        let cobs = unhex(c.cobs);
+        let slip = unhex(c.slip);
+        chkEq(c.name + ": CobsEncode", hex(Framing.CobsEncode(data)), c.cobs);
+        chkEq(c.name + ": CobsDecode", hex(Framing.CobsDecode(cobs)), c.data);
+        chkEq(c.name + ": CobsDecode without the 0x00", hex(Framing.CobsDecode(Buffer.Slice(cobs, 0, len(cobs) - 1))), c.data);
+        chkEq(c.name + ": SlipEncode", hex(Framing.SlipEncode(data)), c.slip);
+        chkEq(c.name + ": SlipDecode", hex(Framing.SlipDecode(slip)), c.data);
+        chkEq(c.name + ": SlipDecode without the ENDs", hex(Framing.SlipDecode(Buffer.Slice(slip, 1, len(slip) - 2))), c.data);
+        chkEq(c.name + ": SlipDecode without the leading END", hex(Framing.SlipDecode(Buffer.Slice(slip, 1, len(slip) - 1))), c.data);
+        if (len(data) < 64) {
+            // strings carry the same bytes (NUL included)
+            chkEq(c.name + ": CobsEncode(string)", hex(Framing.CobsEncode(Buffer.ToString(data))), c.cobs);
+            chkEq(c.name + ": SlipDecode(string)", hex(Framing.SlipDecode(Buffer.ToString(slip))), c.data);
+        }
+    }
+}
+
+fn testDecodeOracle(label: string, rows, slip: bool) {
+    Console.WriteLine("--- " + label + " decode verdicts (" + str(len(rows)) + " frames) ---");
+    var bad = 0;
+    iter (i from 0 to len(rows)) {
+        let r = rows[i];
+        let f = unhex(r.frame);
+        let got = slip ? Framing.SlipDecode(f) : Framing.CobsDecode(f);
+        if (r.data == nil) { bad++; }
+        chkEq(label + " decode [" + r.frame + "]", hex(got), r.data);
+    }
+    chk(label + " oracle has malformed frames", bad > 20);
+}
+
+// ============================================================
+// Round trip and structure on seeded random data
+// ============================================================
+
+fn testRoundTrip() {
+    Console.WriteLine("--- seeded round trips and structure ---");
+    var okC = true;
+    var okS = true;
+    var noZero = true;
+    var overhead = true;
+    var endsOnly = true;
+    iter (k from 0 to 400) {
+        let n: int = (k < 40) ? k : ((k < 80) ? 240 + k : rnd(2000));
+        let every: int = [0, 2, 50, 600][k % 4];
+        let b = randomBlock(n, every, (k % 8 < 4) ? 0 : 0xC0);
+        let c = Framing.CobsEncode(b);
+        let s = Framing.SlipEncode(b);
+        if (!sameBytes(Framing.CobsDecode(c), b)) { okC = false; Console.WriteLine("  COBS round trip, n=" + str(n)); }
+        if (!sameBytes(Framing.SlipDecode(s), b)) { okS = false; Console.WriteLine("  SLIP round trip, n=" + str(n)); }
+        if (Buffer.IndexOf(c, 0, 0) != len(c) - 1) { noZero = false; }
+        // overhead without the delimiter: 1 for n = 0, at most ceil(n/254) otherwise (within ceil(n/254) + 1)
+        let bound: int = (n == 0) ? 1 : (n + 253) / 254;
+        if (len(c) - 1 - n > bound) { overhead = false; Console.WriteLine("  COBS overhead, n=" + str(n)); }
+        if (s[0] != 0xC0 || s[len(s) - 1] != 0xC0 || countByte(s, 0xC0) != 2) { endsOnly = false; }
+    }
+    chk("COBS round trip on 400 random inputs", okC);
+    chk("SLIP round trip on 400 random inputs", okS);
+    chk("COBS output has 0x00 only as the delimiter", noZero);
+    chk("COBS overhead <= max(1, ceil(n/254)) + delimiter", overhead);
+    chk("SLIP output has 0xC0 only at both ends", endsOnly);
+    // the exact sizes at the block boundaries
+    let sizes = [[0, 2], [1, 3], [253, 255], [254, 256], [255, 258], [508, 511], [509, 513]];
+    iter (i from 0 to len(sizes)) {
+        let b = Buffer.Create(sizes[i][0], 1);
+        Buffer.Fill(b, 7);
+        chkEq("COBS wire size of " + str(sizes[i][0]) + " non-zero bytes", len(Framing.CobsEncode(b)), sizes[i][1]);
+    }
+}
+
+// ============================================================
+// Streaming decoder
+// ============================================================
+
+// Packets of every shape, including empty ones and ones full of delimiters.
+fn packets(): array {
+    let out = [Buffer.Create(0, 1), randomBlock(1, 0, 0), Buffer.Create(5, 1)];
+    iter (k from 0 to 60) {
+        let n: int = (k % 10 == 0) ? 254 + rnd(300) : rnd(80);
+        out.Append(randomBlock(n, [0, 3, 40][k % 3], [0, 0xC0, 0xDB][k % 3]));
+        if (k % 17 == 0) { out.Append(Buffer.Create(0, 1)); }
+    }
+    return out;
+}
+
+fn stream(kind: string, pk: array): block {
+    let s = Buffer.Create(0, 1);
+    iter (i from 0 to len(pk)) {
+        Buffer.Append(s, (kind == "slip") ? Framing.SlipEncode(pk[i]) : Framing.CobsEncode(pk[i]));
+        if (i % 7 == 3) { Buffer.Append(s, (kind == "slip") ? unhex("c0c0") : unhex("0000")); }   // empty frames
+    }
+    return s;
+}
+
+// Push s in chunks of 1..maxChunk bytes (0: all at once), as strings every other chunk when asString.
+fn pushAll(d, s: block, maxChunk: int, asString: bool): array {
+    let frames = [];
+    var pos = 0;
+    var flip = false;
+    while (pos < len(s)) {
+        var step = (maxChunk == 0) ? len(s) : 1 + rnd(maxChunk);
+        if (pos + step > len(s)) { step = len(s) - pos; }
+        let piece = Buffer.Slice(s, pos, step);
+        let got = d.Push((asString && flip) ? Buffer.ToString(piece) : piece);
+        if (got == nil) { return nil; }
+        iter (i from 0 to len(got)) { frames.Append(got[i]); }
+        pos += step;
+        flip = !flip;
+    }
+    return frames;
+}
+
+fn testStreaming() {
+    Console.WriteLine("--- streaming decoder, every split ---");
+    let pk = packets();
+    let kinds = ["cobs", "slip"];
+    iter (k from 0 to 2) {
+        let kind = kinds[k];
+        // SLIP cannot carry an empty packet: END END is an empty frame
+        let want = [];
+        iter (i from 0 to len(pk)) { if (kind == "cobs" || len(pk[i]) > 0) { want.Append(pk[i]); } }
+        let expected = joinHex(want);
+        let s = stream(kind, pk);
+        let splits = [0, 1, 2, 3, 7, 64, 255, 600, 5000];
+        iter (j from 0 to len(splits)) {
+            let d = Framing.NewDecoder(kind);
+            let frames = pushAll(d, s, splits[j], splits[j] == 7);
+            chkEq(kind + ": frames with chunks of 1.." + str(splits[j]), joinHex(frames), expected);
+            chkEq(kind + ": no errors with chunks of 1.." + str(splits[j]), d.Errors(), 0);
+        }
+        iter (r from 0 to 20) {
+            let d = Framing.NewDecoder(kind);
+            chkEq(kind + ": random split #" + str(r), joinHex(pushAll(d, s, 1 + rnd(100), r % 2 == 0)), expected);
+        }
+        // one byte at a time, all frames counted
+        let d1 = Framing.NewDecoder(kind);
+        var count = 0;
+        iter (i from 0 to len(s)) { count += len(d1.Push(Buffer.Slice(s, i, 1))); }
+        chkEq(kind + ": frame count, 1-byte chunks", count, len(want));
+        // a chunk of 4-byte elements is its bytes
+        let w = Buffer.Create(2, 4);
+        w[0] = (kind == "slip") ? 0x41c04241 : 0x01004102;   // bytes (little-endian): 41 42 c0 41 | 02 41 00 01
+        w[1] = (kind == "slip") ? 0x43c04342 : 0x42020001;   //                        42 43 c0 43 | 01 00 02 42
+        let wf = Framing.NewDecoder(kind).Push(w);
+        chkEq(kind + ": wide-element chunk", joinHex(wf), (kind == "slip") ? "4142,414243" : "41,00");
+    }
+    // Reset drops the partial frame but not the error count
+    let d = Framing.NewDecoder("cobs");
+    d.Push(unhex("0311"));
+    d.Push(unhex("00"));
+    chkEq("an error is counted", d.Errors(), 1);
+    d.Push(unhex("03112233"));
+    chkEq("Reset returns the decoder", d.Reset(), d);
+    chkEq("after Reset the partial frame is gone", joinHex(d.Push(unhex("024100"))), "41");
+    chkEq("Reset keeps Errors()", d.Errors(), 1);
+    chkEq("Push(empty) gives no frames", len(d.Push("")), 0);
+}
+
+// ============================================================
+// Bad and oversize frames are dropped and counted
+// ============================================================
+
+fn testBadFrames() {
+    Console.WriteLine("--- malformed and oversize frames ---");
+    let good = Framing.CobsEncode("hello");
+    let bad = ["0311", "", "ff41", "05"];   // past the end, an empty frame (skipped, not counted), past, past
+    let s = Buffer.Create(0, 1);
+    iter (i from 0 to len(bad)) {
+        Buffer.Append(s, unhex(bad[i] + "00"));
+        Buffer.Append(s, good);
+    }
+    iter (r from 0 to 5) {
+        let d = Framing.NewDecoder("cobs");
+        chkEq("COBS: good frames survive bad ones #" + str(r), joinHex(pushAll(d, s, (r == 0) ? 0 : r, false)),
+              joinHex([Buffer.FromString("hello"), Buffer.FromString("hello"), Buffer.FromString("hello"), Buffer.FromString("hello")]));
+        chkEq("COBS: bad frames counted #" + str(r), d.Errors(), 3);
+    }
+    let sg = Framing.SlipEncode("hello");
+    let sbad = ["db41", "41db", "dbc1dbdc"];
+    let ss = Buffer.Create(0, 1);
+    iter (i from 0 to len(sbad)) {
+        Buffer.Append(ss, unhex(sbad[i] + "c0"));
+        Buffer.Append(ss, sg);
+    }
+    iter (r from 0 to 5) {
+        let d = Framing.NewDecoder("slip");
+        chkEq("SLIP: good frames survive bad ones #" + str(r), len(pushAll(d, ss, (r == 0) ? 0 : r, false)), 3);
+        chkEq("SLIP: bad escapes counted #" + str(r), d.Errors(), 3);
+    }
+
+    // maxFrame: exactly max passes; max + 1 is dropped whether judged on the wire or after decoding
+    let max = 1000;
+    let kinds = ["cobs", "slip"];
+    iter (k from 0 to 2) {
+        let kind = kinds[k];
+        let enc = fn(b) { return (kind == "slip") ? Framing.SlipEncode(b) : Framing.CobsEncode(b); };
+        let fits = randomBlock(max, 0, 0);
+        let over = randomBlock(max + 1, 0, 0);
+        let zeros = Buffer.Create(max + 1, 1);           // COBS: 1002 bytes on the wire, within the wire limit
+        let ends = Buffer.Create(max + 1, 1);
+        Buffer.Fill(ends, 0xC0);                           // SLIP: 2004 bytes on the wire, past it
+        let plain = Buffer.Create(max + 1, 1);
+        Buffer.Fill(plain, 0x41);                          // SLIP: 1003 bytes, within it
+        let tiny = Buffer.FromString("ok");
+        let parts = [fits, over, tiny, zeros, tiny, ends, plain, tiny];
+        let st = Buffer.Create(0, 1);
+        iter (i from 0 to len(parts)) { Buffer.Append(st, enc(parts[i])); }
+        iter (r from 0 to 4) {
+            let d = Framing.NewDecoder(kind, { maxFrame: max });
+            let frames = pushAll(d, st, [0, 1, 97, 4096][r], false);
+            chkEq(kind + ": maxFrame keeps the fitting frames #" + str(r), joinHex(frames), joinHex([fits, tiny, tiny, tiny]));
+            chkEq(kind + ": maxFrame counts the oversize ones #" + str(r), d.Errors(), 4);
+        }
+        chkEq(kind + ": default maxFrame is 65536", len(Framing.NewDecoder(kind).Push(enc(Buffer.Create(65536, 1)))), 1);
+        let dd = Framing.NewDecoder(kind);
+        chkEq(kind + ": 65537 bytes are too many by default", len(dd.Push(enc(Buffer.Create(65537, 1)))), 0);
+        chkEq(kind + ": ... and counted", dd.Errors(), 1);
+        let d1 = Framing.NewDecoder(kind, { maxFrame: 1 });
+        chkEq(kind + ": maxFrame 1", joinHex(d1.Push(Buffer.Concat(enc(unhex("41")), enc(unhex("4142"))))), "41");
+    }
+    // the wire limit is exact: the longest encodings of maxFrame bytes still pass
+    let full = Buffer.Create(max, 1);
+    Buffer.Fill(full, 0x41);
+    chkEq("COBS: " + str(max) + " non-zero bytes (wire limit exactly) pass", len(Framing.NewDecoder("cobs", { maxFrame: max }).Push(Framing.CobsEncode(full))), 1);
+    let paper = Buffer.Create(257, 1);   // the paper's encoding of 254 bytes: FF, 254 bytes, a closing 01
+    Buffer.Fill(paper, 0x41);
+    paper[0] = 255;
+    paper[255] = 1;
+    paper[256] = 0;
+    chkEq("COBS: the paper's closing 01 decodes", hex(Framing.CobsDecode(paper)), hex(Buffer.Slice(full, 0, 254)));
+    chkEq("COBS: ... and passes maxFrame 254 (wire limit exactly)", len(Framing.NewDecoder("cobs", { maxFrame: 254 }).Push(paper)), 1);
+    Buffer.Fill(full, 0xC0);
+    chkEq("SLIP: " + str(max) + " ENDs (wire limit exactly) pass", len(Framing.NewDecoder("slip", { maxFrame: max }).Push(Framing.SlipEncode(full))), 1);
+}
+
+// ============================================================
+// Garbage: no raise, bounded memory
+// ============================================================
+
+fn testGarbage() {
+    Console.WriteLine("--- garbage input ---");
+    let kinds = ["cobs", "slip"];
+    iter (k from 0 to 2) {
+        let kind = kinds[k];
+        let delim: int = (kind == "slip") ? 0xC0 : 0;
+        // no delimiter at all: 1 MiB in 97-byte chunks must not be kept
+        let d = Framing.NewDecoder(kind, { maxFrame: 1000 });
+        let chunk = randomBlock(97, 0, 0);
+        iter (i from 0 to 97) { if (chunk[i] == delim) { chunk[i] = 0x55; } }
+        let before: int = VM.MemoryStats().BlockBytes;
+        var frames = 0;
+        var peak = 0;
+        iter (i from 0 to 10810) {
+            frames += len(d.Push(chunk));
+            let grown: int = VM.MemoryStats().BlockBytes - before;
+            if (grown > peak) { peak = grown; }
+        }
+        chkEq(kind + ": undelimited garbage yields no frame", frames, 0);
+        chkEq(kind + ": ... and counts one oversize frame", d.Errors(), 1);
+        chk(kind + ": ... holding at most 2*maxFrame bytes (grew " + str(peak) + ")", peak <= 2000);
+        let tail = Buffer.Create(1, 1);
+        tail[0] = delim;
+        let f = d.Push(Buffer.Concat(tail, (kind == "slip") ? Framing.SlipEncode("after") : Framing.CobsEncode("after")));
+        chkEq(kind + ": a good frame after the garbage", joinHex(f), hex(Buffer.FromString("after")));
+
+        // random bytes with delimiters: whatever comes out fits maxFrame, and nothing raises
+        let g = Framing.NewDecoder(kind, { maxFrame: 64 });
+        var ok = true;
+        var total = 0;
+        iter (i from 0 to 300) {
+            let got = g.Push(randomBlock(rnd(500), [0, 5, 100][i % 3], delim));
+            if (got == nil) { ok = false; continue; }
+            iter (j from 0 to len(got)) { if (len(got[j]) > 64) { ok = false; } }
+            total += len(got);
+        }
+        chk(kind + ": random garbage never yields a frame past maxFrame", ok);
+        chk(kind + ": random garbage was mostly dropped (" + str(g.Errors()) + " errors, " + str(total) + " frames)", g.Errors() > 0);
+    }
+}
+
+// ============================================================
+// Bad arguments
+// ============================================================
+
+fn testArgs() {
+    Console.WriteLine("--- bad arguments -> nil ---");
+    let bad = [nil, 5, 1.5, true, [1, 2], { a: 1 }, 'c'];
+    iter (i from 0 to len(bad)) {
+        let x = bad[i];
+        chkEq("CobsEncode(" + str(x) + ")", Framing.CobsEncode(x), nil);
+        chkEq("CobsDecode(" + str(x) + ")", Framing.CobsDecode(x), nil);
+        chkEq("SlipEncode(" + str(x) + ")", Framing.SlipEncode(x), nil);
+        chkEq("SlipDecode(" + str(x) + ")", Framing.SlipDecode(x), nil);
+        chkEq("NewDecoder(" + str(x) + ")", Framing.NewDecoder(x), nil);
+    }
+    let kinds = ["COBS", "Slip", "", "hdlc", "cobs "];
+    iter (i from 0 to len(kinds)) { chkEq("NewDecoder(\"" + kinds[i] + "\")", Framing.NewDecoder(kinds[i]), nil); }
+    let opts = [5, "x", [1], { maxFrame: 0 }, { maxFrame: -1 }, { maxFrame: 1.5 }, { maxFrame: "10" },
+                { maxFrame: 268435457 }, { maxFrame: true }];
+    iter (i from 0 to len(opts)) { chkEq("NewDecoder(cobs, " + str(opts[i]) + ")", Framing.NewDecoder("cobs", opts[i]), nil); }
+    chk("NewDecoder(slip, {}) works", Framing.NewDecoder("slip", {}) != nil);
+    chk("NewDecoder(slip, { other: 1 }) works", Framing.NewDecoder("slip", { other: 1 }) != nil);
+    chk("NewDecoder(cobs, { maxFrame: 2^28 }) works", Framing.NewDecoder("cobs", { maxFrame: 268435456 }) != nil);
+    chk("NewDecoder(cobs, nil) works", Framing.NewDecoder("cobs", nil) != nil);
+
+    let d = Framing.NewDecoder("cobs");
+    d.Push(unhex("0341"));
+    iter (i from 0 to len(bad)) { chkEq("Push(" + str(bad[i]) + ")", d.Push(bad[i]), nil); }
+    chkEq("bad Pushes leave the partial frame", joinHex(d.Push(unhex("4200"))), "4142");
+    chkEq("bad Pushes are not frame errors", d.Errors(), 0);
+
+    chkEq("CobsDecode(\"\")", Framing.CobsDecode(""), nil);
+    chkEq("CobsDecode(00)", Framing.CobsDecode(unhex("00")), nil);
+    chkEq("SlipDecode(\"\") is empty", hex(Framing.SlipDecode("")), "");
+    chkEq("CobsEncode(\"\")", hex(Framing.CobsEncode("")), "0100");
+    chkEq("SlipEncode(\"\")", hex(Framing.SlipEncode("")), "c0c0");
+    chkEq("CobsEncode(4-byte elements) counts bytes", len(Framing.CobsEncode(Buffer.Create(3, 4))), 14);
+    chkEq("SlipEncode(2-byte elements) counts bytes", len(Framing.SlipEncode(Buffer.Create(3, 2))), 8);
+}
+
+// ============================================================
+// Benchmarks
+// ============================================================
+
+fn bench(name: string, f: fn, n: int) {
+    f(); f(); f();
+    let t0: int = Time.Ticks();
+    iter (i from 0 to n) { f(); }
+    let dt: int = Time.Ticks() - t0;
+    Console.WriteLine(
+        String.PadRight(name, 48),
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToMs(dt)]), 9), " ms  ",
+        String.PadLeft(String.FormatArray("{0:.2f}", [Time.TicksToUs(dt) / float(n)]), 11), " µs/call"
+    );
+}
+
+fn benchmarks() {
+    Console.WriteLine("");
+    Console.WriteLine("--- Benchmarks ---");
+    let pkt = randomBlock(128, 0, 0);
+    let kb = randomBlock(65536, 0, 0);
+    let ck = Framing.CobsEncode(kb);
+    let sk = Framing.SlipEncode(kb);
+    let pc = Framing.CobsEncode(pkt);
+    let ps = Framing.SlipEncode(pkt);
+    bench("CobsEncode (128-byte packet)", fn() { _sink = _sink ^ len(Framing.CobsEncode(pkt)); }, 20000);
+    bench("CobsDecode (128-byte packet)", fn() { _sink = _sink ^ len(Framing.CobsDecode(pc)); }, 20000);
+    bench("SlipEncode (128-byte packet)", fn() { _sink = _sink ^ len(Framing.SlipEncode(pkt)); }, 20000);
+    bench("SlipDecode (128-byte packet)", fn() { _sink = _sink ^ len(Framing.SlipDecode(ps)); }, 20000);
+    bench("CobsEncode (64 KiB)", fn() { _sink = _sink ^ len(Framing.CobsEncode(kb)); }, 200);
+    bench("CobsDecode (64 KiB)", fn() { _sink = _sink ^ len(Framing.CobsDecode(ck)); }, 200);
+    bench("SlipEncode (64 KiB)", fn() { _sink = _sink ^ len(Framing.SlipEncode(kb)); }, 200);
+    bench("SlipDecode (64 KiB)", fn() { _sink = _sink ^ len(Framing.SlipDecode(sk)); }, 200);
+}
+
+fn Main(): int {
+    let fx = Json.Parse(File.ReadText(FIXTURES));
+    if (fx == nil) {
+        Console.WriteLine("cannot read " + FIXTURES + " (run from the repo root)");
+        return 1;
+    }
+    testFixtures(fx.cases);
+    testDecodeOracle("COBS", fx.cobs_decode, false);
+    testDecodeOracle("SLIP", fx.slip_decode, true);
+    testRoundTrip();
+    testStreaming();
+    testBadFrames();
+    testGarbage();
+    testArgs();
+
+    benchmarks();
+    Console.WriteLine("");
+    Console.WriteLine("Tests run: " + str(passed + failed) + "  failed: " + str(failed));
+    if (failed == 0) {
+        Console.Ok("All Framing tests passed!");
+    } else {
+        Console.WriteLine("Some tests FAILED.");
+    }
+    return failed;
+}

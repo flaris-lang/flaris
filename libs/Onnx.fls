@@ -1,0 +1,1407 @@
+// =============================================================================
+// Onnx.fls - Run ONNX models trained elsewhere (PyTorch, Keras through tf2onnx, scikit-learn's neural networks):
+//   load a .onnx file and evaluate it on the CPU. Covers multilayer perceptrons and small convolutional networks
+//   stored as float32.
+// Version: 1.0
+// Category: math
+// Keywords: onnx inference neural network model pytorch keras deep learning cnn mlp edge
+//
+// Usage:
+//   import { Onnx } from library("Onnx", "1.0");
+//
+//   let model = Onnx.Load("digits.onnx");               // throws, with the reason, if it can't be run
+//   Console.WriteLine(model.Inputs());                    // [{ name: "input", shape: [-1, 1, 28, 28] }]
+//   let out = model.Run({ input: { shape: [1, 1, 28, 28], data: pixels } });
+//   let scores = out["output"].data;
+//
+// A tensor is an object { shape: [ints], data: [numbers] }, data flattened row-major (C order, as numpy's
+// .flatten()). Outputs carry int: true when the model makes integers (shapes, indices, ArgMax), held as whole
+// floats. Everything is computed in float64, so results agree with onnxruntime's float32 ones to about 1e-6.
+//
+// Onnx.Load(path) / Onnx.Parse(bytes) -> OnnxModel; throws if the file is not an ONNX model, keeps its weights
+//   in external files, stores them as float16, or uses an operator listed nowhere below (all such named at once)
+// OnnxModel:
+//   Run(feeds)   -> object   every graph output by name. feeds: a tensor per input name. Throws on a missing input,
+//                            a shape the model's declared one rules out, one an operator can't take, or a model
+//                            whose computed tensors hold more than 67,108,864 values at once (about 512 MB); each
+//                            is dropped after the last operator that reads it
+// Every error is thrown as an "Onnx: " message; one raised inside an operator (a damaged model) names it.
+//   Inputs()     -> array    [{ name, shape }], a dimension the model leaves open as -1
+//   Outputs()    -> array    the output names
+//
+// Operators (default domain, opsets 7 to 21):
+//   Gemm MatMul Add Sub Mul Div Pow Max Min Relu LeakyRelu Sigmoid Tanh Erf Exp Log Sqrt Abs Neg Clip Softmax
+//   LogSoftmax Conv MaxPool AveragePool GlobalAveragePool GlobalMaxPool BatchNormalization Flatten Reshape
+//   Transpose Squeeze Unsqueeze Concat Shape Gather Slice Cast ReduceMean ReduceSum ReduceMax ArgMax Constant
+//   Identity Dropout
+// Conv and the pools take 1-D and 2-D data ([N, C, L] or [N, C, H, W]); MaxPool's Indices output is not made.
+// Not supported: recurrent layers (LSTM, GRU), attention and the other transformer operators, control flow
+// (If, Loop), and the ai.onnx.ml domain (scikit-learn's classic models: trees, linear models, ZipMap).
+// =============================================================================
+
+import { Pb } from library("Protobuf", "1.0");
+
+const _OX_MAX_LIVE = 67108864; // values Run's tensors may hold at once: four of the VM's largest arrays
+
+// The parts of onnx.proto a model needs, as proto3 (the same wire format); field numbers are onnx.proto's own.
+const _OX_SCHEMA = """
+syntax = "proto3";
+package onnxlite;
+message ModelProto { int64 ir_version = 1; string producer_name = 2; GraphProto graph = 7;
+                     repeated OperatorSetIdProto opset_import = 8; }
+message OperatorSetIdProto { string domain = 1; int64 version = 2; }
+message GraphProto { repeated NodeProto node = 1; string name = 2; repeated TensorProto initializer = 5;
+                     repeated ValueInfoProto input = 11; repeated ValueInfoProto output = 12; }
+message NodeProto { repeated string input = 1; repeated string output = 2; string name = 3; string op_type = 4;
+                    repeated AttributeProto attribute = 5; string domain = 7; }
+message AttributeProto { string name = 1; float f = 2; int64 i = 3; bytes s = 4; TensorProto t = 5;
+                         repeated float floats = 7; repeated int64 ints = 8; repeated bytes strings = 9;
+                         int32 type = 20; }
+message TensorProto { repeated int64 dims = 1; int32 data_type = 2; repeated float float_data = 4;
+                      repeated int32 int32_data = 5; repeated int64 int64_data = 7; string name = 8;
+                      bytes raw_data = 9; repeated double double_data = 10; int32 data_location = 14; }
+message ValueInfoProto { string name = 1; TypeProto type = 2; }
+message TypeProto { TensorTypeProto tensor_type = 1; }
+message TensorTypeProto { int32 elem_type = 1; TensorShapeProto shape = 2; }
+message TensorShapeProto { repeated DimensionProto dim = 1; }
+message DimensionProto { int64 dim_value = 1; string dim_param = 2; }
+""";
+
+// ============================================================
+//  Kernels: flat [float] data, [int] shapes and strides, no allocation.
+// ============================================================
+
+// out = a (op) b over dims (rank r, n elements), a and b read through strides sa, sb (0 on a broadcast dimension).
+// op: 0 + 1 - 2 * 3 / 4 pow 5 max 6 min 7 integer / (toward zero). idx: r scratch, zeroed.
+fn _ox_bink(a: [float], sa: [int], b: [float], sb: [int], out: [float], dims: [int], r: int, n: int, op: int,
+            idx: [int]): int {
+    let ia: int = 0;
+    let ib: int = 0;
+    let k: int = 0;
+    while (k < n) {
+        let x: float = a[ia];
+        let y: float = b[ib];
+        let v: float = 0.0;
+        if (op == 0) { v = x + y; }
+        else if (op == 1) { v = x - y; }
+        else if (op == 2) { v = x * y; }
+        else if (op == 3) { v = x / y; }
+        else if (op == 4) { v = Math.Pow(x, y); }
+        else if (op == 5) { v = x > y ? x : y; }
+        else if (op == 6) { v = x < y ? x : y; }
+        else { let q: float = x / y; v = q < 0.0 ? 0.0 - Math.Floor(0.0 - q) : Math.Floor(q); }
+        out[k] = v;
+        let d: int = r - 1;
+        while (d >= 0) {
+            idx[d] = idx[d] + 1;
+            ia = ia + sa[d];
+            ib = ib + sb[d];
+            if (idx[d] < dims[d]) { d = -1; }
+            else { ia = ia - sa[d] * dims[d]; ib = ib - sb[d] * dims[d]; idx[d] = 0; d--; }
+        }
+        k++;
+    }
+    return 0;
+}
+
+// op: 0 relu 1 sigmoid 2 tanh 3 exp 4 log 5 sqrt 6 neg 7 abs 8 erf 9 leaky relu (slope p) 10 clip [p, q]
+// 11 truncate toward zero 12 to bool
+fn _ox_unk(x: [float], out: [float], n: int, op: int, p: float, q: float): int {
+    let i: int = 0;
+    while (i < n) {
+        let v: float = x[i];
+        if (op == 0) { v = v > 0.0 ? v : 0.0; }
+        else if (op == 1) { v = 1.0 / (1.0 + Math.Exp(0.0 - v)); }
+        else if (op == 2) { v = Math.Tanh(v); }
+        else if (op == 3) { v = Math.Exp(v); }
+        else if (op == 4) { v = Math.Log(v); }
+        else if (op == 5) { v = Math.Sqrt(v); }
+        else if (op == 6) { v = 0.0 - v; }
+        else if (op == 7) { v = Math.AbsF(v); }
+        else if (op == 8) { v = Math.Erf(v); }
+        else if (op == 9) { v = v < 0.0 ? p * v : v; }
+        else if (op == 10) { v = v < p ? p : (v > q ? q : v); }
+        else if (op == 11) { v = v < 0.0 ? 0.0 - Math.Floor(0.0 - v) : Math.Floor(v); }
+        else { v = v > 0.0 || v < 0.0 ? 1.0 : 0.0; }
+        out[i] = v;
+        i++;
+    }
+    return 0;
+}
+
+// out = x read from base through strides st over dims (rank r, n elements): Transpose, Slice and the reductions'
+// reordering. idx: r scratch, zeroed.
+fn _ox_stridek(x: [float], base: int, st: [int], out: [float], dims: [int], r: int, n: int, idx: [int]): int {
+    let o: int = base;
+    let k: int = 0;
+    while (k < n) {
+        out[k] = x[o];
+        let d: int = r - 1;
+        while (d >= 0) {
+            idx[d] = idx[d] + 1;
+            o = o + st[d];
+            if (idx[d] < dims[d]) { d = -1; }
+            else { o = o - st[d] * dims[d]; idx[d] = 0; d--; }
+        }
+        k++;
+    }
+    return 0;
+}
+
+// c[co ..] (M×N) = a[ao ..] (M×K) · b[bo ..] (K×N)
+fn _ox_mmk(a: [float], ao: int, b: [float], bo: int, c: [float], co: int, M: int, K: int, N: int): int {
+    let i: int = 0;
+    while (i < M) {
+        let j: int = 0;
+        while (j < N) { c[co + i * N + j] = 0.0; j++; }
+        let k: int = 0;
+        while (k < K) {
+            let v: float = a[ao + i * K + k];
+            let br: int = bo + k * N;
+            let cr: int = co + i * N;
+            j = 0;
+            while (j < N) { c[cr + j] = c[cr + j] + v * b[br + j]; j++; }
+            k++;
+        }
+        i++;
+    }
+    return 0;
+}
+
+// out (M×N) = alpha·op(A)·op(B) + beta·C, op transposing when ta / tb is 1; C read through strides crs, ccs.
+fn _ox_gemmk(a: [float], b: [float], c: [float], hasC: int, crs: int, ccs: int, out: [float], M: int, K: int, N: int,
+             ta: int, tb: int, alpha: float, beta: float): int {
+    let i: int = 0;
+    while (i < M) {
+        let j: int = 0;
+        while (j < N) {
+            let s: float = 0.0;
+            let k: int = 0;
+            while (k < K) {
+                let av: float = ta == 1 ? a[k * M + i] : a[i * K + k];
+                let bv: float = tb == 1 ? b[j * K + k] : b[k * N + j];
+                s = s + av * bv;
+                k++;
+            }
+            s = alpha * s;
+            if (hasC == 1) { s = s + beta * c[i * crs + j * ccs]; }
+            out[i * N + j] = s;
+            j++;
+        }
+        i++;
+    }
+    return 0;
+}
+
+// Softmax (or log-softmax, lg = 1) of x laid out [outer, n, inner] along n.
+fn _ox_softk(x: [float], out: [float], outer: int, n: int, inner: int, lg: int): int {
+    let o: int = 0;
+    while (o < outer) {
+        let i: int = 0;
+        while (i < inner) {
+            let base: int = o * n * inner + i;
+            let mx: float = x[base];
+            let j: int = 1;
+            while (j < n) { if (x[base + j * inner] > mx) { mx = x[base + j * inner]; } j++; }
+            let z: float = 0.0;
+            j = 0;
+            while (j < n) { z = z + Math.Exp(x[base + j * inner] - mx); j++; }
+            let lz: float = Math.Log(z);
+            j = 0;
+            while (j < n) {
+                let d: float = x[base + j * inner] - mx;
+                out[base + j * inner] = lg == 1 ? d - lz : Math.Exp(d) / z;
+                j++;
+            }
+            i++;
+        }
+        o++;
+    }
+    return 0;
+}
+
+// Convolution as im2col: the input patches each output position sees become the rows of colT, and every filter is
+// then one dot product per row, over contiguous memory. x [N, C, H, W], w [M, C/G, KH, KW], out [N, M, OH, OW].
+
+// colT [OH·OW, C/G·KH·KW]: the patches of the C/G channels at xo. colT must start zeroed: padding isn't written.
+// q: N C H W M G KH KW OH OW sh sw dh dw ph pw.
+fn _ox_im2row(x: [float], xo: int, colT: [float], q: [int]): int {
+    let C: int = q[1]; let H: int = q[2]; let W: int = q[3]; let G: int = q[5];
+    let KH: int = q[6]; let KW: int = q[7]; let OH: int = q[8]; let OW: int = q[9]; let sh: int = q[10];
+    let sw: int = q[11]; let dh: int = q[12]; let dw: int = q[13]; let ph: int = q[14]; let pw: int = q[15];
+    let cg: int = C / G;
+    let K: int = cg * KH * KW;
+    let oh: int = 0;
+    while (oh < OH) {
+        let ow: int = 0;
+        while (ow < OW) {
+            let row: int = (oh * OW + ow) * K;
+            let c: int = 0;
+            while (c < cg) {
+                let kh: int = 0;
+                while (kh < KH) {
+                    let ih: int = oh * sh - ph + kh * dh;
+                    let at: int = row + (c * KH + kh) * KW;
+                    let src: int = xo + (c * H + ih) * W;
+                    let kw: int = 0;
+                    while (kw < KW) {
+                        let iw: int = ow * sw - pw + kw * dw;
+                        // A padding slot is one for every image and group, so it keeps Array.Create's 0.
+                        if (ih >= 0 && ih < H && iw >= 0 && iw < W) { colT[at + kw] = x[src + iw]; }
+                        kw++;
+                    }
+                    kh++;
+                }
+                c++;
+            }
+            ow++;
+        }
+        oh++;
+    }
+    return 0;
+}
+
+// out[oo + m·P + p] = b[bo + m] (if hasB) + w[wo + m·K ..] · colT[p·K ..], for mg filters and P positions.
+// Four positions per pass, so each weight read feeds four multiply-adds; the last P % 4 one at a time.
+fn _ox_convmm(w: [float], wo: int, colT: [float], b: [float], bo: int, hasB: int, out: [float], oo: int, mg: int,
+              K: int, P: int): int {
+    let m: int = 0;
+    while (m < mg) {
+        let wr: int = wo + m * K;
+        let bias: float = hasB == 1 ? b[bo + m] : 0.0;
+        let p: int = 0;
+        while (p + 3 < P) {
+            let c0: int = p * K;
+            let c1: int = c0 + K;
+            let c2: int = c1 + K;
+            let c3: int = c2 + K;
+            let s0: float = bias;
+            let s1: float = bias;
+            let s2: float = bias;
+            let s3: float = bias;
+            let k: int = 0;
+            while (k < K) {
+                let v: float = w[wr + k];
+                s0 = s0 + v * colT[c0 + k];
+                s1 = s1 + v * colT[c1 + k];
+                s2 = s2 + v * colT[c2 + k];
+                s3 = s3 + v * colT[c3 + k];
+                k++;
+            }
+            let o: int = oo + m * P + p;
+            out[o] = s0;
+            out[o + 1] = s1;
+            out[o + 2] = s2;
+            out[o + 3] = s3;
+            p = p + 4;
+        }
+        while (p < P) {
+            let cr: int = p * K;
+            let s: float = bias;
+            let k: int = 0;
+            while (k < K) { s = s + w[wr + k] * colT[cr + k]; k++; }
+            out[oo + m * P + p] = s;
+            p++;
+        }
+        m++;
+    }
+    return 0;
+}
+
+// Max (mode 0) or average (1) pooling of x [NC, H, W] into out [NC, OH, OW]. The padded extent is [-ph, H + phe) by
+// [-pw, W + pwe); an average divides by the cells inside it (cip = 1) or inside the data only (cip = 0).
+// q: NC H W KH KW OH OW sh sw dh dw ph pw phe pwe mode cip.
+fn _ox_poolk(x: [float], out: [float], q: [int]): int {
+    let NC: int = q[0]; let H: int = q[1]; let W: int = q[2]; let KH: int = q[3]; let KW: int = q[4];
+    let OH: int = q[5]; let OW: int = q[6]; let sh: int = q[7]; let sw: int = q[8]; let dh: int = q[9];
+    let dw: int = q[10]; let ph: int = q[11]; let pw: int = q[12]; let phe: int = q[13]; let pwe: int = q[14];
+    let mode: int = q[15]; let cip: int = q[16];
+    let c: int = 0;
+    while (c < NC) {
+        let oh: int = 0;
+        while (oh < OH) {
+            let ow: int = 0;
+            while (ow < OW) {
+                let s: float = 0.0;
+                let have: int = 0;
+                let cnt: int = 0;
+                let kh: int = 0;
+                while (kh < KH) {
+                    let ih: int = oh * sh - ph + kh * dh;
+                    let kw: int = 0;
+                    while (kw < KW) {
+                        let iw: int = ow * sw - pw + kw * dw;
+                        if (ih >= 0 && ih < H && iw >= 0 && iw < W) {
+                            let v: float = x[(c * H + ih) * W + iw];
+                            if (mode == 0) { if (have == 0 || v > s) { s = v; } }
+                            else { s = s + v; }
+                            have++;
+                            cnt++;
+                        } else if (cip == 1 && ih >= 0 - ph && ih < H + phe && iw >= 0 - pw && iw < W + pwe) {
+                            cnt++;
+                        }
+                        kw++;
+                    }
+                    kh++;
+                }
+                if (mode == 1) { s = cnt > 0 ? s / cnt : 0.0; }
+                out[(c * OH + oh) * OW + ow] = s;
+                ow++;
+            }
+            oh++;
+        }
+        c++;
+    }
+    return 0;
+}
+
+// Each of rows contiguous runs of n: 0 sum, 1 mean, 2 max.
+fn _ox_rowk(x: [float], out: [float], rows: int, n: int, mode: int): int {
+    let r: int = 0;
+    while (r < rows) {
+        let s: float = mode == 2 ? x[r * n] : 0.0;
+        let i: int = 0;
+        while (i < n) {
+            let v: float = x[r * n + i];
+            if (mode == 2) { if (v > s) { s = v; } }
+            else { s = s + v; }
+            i++;
+        }
+        out[r] = mode == 1 ? s / n : s;
+        r++;
+    }
+    return 0;
+}
+
+// The index of the largest along n of x laid out [outer, n, inner]; the last of equals when last = 1.
+fn _ox_argk(x: [float], out: [float], outer: int, n: int, inner: int, last: int): int {
+    let o: int = 0;
+    while (o < outer) {
+        let i: int = 0;
+        while (i < inner) {
+            let base: int = o * n * inner + i;
+            let best: int = 0;
+            let j: int = 1;
+            while (j < n) {
+                let v: float = x[base + j * inner];
+                let bv: float = x[base + best * inner];
+                if (v > bv || (last == 1 && v >= bv)) { best = j; }
+                j++;
+            }
+            out[o * inner + i] = best;
+            i++;
+        }
+        o++;
+    }
+    return 0;
+}
+
+// x [N, C, inner] normalized per channel: scale·(x - mean)/sqrt(var + eps) + bias.
+fn _ox_bnk(x: [float], sc: [float], bi: [float], mu: [float], va: [float], eps: float, out: [float], N: int, C: int,
+           inner: int): int {
+    let n: int = 0;
+    while (n < N) {
+        let c: int = 0;
+        while (c < C) {
+            let k: float = sc[c] / Math.Sqrt(va[c] + eps);
+            let o: int = (n * C + c) * inner;
+            let i: int = 0;
+            while (i < inner) { out[o + i] = (x[o + i] - mu[c]) * k + bi[c]; i++; }
+            c++;
+        }
+        n++;
+    }
+    return 0;
+}
+
+// For each of outer blocks of x (dim × inner), the rows idx picks (ni of them) into out; -1 if an index is out of
+// range (negative ones count from the end), else 0.
+fn _ox_gatherk(x: [float], idx: [float], out: [float], outer: int, dim: int, inner: int, ni: int): int {
+    let o: int = 0;
+    while (o < outer) {
+        let j: int = 0;
+        while (j < ni) {
+            let r: int = int(idx[j]);
+            if (r < 0) { r = r + dim; }
+            if (r < 0 || r >= dim) { return -1; }
+            let i: int = 0;
+            while (i < inner) { out[(o * ni + j) * inner + i] = x[(o * dim + r) * inner + i]; i++; }
+            j++;
+        }
+        o++;
+    }
+    return 0;
+}
+
+fn _ox_copyk(src: [float], so: int, dst: [float], d0: int, n: int): int {
+    let i: int = 0;
+    while (i < n) { dst[d0 + i] = src[so + i]; i++; }
+    return 0;
+}
+
+// raw little-endian float32 bytes into out.
+fn _ox_rawf32(raw: block, out: [float], n: int): int {
+    let i: int = 0;
+    while (i < n) { out[i] = Buffer.ReadFloat32At(raw, i * 4); i++; }
+    return 0;
+}
+
+// ============================================================
+//  Tensors and shapes
+// ============================================================
+
+fn _ox_t(shape: array, data: array, isInt: bool): object { return { shape: shape, data: data, int: isInt }; }
+
+// Counted in float too, so dimensions whose product overflows can't pass a length check.
+fn _ox_count(shape: array): int {
+    let n: int = 1;
+    let nf: float = 1.0;
+    iter(i from 0 to len(shape)) { n = n * shape[i]; nf = nf * shape[i]; }
+    if (nf > 2147483647.0) { throw(1, "Onnx: a tensor of more than 2147483647 values"); }
+    return n;
+}
+
+fn _ox_ivec(a: array): array {
+    let v: [int] = Array.Create(len(a), Type.Int);
+    iter(i from 0 to len(a)) { v[i] = a[i]; }
+    return v;
+}
+
+// A float holding an int64 as an int (clamped to ±2^53: Slice's "to the end" is INT64_MAX).
+fn _ox_i(v: float): int {
+    if (v > 9007199254740992.0) return 9007199254740992;
+    if (v < -9007199254740992.0) return -9007199254740992;
+    return int(v);
+}
+
+fn _ox_ints(t: object): array {
+    let out = [];
+    iter(i from 0 to len(t.data)) { Array.Append(out, _ox_i(t.data[i])); }
+    return out;
+}
+
+// [float] of the numbers in a (a itself when it already is one).
+fn _ox_floats(a: array): array {
+    if (Array.IsAllFloat(a)) return a;
+    let n: int = len(a);
+    let out: [float] = Array.Create(n, Type.Float);
+    iter(i from 0 to n) { out[i] = a[i] + 0.0; }
+    return out;
+}
+
+fn _ox_att(a: object, name: string, def) { return Object.HasKey(a, name) ? a[name] : def; }
+
+fn _ox_axis(ax: int, rank: int, op: string): int {
+    let r: int = ax < 0 ? ax + rank : ax;
+    if (r < 0 || r >= rank) { throw(1, "Onnx: " + op + ": axis " + str(ax) + " is out of range for rank " + str(rank)); }
+    return r;
+}
+
+fn _ox_strides(shape: array): array {
+    let r: int = len(shape);
+    let st: [int] = Array.Create(r, Type.Int);
+    let s: int = 1;
+    let i: int = r - 1;
+    while (i >= 0) { st[i] = s; s = s * shape[i]; i--; }
+    return st;
+}
+
+// The shape a and b broadcast to (numpy rules), or a throw naming op.
+fn _ox_bshape(a: array, b: array, op: string): array {
+    let r: int = len(a) > len(b) ? len(a) : len(b);
+    let out = [];
+    iter(i from 0 to r) {
+        let x: int = i < r - len(a) ? 1 : a[i - (r - len(a))];
+        let y: int = i < r - len(b) ? 1 : b[i - (r - len(b))];
+        if (x != y && x != 1 && y != 1) {
+            throw(1, "Onnx: " + op + ": shapes " + str(a) + " and " + str(b) + " do not broadcast");
+        }
+        Array.Append(out, x == 1 ? y : x);
+    }
+    return out;
+}
+
+// Strides of shape s read as the broadcast shape out: 0 on a dimension s lacks or has as 1.
+fn _ox_bstrides(s: array, out: array): array {
+    let r: int = len(out);
+    let st: [int] = Array.Create(r, Type.Int);
+    let own = _ox_strides(s);
+    let off: int = r - len(s);
+    iter(i from off to r) { st[i] = s[i - off] == 1 ? 0 : own[i - off]; }
+    return st;
+}
+
+fn _ox_binary(x: object, y: object, op: int, name: string): object {
+    let shape = _ox_bshape(x.shape, y.shape, name);
+    let r: int = len(shape);
+    let n: int = _ox_count(shape);
+    let out: [float] = Array.Create(n, Type.Float);
+    let isInt: bool = x.int && y.int;
+    if (op == 3 && isInt) { op = 7; }
+    if (n > 0) {
+        _ox_bink(_ox_floats(x.data), _ox_bstrides(x.shape, shape), _ox_floats(y.data), _ox_bstrides(y.shape, shape),
+                 out, _ox_ivec(shape), r, n, op, Array.Create(r, Type.Int));
+    }
+    return _ox_t(shape, out, isInt && op != 4);
+}
+
+fn _ox_unary(x: object, op: int, p: float, q: float, keepInt: bool): object {
+    let n: int = len(x.data);
+    let out: [float] = Array.Create(n, Type.Float);
+    _ox_unk(_ox_floats(x.data), out, n, op, p, q);
+    return _ox_t(x.shape, out, keepInt && x.int);
+}
+
+// x's dimensions reordered by perm (output dimension i is input dimension perm[i]).
+fn _ox_permute(x: object, perm: array): object {
+    let r: int = len(x.shape);
+    let st = _ox_strides(x.shape);
+    let shape = [];
+    let pst: [int] = Array.Create(r, Type.Int);
+    iter(i from 0 to r) { Array.Append(shape, x.shape[perm[i]]); pst[i] = st[perm[i]]; }
+    let n: int = _ox_count(shape);
+    let out: [float] = Array.Create(n, Type.Float);
+    if (n > 0) { _ox_stridek(_ox_floats(x.data), 0, pst, out, _ox_ivec(shape), r, n, Array.Create(r, Type.Int)); }
+    return _ox_t(shape, out, x.int);
+}
+
+// [outer, n, inner] around axis.
+fn _ox_around(shape: array, axis: int): array {
+    let outer: int = 1;
+    let inner: int = 1;
+    iter(i from 0 to axis) { outer = outer * shape[i]; }
+    iter(i from axis + 1 to len(shape)) { inner = inner * shape[i]; }
+    return [outer, shape[axis], inner];
+}
+
+// ============================================================
+//  Operators: fn (ins: array of tensors, nil for an absent optional input; a: attributes; opset) -> outputs
+// ============================================================
+
+fn _op_Add(ins: array, _a: object, _opset: int): array { return [_ox_binary(ins[0], ins[1], 0, "Add")]; }
+fn _op_Sub(ins: array, _a: object, _opset: int): array { return [_ox_binary(ins[0], ins[1], 1, "Sub")]; }
+fn _op_Mul(ins: array, _a: object, _opset: int): array { return [_ox_binary(ins[0], ins[1], 2, "Mul")]; }
+fn _op_Div(ins: array, _a: object, _opset: int): array { return [_ox_binary(ins[0], ins[1], 3, "Div")]; }
+fn _op_Pow(ins: array, _a: object, _opset: int): array { return [_ox_binary(ins[0], ins[1], 4, "Pow")]; }
+
+fn _op_Max(ins: array, _a: object, _opset: int): array {
+    let t = ins[0];
+    iter(i from 1 to len(ins)) { t = _ox_binary(t, ins[i], 5, "Max"); }
+    return [t];
+}
+
+fn _op_Min(ins: array, _a: object, _opset: int): array {
+    let t = ins[0];
+    iter(i from 1 to len(ins)) { t = _ox_binary(t, ins[i], 6, "Min"); }
+    return [t];
+}
+
+fn _op_Relu(ins: array, _a: object, _opset: int): array { return [_ox_unary(ins[0], 0, 0.0, 0.0, true)]; }
+fn _op_Sigmoid(ins: array, _a: object, _opset: int): array { return [_ox_unary(ins[0], 1, 0.0, 0.0, false)]; }
+fn _op_Tanh(ins: array, _a: object, _opset: int): array { return [_ox_unary(ins[0], 2, 0.0, 0.0, false)]; }
+fn _op_Exp(ins: array, _a: object, _opset: int): array { return [_ox_unary(ins[0], 3, 0.0, 0.0, false)]; }
+fn _op_Log(ins: array, _a: object, _opset: int): array { return [_ox_unary(ins[0], 4, 0.0, 0.0, false)]; }
+fn _op_Sqrt(ins: array, _a: object, _opset: int): array { return [_ox_unary(ins[0], 5, 0.0, 0.0, false)]; }
+fn _op_Neg(ins: array, _a: object, _opset: int): array { return [_ox_unary(ins[0], 6, 0.0, 0.0, true)]; }
+fn _op_Abs(ins: array, _a: object, _opset: int): array { return [_ox_unary(ins[0], 7, 0.0, 0.0, true)]; }
+fn _op_Erf(ins: array, _a: object, _opset: int): array { return [_ox_unary(ins[0], 8, 0.0, 0.0, false)]; }
+
+fn _op_LeakyRelu(ins: array, a: object, _opset: int): array {
+    return [_ox_unary(ins[0], 9, _ox_att(a, "alpha", 0.01) + 0.0, 0.0, false)];
+}
+
+// Bounds from inputs 1 and 2 (opset 11 on, either may be absent) or the min / max attributes (before).
+fn _op_Clip(ins: array, a: object, opset: int): array {
+    let lo: float = -3.4028234663852886e38;
+    let hi: float = 3.4028234663852886e38;
+    if (opset >= 11) {
+        if (len(ins) > 1 && ins[1] != nil) { lo = ins[1].data[0] + 0.0; }
+        if (len(ins) > 2 && ins[2] != nil) { hi = ins[2].data[0] + 0.0; }
+    } else {
+        lo = _ox_att(a, "min", lo) + 0.0;
+        hi = _ox_att(a, "max", hi) + 0.0;
+    }
+    return [_ox_unary(ins[0], 10, lo, hi, true)];
+}
+
+fn _op_Identity(ins: array, _a: object, _opset: int): array { return [ins[0]]; }
+
+// Inference: the input itself, and an all-true mask if one is asked for.
+fn _op_Dropout(ins: array, _a: object, _opset: int): array {
+    let mask: [float] = Array.Create(len(ins[0].data), Type.Float);
+    iter(i from 0 to len(mask)) { mask[i] = 1.0; }
+    return [ins[0], _ox_t(ins[0].shape, mask, true)];
+}
+
+fn _op_MatMul(ins: array, _a: object, _opset: int): array {
+    let A = ins[0];
+    let B = ins[1];
+    let sa = Array.Clone(A.shape);
+    let sb = Array.Clone(B.shape);
+    let dropM: bool = len(sa) == 1;
+    let dropN: bool = len(sb) == 1;
+    if (dropM) { sa = [1, sa[0]]; }
+    if (dropN) { sb = [sb[0], 1]; }
+    let M: int = sa[len(sa) - 2];
+    let K: int = sa[len(sa) - 1];
+    let N: int = sb[len(sb) - 1];
+    if (sb[len(sb) - 2] != K) {
+        throw(1, "Onnx: MatMul: shapes " + str(A.shape) + " and " + str(B.shape) + " do not multiply");
+    }
+    let ba = Array.Slice(sa, 0, len(sa) - 2);
+    let bb = Array.Slice(sb, 0, len(sb) - 2);
+    let bshape = _ox_bshape(ba, bb, "MatMul");
+    let nb: int = _ox_count(bshape);
+    let r: int = len(bshape);
+    let st_a = _ox_bstrides(ba, bshape);
+    let st_b = _ox_bstrides(bb, bshape);
+    let out: [float] = Array.Create(nb * M * N, Type.Float);
+    let xa = _ox_floats(A.data);
+    let xb = _ox_floats(B.data);
+    let idx: [int] = Array.Create(r, Type.Int);
+    iter(k from 0 to nb) {
+        let ao: int = 0;
+        let bo: int = 0;
+        iter(d from 0 to r) { ao = ao + idx[d] * st_a[d]; bo = bo + idx[d] * st_b[d]; }
+        _ox_mmk(xa, ao * M * K, xb, bo * K * N, out, k * M * N, M, K, N);
+        let d: int = r - 1;
+        while (d >= 0) {
+            idx[d] = idx[d] + 1;
+            if (idx[d] < bshape[d]) { d = -1; } else { idx[d] = 0; d--; }
+        }
+    }
+    let shape = Array.Clone(bshape);
+    if (!dropM) { Array.Append(shape, M); }
+    if (!dropN) { Array.Append(shape, N); }
+    return [_ox_t(shape, out, false)];
+}
+
+fn _op_Gemm(ins: array, a: object, _opset: int): array {
+    let A = ins[0];
+    let B = ins[1];
+    let ta: int = _ox_att(a, "transA", 0);
+    let tb: int = _ox_att(a, "transB", 0);
+    let M: int = ta == 1 ? A.shape[1] : A.shape[0];
+    let K: int = ta == 1 ? A.shape[0] : A.shape[1];
+    let N: int = tb == 1 ? B.shape[0] : B.shape[1];
+    if ((tb == 1 ? B.shape[1] : B.shape[0]) != K) {
+        throw(1, "Onnx: Gemm: shapes " + str(A.shape) + " and " + str(B.shape) + " do not multiply");
+    }
+    let hasC: int = 0;
+    let crs: int = 0;
+    let ccs: int = 0;
+    let cdata: [float] = Array.Create(1, Type.Float);
+    if (len(ins) > 2 && ins[2] != nil) {
+        let cs = ins[2].shape;
+        let full = _ox_bshape(cs, [M, N], "Gemm");
+        if (full[0] != M || full[1] != N) { throw(1, "Onnx: Gemm: C of shape " + str(cs) + " does not fit [M, N]"); }
+        let st = _ox_bstrides(cs, [M, N]);
+        crs = st[0];
+        ccs = st[1];
+        hasC = 1;
+        cdata = _ox_floats(ins[2].data);
+    }
+    let out: [float] = Array.Create(M * N, Type.Float);
+    _ox_gemmk(_ox_floats(A.data), _ox_floats(B.data), cdata, hasC, crs, ccs, out, M, K, N, ta, tb,
+              _ox_att(a, "alpha", 1.0) + 0.0, _ox_att(a, "beta", 1.0) + 0.0);
+    return [_ox_t([M, N], out, false)];
+}
+
+// Opset 13 on: along one axis (default -1). Before: the input as 2-D [before axis, from axis on] (default axis 1).
+fn _ox_softmax(ins: array, a: object, opset: int, lg: int, name: string): array {
+    let x = ins[0];
+    let r: int = len(x.shape);
+    let ax: int = _ox_axis(_ox_att(a, "axis", opset >= 13 ? -1 : 1), r, name);
+    let g = _ox_around(x.shape, ax);
+    if (opset < 13) { g = [g[0], _ox_count(x.shape) / g[0], 1]; }
+    let out: [float] = Array.Create(len(x.data), Type.Float);
+    if (len(x.data) > 0) { _ox_softk(_ox_floats(x.data), out, g[0], g[1], g[2], lg); }
+    return [_ox_t(x.shape, out, false)];
+}
+
+fn _op_Softmax(ins: array, a: object, opset: int): array { return _ox_softmax(ins, a, opset, 0, "Softmax"); }
+fn _op_LogSoftmax(ins: array, a: object, opset: int): array { return _ox_softmax(ins, a, opset, 1, "LogSoftmax"); }
+
+// [out size, pad before, pad after] of one spatial dimension.
+fn _ox_outdim(inp: int, k: int, s: int, d: int, mode: string, pb: int, pe: int, ceil: bool, op: string): array {
+    let ek: int = d * (k - 1) + 1;
+    if (mode == "SAME_UPPER" || mode == "SAME_LOWER") {
+        let o: int = (inp + s - 1) / s;
+        let total: int = (o - 1) * s + ek - inp;
+        if (total < 0) { total = 0; }
+        let before: int = mode == "SAME_UPPER" ? total / 2 : total - total / 2;
+        return [o, before, total - before];
+    }
+    if (mode == "VALID") { pb = 0; pe = 0; }
+    let num: int = inp + pb + pe - ek;
+    if (num < 0) { throw(1, "Onnx: " + op + ": the kernel is larger than the padded input"); }
+    let o: int = (ceil ? (num + s - 1) / s : num / s) + 1;
+    if (ceil && (o - 1) * s >= inp + pb) { o--; }          // a last window may not start in the end padding
+    return [o, pb, pe];
+}
+
+// The spatial geometry of a Conv or pool over x [N, C, L] or [N, C, H, W] with kernel ks:
+// { H, W, KH, KW, OH, OW, sh, sw, dh, dw, ph, pw, phe, pwe }, a 1-D case as H = KH = OH = 1.
+fn _ox_geom(x: object, ks: array, a: object, op: string, ceil: bool): object {
+    let sp: int = len(x.shape) - 2;
+    if (sp < 1 || sp > 2 || len(ks) != sp) { throw(1, "Onnx: " + op + ": only 1-D and 2-D data is supported"); }
+    let strides = _ox_att(a, "strides", sp == 1 ? [1] : [1, 1]);
+    let dil = _ox_att(a, "dilations", sp == 1 ? [1] : [1, 1]);
+    let pads = _ox_att(a, "pads", sp == 1 ? [0, 0] : [0, 0, 0, 0]);
+    let mode: string = _ox_att(a, "auto_pad", "NOTSET");
+    let g = { H: 1, W: 1, KH: 1, KW: 1, OH: 1, OW: 1, sh: 1, sw: 1, dh: 1, dw: 1, ph: 0, pw: 0, phe: 0, pwe: 0 };
+    let last: int = sp - 1;
+    let w = _ox_outdim(x.shape[2 + last], ks[last], strides[last], dil[last], mode, pads[last], pads[last + sp], ceil, op);
+    g.W = x.shape[2 + last]; g.KW = ks[last]; g.OW = w[0]; g.sw = strides[last]; g.dw = dil[last]; g.pw = w[1]; g.pwe = w[2];
+    if (sp == 2) {
+        let h = _ox_outdim(x.shape[2], ks[0], strides[0], dil[0], mode, pads[0], pads[2], ceil, op);
+        g.H = x.shape[2]; g.KH = ks[0]; g.OH = h[0]; g.sh = strides[0]; g.dh = dil[0]; g.ph = h[1]; g.phe = h[2];
+    }
+    return g;
+}
+
+fn _ox_outshape(x: object, ch: int, g: object): array {
+    return len(x.shape) == 3 ? [x.shape[0], ch, g.OW] : [x.shape[0], ch, g.OH, g.OW];
+}
+
+fn _op_Conv(ins: array, a: object, _opset: int): array {
+    let x = ins[0];
+    let w = ins[1];
+    let G: int = _ox_att(a, "group", 1);
+    let C: int = x.shape[1];
+    let M: int = w.shape[0];
+    if (C != w.shape[1] * G || M % G != 0) {
+        throw(1, "Onnx: Conv: weights " + str(w.shape) + " do not fit input " + str(x.shape) + " in " + str(G) + " groups");
+    }
+    let g = _ox_geom(x, _ox_att(a, "kernel_shape", Array.Slice(w.shape, 2, len(w.shape))), a, "Conv", false);
+    let N: int = x.shape[0];
+    let out: [float] = Array.Create(N * M * g.OH * g.OW, Type.Float);
+    let hasB: int = len(ins) > 2 && ins[2] != nil ? 1 : 0;
+    let b: [float] = hasB == 1 ? _ox_floats(ins[2].data) : Array.Create(1, Type.Float);
+    let q = _ox_ivec([N, C, g.H, g.W, M, G, g.KH, g.KW, g.OH, g.OW, g.sh, g.sw, g.dh, g.dw, g.ph, g.pw]);
+    let cg: int = C / G;
+    let mg: int = M / G;
+    let K: int = cg * g.KH * g.KW;
+    let P: int = g.OH * g.OW;
+    let colT: [float] = Array.Create(P * K, Type.Float);
+    let xd = _ox_floats(x.data);
+    let wd = _ox_floats(w.data);
+    iter(n from 0 to N) {
+        iter(gi from 0 to G) {
+            _ox_im2row(xd, (n * C + gi * cg) * g.H * g.W, colT, q);
+            _ox_convmm(wd, gi * mg * K, colT, b, gi * mg, hasB, out, (n * M + gi * mg) * P, mg, K, P);
+        }
+    }
+    return [_ox_t(_ox_outshape(x, M, g), out, false)];
+}
+
+fn _ox_pool(ins: array, a: object, mode: int, op: string): array {
+    let x = ins[0];
+    let ks = _ox_att(a, "kernel_shape", nil);
+    if (ks == nil) { throw(1, "Onnx: " + op + ": kernel_shape is required"); }
+    let g = _ox_geom(x, ks, a, op, _ox_att(a, "ceil_mode", 0) == 1);
+    let NC: int = x.shape[0] * x.shape[1];
+    let out: [float] = Array.Create(NC * g.OH * g.OW, Type.Float);
+    _ox_poolk(_ox_floats(x.data), out, _ox_ivec([NC, g.H, g.W, g.KH, g.KW, g.OH, g.OW, g.sh, g.sw, g.dh, g.dw, g.ph,
+              g.pw, g.phe, g.pwe, mode, _ox_att(a, "count_include_pad", 0)]));
+    return [_ox_t(_ox_outshape(x, x.shape[1], g), out, false)];
+}
+
+fn _op_MaxPool(ins: array, a: object, _opset: int): array { return _ox_pool(ins, a, 0, "MaxPool"); }
+fn _op_AveragePool(ins: array, a: object, _opset: int): array { return _ox_pool(ins, a, 1, "AveragePool"); }
+
+fn _ox_global(ins: array, mode: int): array {
+    let x = ins[0];
+    let rows: int = x.shape[0] * x.shape[1];
+    let n: int = rows > 0 ? len(x.data) / rows : 0;
+    let out: [float] = Array.Create(rows, Type.Float);
+    _ox_rowk(_ox_floats(x.data), out, rows, n, mode);
+    let shape = [x.shape[0], x.shape[1]];
+    iter(i from 2 to len(x.shape)) { Array.Append(shape, 1); }
+    return [_ox_t(shape, out, false)];
+}
+
+fn _op_GlobalAveragePool(ins: array, _a: object, _opset: int): array { return _ox_global(ins, 1); }
+fn _op_GlobalMaxPool(ins: array, _a: object, _opset: int): array { return _ox_global(ins, 2); }
+
+fn _op_BatchNormalization(ins: array, a: object, _opset: int): array {
+    let x = ins[0];
+    let N: int = x.shape[0];
+    let C: int = x.shape[1];
+    let inner: int = N * C > 0 ? len(x.data) / (N * C) : 0;
+    let out: [float] = Array.Create(len(x.data), Type.Float);
+    _ox_bnk(_ox_floats(x.data), _ox_floats(ins[1].data), _ox_floats(ins[2].data), _ox_floats(ins[3].data),
+            _ox_floats(ins[4].data), _ox_att(a, "epsilon", 1e-5) + 0.0, out, N, C, inner);
+    return [_ox_t(x.shape, out, false)];
+}
+
+fn _op_Flatten(ins: array, a: object, _opset: int): array {
+    let x = ins[0];
+    let r: int = len(x.shape);
+    let ax: int = _ox_att(a, "axis", 1);
+    if (ax < 0) { ax = ax + r; }
+    if (ax < 0 || ax > r) { throw(1, "Onnx: Flatten: axis out of range"); }
+    let outer: int = 1;
+    iter(i from 0 to ax) { outer = outer * x.shape[i]; }
+    return [_ox_t([outer, outer > 0 ? len(x.data) / outer : 0], x.data, x.int)];
+}
+
+fn _op_Reshape(ins: array, a: object, _opset: int): array {
+    let x = ins[0];
+    let want = _ox_ints(ins[1]);
+    let allowZero: bool = _ox_att(a, "allowzero", 0) == 1;
+    let shape = [];
+    let known: int = 1;
+    let free: int = -1;
+    iter(i from 0 to len(want)) {
+        let d: int = want[i];
+        if (d == 0 && !allowZero) { d = x.shape[i]; }
+        if (d == -1) { free = i; Array.Append(shape, 1); }
+        else { Array.Append(shape, d); known = known * d; }
+    }
+    let n: int = len(x.data);
+    if (free >= 0) { shape[free] = known > 0 ? n / known : 0; }
+    if (_ox_count(shape) != n) { throw(1, "Onnx: Reshape: " + str(x.shape) + " cannot become " + str(want)); }
+    return [_ox_t(shape, x.data, x.int)];
+}
+
+fn _op_Transpose(ins: array, a: object, _opset: int): array {
+    let x = ins[0];
+    let r: int = len(x.shape);
+    let perm = _ox_att(a, "perm", nil);
+    if (perm == nil) { perm = []; iter(i from 0 to r) { Array.Append(perm, r - 1 - i); } }
+    return [_ox_permute(x, perm)];
+}
+
+// Axes from input 1 (opset 13 on) or the axes attribute, normalized to rank.
+fn _ox_axes(ins: array, a: object, rank: int, op: string): array {
+    let axes = nil;
+    if (len(ins) > 1 && ins[1] != nil) { axes = _ox_ints(ins[1]); } else { axes = _ox_att(a, "axes", nil); }
+    if (axes == nil) return nil;
+    let out = [];
+    iter(i from 0 to len(axes)) { Array.Append(out, _ox_axis(axes[i], rank, op)); }
+    return out;
+}
+
+fn _op_Squeeze(ins: array, a: object, _opset: int): array {
+    let x = ins[0];
+    let axes = _ox_axes(ins, a, len(x.shape), "Squeeze");
+    let shape = [];
+    iter(i from 0 to len(x.shape)) {
+        let drop: bool = axes == nil ? x.shape[i] == 1 : Array.Contains(axes, i);
+        if (drop && x.shape[i] != 1) { throw(1, "Onnx: Squeeze: dimension " + str(i) + " is not 1"); }
+        if (!drop) { Array.Append(shape, x.shape[i]); }
+    }
+    return [_ox_t(shape, x.data, x.int)];
+}
+
+fn _op_Unsqueeze(ins: array, a: object, _opset: int): array {
+    let x = ins[0];
+    let r: int = len(x.shape);
+    let raw = nil;
+    if (len(ins) > 1 && ins[1] != nil) { raw = _ox_ints(ins[1]); } else { raw = _ox_att(a, "axes", []); }
+    let rank: int = r + len(raw);
+    let axes = [];
+    iter(i from 0 to len(raw)) { Array.Append(axes, _ox_axis(raw[i], rank, "Unsqueeze")); }
+    let shape = [];
+    let k: int = 0;
+    iter(i from 0 to rank) {
+        if (Array.Contains(axes, i)) { Array.Append(shape, 1); }
+        else { Array.Append(shape, x.shape[k]); k++; }
+    }
+    return [_ox_t(shape, x.data, x.int)];
+}
+
+fn _op_Concat(ins: array, a: object, _opset: int): array {
+    let first = ins[0];
+    let r: int = len(first.shape);
+    let ax: int = _ox_axis(_ox_att(a, "axis", 0), r, "Concat");
+    let shape = Array.Clone(first.shape);
+    let total: int = 0;
+    let isInt: bool = true;
+    iter(t from 0 to len(ins)) {
+        let s = ins[t].shape;
+        if (len(s) != r) { throw(1, "Onnx: Concat: ranks differ"); }
+        iter(i from 0 to r) {
+            if (i != ax && s[i] != shape[i]) { throw(1, "Onnx: Concat: shapes " + str(shape) + " and " + str(s) + " differ off the axis"); }
+        }
+        total = total + s[ax];
+        isInt = isInt && ins[t].int;
+    }
+    shape[ax] = total;
+    let g = _ox_around(shape, ax);
+    let out: [float] = Array.Create(_ox_count(shape), Type.Float);
+    let at: int = 0;
+    iter(o from 0 to g[0]) {
+        iter(t from 0 to len(ins)) {
+            let blk: int = ins[t].shape[ax] * g[2];
+            _ox_copyk(_ox_floats(ins[t].data), o * blk, out, at, blk);
+            at = at + blk;
+        }
+    }
+    return [_ox_t(shape, out, isInt)];
+}
+
+fn _op_Shape(ins: array, a: object, _opset: int): array {
+    let s = ins[0].shape;
+    let r: int = len(s);
+    let start: int = _ox_att(a, "start", 0);
+    let end: int = _ox_att(a, "end", r);
+    if (start < 0) { start = start + r; }
+    if (end < 0) { end = end + r; }
+    start = start < 0 ? 0 : (start > r ? r : start);
+    end = end < start ? start : (end > r ? r : end);
+    let out: [float] = Array.Create(end - start, Type.Float);
+    iter(i from start to end) { out[i - start] = s[i]; }
+    return [_ox_t([end - start], out, true)];
+}
+
+fn _op_Gather(ins: array, a: object, _opset: int): array {
+    let x = ins[0];
+    let ind = ins[1];
+    let ax: int = _ox_axis(_ox_att(a, "axis", 0), len(x.shape), "Gather");
+    let g = _ox_around(x.shape, ax);
+    let ni: int = len(ind.data);
+    let shape = [];
+    iter(i from 0 to ax) { Array.Append(shape, x.shape[i]); }
+    iter(i from 0 to len(ind.shape)) { Array.Append(shape, ind.shape[i]); }
+    iter(i from ax + 1 to len(x.shape)) { Array.Append(shape, x.shape[i]); }
+    let out: [float] = Array.Create(g[0] * ni * g[2], Type.Float);
+    if (_ox_gatherk(_ox_floats(x.data), _ox_floats(ind.data), out, g[0], g[1], g[2], ni) < 0) {
+        throw(1, "Onnx: Gather: an index is out of range for " + str(x.shape[ax]));
+    }
+    return [_ox_t(shape, out, x.int)];
+}
+
+fn _op_Slice(ins: array, a: object, opset: int): array {
+    let x = ins[0];
+    let r: int = len(x.shape);
+    let starts = nil;
+    let ends = nil;
+    let axes = nil;
+    let steps = nil;
+    if (opset >= 10) {
+        starts = _ox_ints(ins[1]);
+        ends = _ox_ints(ins[2]);
+        if (len(ins) > 3 && ins[3] != nil) { axes = _ox_ints(ins[3]); }
+        if (len(ins) > 4 && ins[4] != nil) { steps = _ox_ints(ins[4]); }
+    } else {
+        starts = _ox_att(a, "starts", []);
+        ends = _ox_att(a, "ends", []);
+        axes = _ox_att(a, "axes", nil);
+    }
+    let first = [];
+    let step = [];
+    let shape = Array.Clone(x.shape);
+    iter(i from 0 to r) { Array.Append(first, 0); Array.Append(step, 1); }
+    iter(k from 0 to len(starts)) {
+        let ax: int = _ox_axis(axes == nil ? k : axes[k], r, "Slice");
+        let st: int = steps == nil ? 1 : steps[k];
+        if (st == 0) { throw(1, "Onnx: Slice: a step of 0"); }
+        let dim: int = x.shape[ax];
+        let s: int = starts[k];
+        let e: int = ends[k];
+        if (s < 0) { s = s + dim; }
+        if (e < 0) { e = e + dim; }
+        let cnt: int = 0;
+        if (st > 0) {
+            s = s < 0 ? 0 : (s > dim ? dim : s);
+            e = e < 0 ? 0 : (e > dim ? dim : e);
+            cnt = e > s ? (e - s + st - 1) / st : 0;
+        } else {
+            s = s < 0 ? -1 : (s > dim - 1 ? dim - 1 : s);
+            e = e < -1 ? -1 : (e > dim - 1 ? dim - 1 : e);
+            cnt = s > e ? (s - e - st - 1) / (0 - st) : 0;
+        }
+        first[ax] = s;
+        step[ax] = st;
+        shape[ax] = cnt;
+    }
+    let own = _ox_strides(x.shape);
+    let pst: [int] = Array.Create(r, Type.Int);
+    let base: int = 0;
+    iter(i from 0 to r) { pst[i] = own[i] * step[i]; base = base + first[i] * own[i]; }
+    let n: int = _ox_count(shape);
+    let out: [float] = Array.Create(n, Type.Float);
+    if (n > 0) { _ox_stridek(_ox_floats(x.data), base, pst, out, _ox_ivec(shape), r, n, Array.Create(r, Type.Int)); }
+    return [_ox_t(shape, out, x.int)];
+}
+
+// to: 1 float, 11 double (unchanged); 9 bool (0 or 1); the integer types truncate toward zero.
+fn _op_Cast(ins: array, a: object, _opset: int): array {
+    let to: int = _ox_att(a, "to", 1);
+    if (to == 1 || to == 11 || to == 10 || to == 16) { return [_ox_t(ins[0].shape, ins[0].data, false)]; }
+    if (to == 9) { return [_ox_unary(_ox_t(ins[0].shape, ins[0].data, true), 12, 0.0, 0.0, true)]; }
+    if (to == 8) { throw(1, "Onnx: Cast: string tensors are not supported"); }
+    return [_ox_unary(_ox_t(ins[0].shape, ins[0].data, true), 11, 0.0, 0.0, true)];
+}
+
+fn _ox_reduce(ins: array, a: object, mode: int, op: string): array {
+    let x = ins[0];
+    let r: int = len(x.shape);
+    let axes = _ox_axes(ins, a, r, op);
+    if (axes == nil || len(axes) == 0) {
+        if (_ox_att(a, "noop_with_empty_axes", 0) == 1) { return [x]; }
+        axes = [];
+        iter(i from 0 to r) { Array.Append(axes, i); }
+    }
+    let keep: bool = _ox_att(a, "keepdims", 1) == 1;
+    let order = [];
+    let kshape = [];
+    let shape = [];
+    let rows: int = 1;
+    iter(i from 0 to r) {
+        let red: bool = Array.Contains(axes, i);
+        if (!red) { Array.Append(order, i); Array.Append(kshape, x.shape[i]); rows = rows * x.shape[i]; }
+        if (!red || keep) { Array.Append(shape, red ? 1 : x.shape[i]); }
+    }
+    iter(i from 0 to r) { if (Array.Contains(axes, i)) { Array.Append(order, i); } }
+    let p = _ox_permute(x, order);
+    let n: int = rows > 0 ? len(p.data) / rows : 0;
+    let out: [float] = Array.Create(rows, Type.Float);
+    if (n > 0) { _ox_rowk(p.data, out, rows, n, mode); }
+    return [_ox_t(shape, out, x.int && mode != 1)];
+}
+
+fn _op_ReduceSum(ins: array, a: object, _opset: int): array { return _ox_reduce(ins, a, 0, "ReduceSum"); }
+fn _op_ReduceMean(ins: array, a: object, _opset: int): array { return _ox_reduce(ins, a, 1, "ReduceMean"); }
+fn _op_ReduceMax(ins: array, a: object, _opset: int): array { return _ox_reduce(ins, a, 2, "ReduceMax"); }
+
+fn _op_ArgMax(ins: array, a: object, _opset: int): array {
+    let x = ins[0];
+    let r: int = len(x.shape);
+    let ax: int = _ox_axis(_ox_att(a, "axis", 0), r, "ArgMax");
+    let g = _ox_around(x.shape, ax);
+    let out: [float] = Array.Create(g[0] * g[2], Type.Float);
+    _ox_argk(_ox_floats(x.data), out, g[0], g[1], g[2], _ox_att(a, "select_last_index", 0));
+    let shape = [];
+    iter(i from 0 to r) {
+        if (i != ax) { Array.Append(shape, x.shape[i]); }
+        else if (_ox_att(a, "keepdims", 1) == 1) { Array.Append(shape, 1); }
+    }
+    return [_ox_t(shape, out, true)];
+}
+
+// The operator's implementation, or nil.
+fn _ox_op(name: string) {
+    if (name == "Add") return _op_Add;
+    if (name == "Sub") return _op_Sub;
+    if (name == "Mul") return _op_Mul;
+    if (name == "Div") return _op_Div;
+    if (name == "Pow") return _op_Pow;
+    if (name == "Max") return _op_Max;
+    if (name == "Min") return _op_Min;
+    if (name == "Relu") return _op_Relu;
+    if (name == "LeakyRelu") return _op_LeakyRelu;
+    if (name == "Sigmoid") return _op_Sigmoid;
+    if (name == "Tanh") return _op_Tanh;
+    if (name == "Erf") return _op_Erf;
+    if (name == "Exp") return _op_Exp;
+    if (name == "Log") return _op_Log;
+    if (name == "Sqrt") return _op_Sqrt;
+    if (name == "Abs") return _op_Abs;
+    if (name == "Neg") return _op_Neg;
+    if (name == "Clip") return _op_Clip;
+    if (name == "Softmax") return _op_Softmax;
+    if (name == "LogSoftmax") return _op_LogSoftmax;
+    if (name == "Gemm") return _op_Gemm;
+    if (name == "MatMul") return _op_MatMul;
+    if (name == "Conv") return _op_Conv;
+    if (name == "MaxPool") return _op_MaxPool;
+    if (name == "AveragePool") return _op_AveragePool;
+    if (name == "GlobalAveragePool") return _op_GlobalAveragePool;
+    if (name == "GlobalMaxPool") return _op_GlobalMaxPool;
+    if (name == "BatchNormalization") return _op_BatchNormalization;
+    if (name == "Flatten") return _op_Flatten;
+    if (name == "Reshape") return _op_Reshape;
+    if (name == "Transpose") return _op_Transpose;
+    if (name == "Squeeze") return _op_Squeeze;
+    if (name == "Unsqueeze") return _op_Unsqueeze;
+    if (name == "Concat") return _op_Concat;
+    if (name == "Shape") return _op_Shape;
+    if (name == "Gather") return _op_Gather;
+    if (name == "Slice") return _op_Slice;
+    if (name == "Cast") return _op_Cast;
+    if (name == "ReduceSum") return _op_ReduceSum;
+    if (name == "ReduceMean") return _op_ReduceMean;
+    if (name == "ReduceMax") return _op_ReduceMax;
+    if (name == "ArgMax") return _op_ArgMax;
+    if (name == "Identity") return _op_Identity;
+    if (name == "Dropout") return _op_Dropout;
+    return nil;
+}
+
+// ============================================================
+//  Loading
+// ============================================================
+
+fn _ox_arr(v): array { return v == nil ? [] : v; }
+
+// A TensorProto as a tensor. Integer kinds: 2 uint8, 3 int8, 4 uint16, 5 int16, 6 int32, 7 int64, 9 bool,
+// 12 uint32, 13 uint64.
+fn _ox_tensor(tp, what: string): object {
+    let shape = [];
+    let dims = _ox_arr(tp.dims);
+    let label: string = "tensor '" + tp.name + "'";
+    iter(i from 0 to len(dims)) {
+        if (dims[i] < 0) { throw(1, "Onnx: " + what + ": " + label + " has a negative dimension"); }
+        Array.Append(shape, dims[i]);
+    }
+    let n: int = capture(_ox_count(shape), -1);
+    if (n < 0) { throw(1, "Onnx: " + what + ": " + label + " is too large"); }
+    let dt: int = tp.data_type;
+    if (tp.data_location == 1) { throw(1, "Onnx: " + what + ": " + label + " is kept in an external file; save the model with its weights inside"); }
+    if (dt == 10 || dt == 16) { throw(1, "Onnx: " + what + ": " + label + " is float16; export the model as float32"); }
+    let size: int = 0;
+    if (dt == 1 || dt == 6 || dt == 12) { size = 4; }
+    else if (dt == 7 || dt == 11 || dt == 13) { size = 8; }
+    else if (dt == 2 || dt == 3 || dt == 9) { size = 1; }
+    else if (dt == 4 || dt == 5) { size = 2; }
+    else { throw(1, "Onnx: " + what + ": " + label + " has data type " + str(dt) + ", which is not supported"); }
+    // Both lengths checked before the allocation: the dimensions come from the file.
+    let raw = tp.raw_data;
+    let useRaw: bool = raw != nil && len(raw) > 0;
+    let src = dt == 1 ? _ox_arr(tp.float_data) : (dt == 11 ? _ox_arr(tp.double_data) :
+              (dt == 7 || dt == 13 ? _ox_arr(tp.int64_data) : _ox_arr(tp.int32_data)));
+    if (useRaw && len(raw) != n * size) { throw(1, "Onnx: " + what + ": " + label + " has " + str(len(raw)) + " bytes for " + str(n) + " values"); }
+    if (!useRaw && len(src) != n) { throw(1, "Onnx: " + what + ": " + label + " has " + str(len(src)) + " values for shape " + str(shape)); }
+    let data: [float] = Array.Create(n, Type.Float);
+    if (useRaw) {
+        if (dt == 1) { _ox_rawf32(raw, data, n); }
+        else {
+            iter(i from 0 to n) {
+                let o: int = i * size;
+                let v: float = 0.0;
+                if (dt == 11) { v = Buffer.ReadFloat64At(raw, o); }
+                else if (dt == 7) { v = Buffer.ReadU32At(raw, o) + Buffer.ReadI32At(raw, o + 4) * 4294967296.0; }
+                else if (dt == 13) { v = Buffer.ReadU32At(raw, o) + Buffer.ReadU32At(raw, o + 4) * 4294967296.0; }
+                else if (dt == 6) { v = Buffer.ReadI32At(raw, o) + 0.0; }
+                else if (dt == 12) { v = Buffer.ReadU32At(raw, o) + 0.0; }
+                else if (dt == 5) { v = Buffer.ReadI16At(raw, o) + 0.0; }
+                else if (dt == 4) { v = Buffer.ReadU16At(raw, o) + 0.0; }
+                else if (dt == 3) { v = Buffer.ReadI8At(raw, o) + 0.0; }
+                else { v = Buffer.ReadU8At(raw, o) + 0.0; }
+                data[i] = v;
+            }
+        }
+    } else {
+        iter(i from 0 to n) { data[i] = src[i] + 0.0; }
+    }
+    return _ox_t(shape, data, dt != 1 && dt != 11);
+}
+
+fn _ox_attr(at, what: string) {
+    let k: int = at.type;
+    if (k == 1) return at.f + 0.0;
+    if (k == 2) return at.i;
+    if (k == 3) return at.s == nil ? "" : Buffer.ToString(at.s);
+    if (k == 4) return _ox_tensor(at.t, what);
+    if (k == 6) return _ox_arr(at.floats);
+    if (k == 7) return _ox_arr(at.ints);
+    if (k == 8) {
+        let out = [];
+        let ss = _ox_arr(at.strings);
+        iter(i from 0 to len(ss)) { Array.Append(out, Buffer.ToString(ss[i])); }
+        return out;
+    }
+    return nil;                                            // graphs and the rest: no supported operator takes them
+}
+
+// A Constant node's value.
+fn _ox_constant(a: object, what: string): object {
+    if (Object.HasKey(a, "value")) return a["value"];
+    if (Object.HasKey(a, "value_float")) return _ox_t([], [a["value_float"] + 0.0], false);
+    if (Object.HasKey(a, "value_int")) return _ox_t([], [a["value_int"] + 0.0], true);
+    if (Object.HasKey(a, "value_floats")) return _ox_t([len(a["value_floats"])], _ox_floats(a["value_floats"]), false);
+    if (Object.HasKey(a, "value_ints")) return _ox_t([len(a["value_ints"])], _ox_floats(a["value_ints"]), true);
+    throw(1, "Onnx: " + what + ": a Constant without a numeric value");
+}
+
+// e rethrown as an Onnx error: as it is if it is one, else (a damaged model reaching a VM error) prefixed with where.
+fn _ox_fail(e, where: string) {
+    let msg: string = str(e.Error);
+    if (String.StartsWith(msg, "Onnx: ")) { throw(1, msg); }
+    throw(1, "Onnx: " + where + ": " + msg);
+}
+
+fn _ox_parse(bytes: block, what: string): OnnxModel {
+    let types = Pb.LoadProto(_OX_SCHEMA, nil);
+    let m = nil;
+    try { m = Pb.Decode(bytes, types["ModelProto"]); } catch (e) { m = nil; }
+    if (m == nil || m.graph == nil) { throw(1, "Onnx: " + what + ": not an ONNX model"); }
+    let model = nil;
+    try { model = _ox_build(m, what); } catch (e) { _ox_fail(e, what + ": a damaged model"); }
+    return model;
+}
+
+fn _ox_build(m, what: string): OnnxModel {
+    let opset: int = 0;
+    let ops = _ox_arr(m.opset_import);
+    iter(i from 0 to len(ops)) {
+        if (ops[i].domain == "" || ops[i].domain == "ai.onnx") { opset = ops[i].version; }
+    }
+    if (opset == 0) { opset = 1; }
+    let g = m.graph;
+    let consts = {};
+    let inits = _ox_arr(g.initializer);
+    iter(i from 0 to len(inits)) { consts[inits[i].name] = _ox_tensor(inits[i], what); }
+    let nodes = [];
+    let missing = [];
+    let gn = _ox_arr(g.node);
+    iter(i from 0 to len(gn)) {
+        let nd = gn[i];
+        let a = {};
+        let ats = _ox_arr(nd.attribute);
+        iter(j from 0 to len(ats)) { a[ats[j].name] = _ox_attr(ats[j], what); }
+        let outs = _ox_arr(nd.output);
+        let known: bool = nd.domain == "" || nd.domain == "ai.onnx";
+        if (known && nd.op_type == "Constant") {
+            consts[outs[0]] = _ox_constant(a, what);
+        } else {
+            let f = known ? _ox_op(nd.op_type) : nil;
+            if (f == nil) {
+                let label: string = known ? nd.op_type : nd.domain + "." + nd.op_type;
+                if (!Array.Contains(missing, label)) { Array.Append(missing, label); }
+            }
+            Array.Append(nodes, { op: nd.op_type, f: f, ins: _ox_arr(nd.input), outs: outs, a: a });
+        }
+    }
+    if (len(missing) > 0) { throw(1, "Onnx: " + what + ": operators not supported: " + String.Join(missing, ", ")); }
+    let inputs = [];
+    let gi = _ox_arr(g.input);
+    iter(i from 0 to len(gi)) {
+        let v = gi[i];
+        if (!Object.HasKey(consts, v.name)) {
+            let shape = [];
+            let isInt: bool = false;
+            if (v.type != nil && v.type.tensor_type != nil) {
+                let et: int = v.type.tensor_type.elem_type;
+                isInt = et != 1 && et != 11 && et != 10 && et != 16;
+                if (v.type.tensor_type.shape != nil) {
+                    let dims = _ox_arr(v.type.tensor_type.shape.dim);
+                    iter(j from 0 to len(dims)) { Array.Append(shape, dims[j].dim_value > 0 ? dims[j].dim_value : -1); }
+                } else {
+                    shape = nil;
+                }
+            }
+            Array.Append(inputs, { name: v.name, shape: shape, int: isInt });
+        }
+    }
+    let outputs = [];
+    let go = _ox_arr(g.output);
+    iter(i from 0 to len(go)) { Array.Append(outputs, go[i].name); }
+    // What Run drops after each node: what no later node reads, unless the graph returns it.
+    let last = {};
+    iter(k from 0 to len(nodes)) { foreach (name in nodes[k].ins) { last[name] = k; } }
+    iter(k from 0 to len(nodes)) {
+        let frees = [];
+        foreach (name in nodes[k].ins) { if (last[name] == k && !Array.Contains(frees, name)) { Array.Append(frees, name); } }
+        foreach (name in nodes[k].outs) { if ((last[name] ?? -1) <= k && !Array.Contains(frees, name)) { Array.Append(frees, name); } }
+        nodes[k].frees = Array.Where(frees, fn(name) => name != "" && !Array.Contains(outputs, name));
+    }
+    let model = new OnnxModel();
+    model._nodes = nodes;
+    model._consts = consts;
+    model._inputs = inputs;
+    model._outputs = outputs;
+    model._opset = opset;
+    return model;
+}
+
+class Onnx {
+    fn static Load(path: string): OnnxModel {
+        let bytes = nil;
+        try { bytes = File.ReadAllBytes(path); } catch (e) { bytes = nil; }
+        if (bytes == nil) { throw(1, "Onnx: cannot read " + path); }
+        return _ox_parse(bytes, path);
+    }
+
+    fn static Parse(bytes: block): OnnxModel { return _ox_parse(bytes, "model"); }
+}
+
+// ============================================================
+//  Running
+// ============================================================
+
+class OnnxModel {
+    let _nodes = [];
+    let _consts = {};
+    let _inputs = [];
+    let _outputs = [];
+    let _opset = 0;
+
+    fn Inputs(): array {
+        let out = [];
+        iter(i from 0 to len(this._inputs)) {
+            let s = this._inputs[i].shape;
+            Array.Append(out, { name: this._inputs[i].name, shape: s == nil ? nil : Array.Clone(s) });
+        }
+        return out;
+    }
+
+    fn Outputs(): array { return Array.Clone(this._outputs); }
+
+    fn Run(feeds: object): object {
+        let vals = {};
+        let sizes = {};     // values each tensor a node made holds, by name
+        let live: int = 0;  // their sum while they are kept
+        let keys = Object.Keys(this._consts);
+        iter(i from 0 to len(keys)) { vals[keys[i]] = this._consts[keys[i]]; }
+        iter(i from 0 to len(this._inputs)) {
+            let inp = this._inputs[i];
+            let f = feeds == nil ? nil : feeds[inp.name];
+            if (f == nil || type(f.shape) != Type.Array || type(f.data) != Type.Array) {
+                throw(1, "Onnx: input '" + inp.name + "' needs a tensor { shape, data }");
+            }
+            let n: int = _ox_count(f.shape);
+            if (len(f.data) != n) {
+                throw(1, "Onnx: input '" + inp.name + "' has " + str(len(f.data)) + " values for shape " + str(f.shape));
+            }
+            let want = inp.shape;
+            if (want != nil) {
+                let fits: bool = len(want) == len(f.shape);
+                iter(d from 0 to len(want)) { if (fits && want[d] >= 0 && want[d] != f.shape[d]) { fits = false; } }
+                if (!fits) { throw(1, "Onnx: input '" + inp.name + "' has shape " + str(f.shape) + ", the model takes " + str(want)); }
+            }
+            vals[inp.name] = _ox_t(Array.Clone(f.shape), _ox_floats(f.data), inp.int);
+        }
+        iter(k from 0 to len(this._nodes)) {
+            let nd = this._nodes[k];
+            let ins = [];
+            iter(j from 0 to len(nd.ins)) {
+                let name: string = nd.ins[j];
+                if (name == "") { Array.Append(ins, nil); }
+                else {
+                    let t = vals[name];
+                    if (t == nil) { throw(1, "Onnx: " + nd.op + " needs '" + name + "', which nothing made"); }
+                    Array.Append(ins, t);
+                }
+            }
+            let f = nd.f;
+            let outs = nil;
+            try { outs = f(ins, nd.a, this._opset); } catch (e) { _ox_fail(e, nd.op); }    // a damaged model's node
+            iter(j from 0 to len(nd.outs)) {
+                if (nd.outs[j] != "" && j < len(outs)) {
+                    vals[nd.outs[j]] = outs[j];
+                    live = live + len(outs[j].data) - (sizes[nd.outs[j]] ?? 0);
+                    sizes[nd.outs[j]] = len(outs[j].data);
+                }
+            }
+            if (live > _OX_MAX_LIVE) { throw(1, "Onnx: " + nd.op + ": the model holds more than " + str(_OX_MAX_LIVE) + " values at once"); }
+            foreach (name in nd.frees) {
+                live = live - (sizes[name] ?? 0);
+                sizes[name] = 0;
+                vals[name] = nil;
+            }
+        }
+        let result = {};
+        iter(i from 0 to len(this._outputs)) {
+            let t = vals[this._outputs[i]];
+            if (t == nil) { throw(1, "Onnx: output '" + this._outputs[i] + "' was never made"); }
+            result[this._outputs[i]] = { shape: Array.Clone(t.shape), data: Array.Clone(t.data), int: t.int };
+        }
+        return result;
+    }
+}
+
+export { Onnx, OnnxModel };

@@ -29,10 +29,10 @@ fn benchSep() { Console.WriteLine(String.Repeat("-", 74)); }
 
 fn check(label, got, expected) {
     if (got == expected) {
-        passed += 1;
+        passed++;
         Console.WriteLine("  PASS  " + label);
     } else {
-        failed += 1;
+        failed++;
         Console.WriteLine("  FAIL  " + label);
         Console.WriteLine("        expected: " + str(expected));
         Console.WriteLine("        got:      " + str(got));
@@ -377,6 +377,14 @@ fn test_multiline_strings() {
     c2.Load("raw = '''\nno \\n escape here\n'''\n");
     let raw = c2.GetString("raw", nil);
     checkTrue("ml literal no escape", String.Contains(raw, "no \\n escape here"));
+
+    // One or two quotes may end the content: the delimiter is the last three of the run
+    // (TOML 1.0's own examples), and the next line is read as its own key.
+    let c3 = new Config();
+    c3.Load("lit = ''''That,' she said, 'is still pointless.''''\nb = \"\"\"\"\"This,\" she said, \"is pointless.\"\"\"\"\"\nn = 1\n");
+    check("ml literal with a quote before the delimiter", c3.Get("lit"), "'That,' she said, 'is still pointless.'");
+    check("ml basic with two quotes before the delimiter", c3.Get("b"), "\"\"This,\" she said, \"is pointless.\"\"");
+    check("the line after a quote-ended string is still read", c3.Get("n"), 1);
 }
 
 fn test_yaml_scalars() {
@@ -423,6 +431,44 @@ fn test_yaml_inline_flow() {
     let colors = c.GetArray("colors");
     check("yaml flow array len", len(colors), 3);
     check("yaml flow array[1]",  colors[1],   "green");
+    c = new Config();
+    c.LoadYaml("{\n  \"name\": \"x\",\n  \"list\": [1, 2],\n  \"m\":{\"k\":true}\n}\n");
+    check("a flow mapping as the whole document is the root", c.GetString("name", nil), "x");
+    check("... and JSON's key:value without a space reads too", c.GetBool("m.k", nil), true);
+    c = new Config();
+    c.LoadYaml("a:\n  {x: 1}\nl:\n  [\n    1,\n    2\n  ]\nb: 3\n");
+    check("a flow mapping on the line under its key is its value", c.GetInt("a.x", nil), 1);
+    check("... and a flow sequence over the lines under it", Json.Stringify(c.Get("l")), "[1,2]");
+    check("... and the next key still loads", c.GetInt("b", nil), 3);
+}
+
+// A value goes on over the lines under it, folded as libyaml does.
+fn test_yaml_multiline() {
+    Console.WriteLine("\n[28b] YAML - values over several lines");
+    let c = new Config();
+    c.LoadYaml("a: plain text\n  goes on\nq: \"quoted\n\n  more\"\nf: [1,\n2]\nm: {x: 1, # c\n  y: [2,\n   3]}\n"
+             + "l:\n  - one\n    two\n  - k: v\n      w\n    j: 2\nb: 3\n");
+    check("a plain scalar folds its lines", c.GetString("a", nil), "plain text goes on");
+    check("a blank line in a quoted scalar is a newline", c.GetString("q", nil), "quoted\nmore");
+    check("a flow sequence ends where it closes", Json.Stringify(c.Get("f")), "[1,2]");
+    check("a flow map holds a nested flow over lines", Json.Stringify(c.Get("m")), "{\"x\":1,\"y\":[2,3]}");
+    check("a sequence item and its key go on deeper", Json.Stringify(c.Get("l")), "[\"one two\",{\"k\":\"v w\",\"j\":2}]");
+    check("the next key still loads", c.GetInt("b", nil), 3);
+    c = new Config();
+    c.LoadYaml("a: [1, 2\nb: 3\n");
+    check("an unclosed flow does not take the next line", c.GetInt("b", nil), 3);
+    c = new Config();
+    c.LoadYaml("l:\n  -\n    {x: 1}\n  -\n    - a\n    - b\n  -\n  -\n    k: v\n    j: 2\n"
+             + "run:\n  echo one\n  two\ntitle: Array [x\nother: y]\n");
+    check("an empty item takes the flow, list, nothing or map under it",
+          Json.Stringify(c.Get("l")), "[{\"x\":1},[\"a\",\"b\"],null,{\"k\":\"v\",\"j\":2}]");
+    check("a scalar on the lines under its key is its value", c.GetString("run", nil), "echo one two");
+    check("a bracket in a plain scalar opens nothing", c.GetString("other", nil), "y]");
+    c = new Config();
+    c.LoadYaml("k:\n  |\n    text\n    more\nl:\n  -\n    >-\n      folded\n      line\nb: 1\n");
+    check("a block scalar on the line under its key is its value", c.GetString("k", nil), "text\nmore\n");
+    check("... and under an empty item", c.GetArray("l")[0], "folded line");
+    check("... and the next key still loads", c.GetInt("b", nil), 1);
 }
 
 // Nesting past Config.MAX_NEST loads as nil instead of running out of call frames.
@@ -444,6 +490,21 @@ fn test_nesting_limit() {
     c.LoadYaml(yaml(200));
     check("yaml past the limit is nil", c.Get("a"), nil);
     check("yaml: the next line still loads", c.GetInt("b", nil), 2);
+
+    // Dotted keys, [a.b] headers and YAML indentation nest without the parser recursing; 200 levels
+    // once loaded and then made ToString and Save raise. Past MAX_DEPTH containers load as nil.
+    let path = fn(d) { return String.Repeat("a.", d - 1) + "a"; };
+    var ymap = "";
+    iter (i from 0 to 199) { ymap = ymap + String.Repeat(" ", i) + "a:\n"; }
+    foreach (src in [path(200) + " = 1\nb = 2\n", "[" + path(200) + "]\nx = 1\n[b]\n", ymap + String.Repeat(" ", 199) + "a: 1\nb: 2\n"]) {
+        c = new Config();
+        if (String.StartsWith(src, " ") || String.StartsWith(src, "a:")) { c.LoadYaml(src); } else { c.Load(src); }
+        let back = new Config();
+        back.Load(c.ToString());
+        checkTrue("200 levels deep cut at MAX_DEPTH, saved and read back: " + String.Left(src, 12),
+                  c.Get(path(Config.MAX_DEPTH - 1)) != nil && c.Get(path(Config.MAX_DEPTH)) == nil && c.Has("b") &&
+                  back.ToString() == c.ToString());
+    }
 }
 
 fn test_yaml_booleans() {
@@ -553,6 +614,23 @@ fn test_dotenv() {
     c5.LoadEnvFile(p);
     check(".env file C interpolated", c5.GetString("C", nil), "1-two");
     File.Delete(p);
+
+    // Expansion budget: each value repeats the one before it eight times, so 244 bytes of .env made 256 MiB.
+    // Past max(1 MiB, input) the value expanding and every later one with a reference are nil.
+    var bomb = "V0=xxxxxxxxxxxxxxxx\n";
+    let c6 = new Config();
+    c6.Set("v0", "xxxxxxxxxxxxxxxx");
+    iter (i from 1 to 9) {
+        bomb = bomb + "V" + str(i) + "=" + String.Repeat("$V" + str(i - 1), 8) + "\n";
+        c6.Set("v" + str(i), String.Repeat("${v" + str(i - 1) + "}", 8));
+    }
+    let c7 = new Config();
+    c7.LoadEnv(bomb);
+    checkTrue(".env expansion budget: V5 (512 KiB) expands, V6..V8 are nil",
+              len(c7.GetString("V5", "")) == 524288 && c7.Get("V6") == nil && c7.Get("V8") == nil);
+    c6.Interpolate();
+    checkTrue("Interpolate expansion budget: v5 expands, v6..v8 are nil",
+              len(c6.GetString("v5", "")) == 524288 && c6.Get("v6") == nil && c6.Get("v8") == nil);
 }
 
 fn test_unicode_escapes() {
@@ -645,6 +723,21 @@ fn test_yaml_compact_sequences() {
     check("compact list of maps",    Json.Stringify(c.Get("steps")), "[{\"name\":\"x\",\"run\":\"y\"},{\"name\":\"z\"}]");
     check("nested compact list",     Json.Stringify(c.Get("job.needs")), "[\"one\",\"two\"]");
     check("key after nested list",   c.GetString("job.env", nil),    "e");
+}
+
+// A flow left open on every line rescanned to the end of the text from each
+// one: 20000 lines took about 15 s (found by fuzzing).
+fn test_yaml_unclosed_flows() {
+    Console.WriteLine("\n[44] YAML - unclosed flow collections");
+    let c = new Config();
+    c.LoadYaml("a: [[1,\n[2,\n3]],\n4]\nb: 5\n");
+    check("a flow closed lines later", c.ToString(), "a = [[1, [2, 3]], 4]\nb = 5\n");
+    let u = new Config();
+    let t0: int = Time.Ticks();
+    u.LoadYaml("d: [1,\n" + String.Repeat("[1,\n", 20000) + "b: 2\n");
+    let ms: float = Time.TicksToMs(Time.Ticks() - t0);
+    check("unclosed flows each read as their own line", u.ToString(), "d = [1]\nb = 2\n");
+    checkTrue("20000 of them load in linear time (" + str(int(ms)) + " ms)", ms < 2000.0);
 }
 
 fn test_yaml_block_chomping() {
@@ -760,6 +853,7 @@ fn Main() {
     test_yaml_nested();
     test_yaml_sequences();
     test_yaml_inline_flow();
+    test_yaml_multiline();
     test_nesting_limit();
     test_yaml_booleans();
     test_yaml_load_file();
@@ -771,6 +865,7 @@ fn Main() {
     test_array_of_tables_subtables();
     test_quoted_keys();
     test_yaml_compact_sequences();
+    test_yaml_unclosed_flows();
     test_yaml_block_chomping();
     test_yaml_quoted_escapes();
     test_invalid_values();
@@ -799,33 +894,33 @@ fn Main() {
     bench("Load  small TOML  (3 keys)", fn() {
         let c = new Config();
         c.Load(toml_small);
-        _sink = _sink + 1;
+        _sink++;
     }, 1000);
     bench("Load  medium TOML (3 sections, 9 keys)", fn() {
         let c = new Config();
         c.Load(toml_medium);
-        _sink = _sink + 1;
+        _sink++;
     }, 300);
 
     Console.WriteLine("\n[ Read (warm config) ]");
     bench("GetString  existing key", fn() {
-        let v = cfg_warm.GetString("server.host", ""); _sink = _sink + 1;
+        let v = cfg_warm.GetString("server.host", ""); _sink++;
     }, 10000);
     bench("GetInt     existing key", fn() {
         let v = cfg_warm.GetInt("server.port", 0); _sink = _sink + v;
     }, 10000);
     bench("GetBool    existing key", fn() {
-        let v = cfg_warm.GetBool("database.ssl", false); _sink = _sink + 1;
+        let v = cfg_warm.GetBool("database.ssl", false); _sink++;
     }, 10000);
     bench("GetString  missing key (default fallback)", fn() {
-        let v = cfg_warm.GetString("no.such.key", "fallback"); _sink = _sink + 1;
+        let v = cfg_warm.GetString("no.such.key", "fallback"); _sink++;
     }, 10000);
 
     Console.WriteLine("\n[ Write ]");
     bench("Set  new key + GetString", fn() {
         cfg_warm.Set("bench.key", str(_sink));
         let v = cfg_warm.GetString("bench.key", "");
-        _sink = _sink + 1;
+        _sink++;
     }, 5000);
 
     benchSep();

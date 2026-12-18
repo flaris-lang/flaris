@@ -1,0 +1,461 @@
+// MsgPack.fls - MessagePack codec: Flaris values to and from MessagePack, the binary format of the Fluent Bit /
+//   Fluentd forward protocol, Neovim RPC, SignalR's binary hub protocol and Redis Lua (cmsgpack). Shortest
+//   forms on encode, ext types and the timestamp extension (-1), explicit limits. Shaped like Cbor: same entry
+//   points, value mapping, limits and nil-instead-of-raising contract. Pure Flaris, no --unsafe. Class: MsgPack.
+// Version: 1.0
+// Category: data
+// Keywords: msgpack messagepack binary serialization fluentd fluent-bit rpc neovim signalr
+//
+// Usage:
+//   import { MsgPack } from library("MsgPack", "1.0");
+//
+//   let bytes = MsgPack.Encode({ tag: "app.log", level: 3, msg: "disk full" });   // -> block
+//   let back  = MsgPack.Decode(bytes);             // -> { tag: "app.log", level: 3, msg: "disk full" }
+//
+//   let ts = MsgPack.Timestamp(1514862245, 678901234);   // ext -1, 8 bytes of data
+//   let e  = MsgPack.Encode([ "app.log", ts, { msg: "hi" } ]);   // [tag, time, record]
+//   let t  = MsgPack.TimestampOf(MsgPack.Decode(e)[1]);  // -> { seconds: 1514862245, nanoseconds: 678901234 }
+//   let x  = MsgPack.Encode(MsgPack.Ext(5, "hi"));       // fixext 2 -> d5 05 68 69
+//   let v  = MsgPack.DecodeWith(data, { maxDepth: 8, maxItems: 1000, maxBytes: 4096 });
+//
+// API (every entry point returns nil instead of raising):
+//   MsgPack.Encode(value)            -> block, or nil for a value it cannot encode
+//   MsgPack.Decode(data)             -> value, or nil for malformed, truncated or over-limit input or trailing
+//                                       bytes
+//   MsgPack.DecodeWith(data, opts)   -> Decode with limits { maxDepth, maxItems, maxBytes } (missing or nil:
+//                                       defaults)
+//   MsgPack.Ext(type, data)          -> { ext: type, data: block }, the shape Encode writes as ext; nil unless
+//                                       type is an int -128..127 and data a string or block
+//   MsgPack.Timestamp(sec, nsec)     -> the timestamp ext (-1) in the shortest of its 32/64/96-bit forms; nil
+//                                       unless both are ints and 0 <= nsec <= 999999999
+//   MsgPack.TimestampOf(ext)         -> { seconds, nanoseconds }, or nil unless ext is a timestamp ext: type -1,
+//                                       data of 4, 8 or 12 bytes, nanoseconds <= 999999999
+//   data is a block or a string (its bytes); a block with multi-byte elements is read as its bytes.
+//
+// Encode (Flaris -> MessagePack), the shortest form throughout:
+//   nil -> nil (c0)    bool -> false/true (c2/c3)
+//   int -> positive fixint 0..127, negative fixint -32..-1, else the smallest of uint 8/16/32/64 for a
+//          non-negative int and of int 8/16/32/64 for a negative one
+//   float -> float 32 (ca) when it holds the value exactly, else float 64 (cb); NaN as ca7fc00000, the
+//            infinities as float 32
+//   string -> fixstr/str 8/16/32 (the bytes as they are)    block -> bin 8/16/32 (its bytes)
+//   array -> fixarray/array 16/32    object -> fixmap/map 16/32 with str keys, in insertion order
+//   an object of exactly two keys, `ext` (an int -128..127) and `data` (a block), -> ext `ext`: fixext 1/2/4/8/16
+//   when the length is one of those, else ext 8/16/32
+//   anything else (function, instance, char, ...) -> Encode returns nil.
+//
+// Decode (MessagePack -> Flaris):
+//   every int format -> int; a uint 64 above 2^63 - 1 -> nil (whole result)
+//   bin -> block    str -> string (UTF-8 is not validated)    float 32/64 -> float
+//   array -> array    map -> object: a str key is the key, an int key becomes its decimal string (1 -> "1");
+//            any other key type, or a key that repeats (also "1" next to 1), -> nil
+//   nil/false/true -> nil/false/true    0xc1 (never used) -> nil (whole result)
+//   ext -> { ext: type, data: block } for every type, the timestamp (-1) included: TimestampOf reads it
+//
+// Limits (DecodeWith options; Decode uses the defaults), Cbor's values:
+//   maxDepth  32         arrays/maps nested inside each other; at most 32: the walker recurses, and Decode at
+//                        depth 32 takes about 36 call frames, which leaves 28 of a 64-frame fiber budget to the
+//                        caller (a larger value is lowered to 32). Encode refuses nesting deeper than 32 too,
+//                        which also stops a self-referencing array or object.
+//   maxItems  1000000    values in total (each key, value, container and ext counts one); at most 2^24. The VM
+//                        holds about 4 million live strings, blocks, arrays and objects at its default
+//                        --slabs=1024 and raises OutOfMemory past that: above ~4000000 items, run with a larger
+//                        --slabs.
+//   maxBytes  64 MiB     input size; at most 256 MiB (the VM's string limit)
+// A declared length or count larger than the bytes left is refused before anything is allocated.
+//
+// Decode returns nil for a MessagePack nil as well as for a failure.
+// Encode builds one block, so its output must stay under the VM's 2 GiB block cap.
+//
+// Limits of the value model: an object holding just `ext` (an int -128..127) and `data` (a block) encodes as
+// an ext, so such a map cannot be written as a map; a decoded ext reads back as that object. Encode writes
+// only str keys. NaN payloads are not kept.
+//
+// Where MessagePack differs from Cbor: ext plays the part of Cbor's tag ({ ext, data } for { tag, value });
+// there are no simple values, undefined, indefinite lengths or half floats, so the shortest float is float 32;
+// Encode writes a non-negative int as uint even where int 64 is as short (2^63 - 1 -> cf7fffffffffffffff, where
+// msgpack-test-suite lists d37fffffffffffffff first).
+//
+// Left out on purpose:
+//   - a streaming decoder for objects concatenated on a socket (Fluent Forward sends a stream of arrays): Decode
+//     wants exactly one object, so frame the stream first.
+//   - Cbor's EncodeCanonical and Diagnostic: the MessagePack spec defines no canonical form and no diagnostic
+//     notation.
+//   - a compatibility mode for pre-2013 decoders that do not know str 8 (d9) or bin: Encode writes the current
+//     spec.
+
+
+const _MP_MAX_DEPTH = 32;              // the walker recurses: see maxDepth in the header
+const _MP_MAX_ITEMS = 16777216;        // the VM's array cap
+const _MP_MAX_BYTES = 268435456;       // the VM's string cap
+
+// Decoder state, one typed array so the walker stays native: [pos, end, items left, max depth, error].
+const _P = 0;
+const _END = 1;
+const _ITEMS = 2;
+const _DEPTH = 3;
+const _ERR = 4;
+
+// =============================================================================
+// Encoder - one pass into a block grown in place by doubling; every function
+// takes the write position and returns the new one, or -1 for an unencodable
+// value.
+// =============================================================================
+
+// shortcut: past the VM's 2 GiB block cap Reserve fails and the next write raises; check its result if
+// outputs that large ever matter.
+fn _mpGrow(buf: block, need: int) {
+    var c: int = len(buf) * 2;
+    if (c < need) { c = need; }
+    Buffer.Reserve(buf, c);
+}
+
+// The head of a str/bin/array/map/ext of length n: fixBase | n below fixLim, else the 8-bit length form op8
+// (op8 < 0: none), else op16 with a 16-bit length, else op16 + 1 with a 32-bit length. n < 2^32 always: the VM
+// caps strings at 256 MiB, arrays at 2^24 and blocks at 2 GiB.
+fn _mpHead(buf: block, pos: int, n: int, fixBase: int, fixLim: int, op8: int, op16: int): int {
+    if (pos + 5 > len(buf)) { _mpGrow(buf, pos + 5); }
+    if (n < fixLim) { buf[pos] = fixBase | n; return pos + 1; }
+    if (n < 256 && op8 >= 0) { buf[pos] = op8; buf[pos + 1] = n; return pos + 2; }
+    if (n < 65536) { buf[pos] = op16; Buffer.WriteU16At(buf, pos + 1, n, true); return pos + 3; }
+    buf[pos] = op16 + 1;
+    Buffer.WriteU32At(buf, pos + 1, n, true);
+    return pos + 5;
+}
+
+fn _mpInt(buf: block, pos: int, v: int): int {
+    if (pos + 9 > len(buf)) { _mpGrow(buf, pos + 9); }
+    if (v >= -32 && v < 128) { buf[pos] = v & 255; return pos + 1; }
+    if (v >= 0) {
+        if (v < 256) { buf[pos] = 204; buf[pos + 1] = v; return pos + 2; }
+        if (v < 65536) { buf[pos] = 205; Buffer.WriteU16At(buf, pos + 1, v, true); return pos + 3; }
+        if (v < 4294967296) { buf[pos] = 206; Buffer.WriteU32At(buf, pos + 1, v, true); return pos + 5; }
+        buf[pos] = 207;
+    } else {
+        if (v >= -128) { buf[pos] = 208; buf[pos + 1] = v & 255; return pos + 2; }
+        if (v >= -32768) { buf[pos] = 209; Buffer.WriteU16At(buf, pos + 1, v & 65535, true); return pos + 3; }
+        if (v >= -2147483648) {
+            buf[pos] = 210;
+            Buffer.WriteU32At(buf, pos + 1, v & 4294967295, true);
+            return pos + 5;
+        }
+        buf[pos] = 211;
+    }
+    Buffer.WriteU32At(buf, pos + 1, (v >> 32) & 4294967295, true);   // two halves: no boxed 64-bit write
+    Buffer.WriteU32At(buf, pos + 5, v & 4294967295, true);
+    return pos + 9;
+}
+
+fn _mpStr(buf: block, pos: int, s: string): int {
+    let n: int = len(s);
+    let p: int = _mpHead(buf, pos, n, 160, 32, 217, 218);
+    if (p + n > len(buf)) { _mpGrow(buf, p + n); }
+    Buffer.CopyStringAt(buf, p, s);
+    return p + n;
+}
+
+// Float 32 when it round-trips exactly, else float 64.
+fn _mpFloat(buf: block, pos: int, f: float): int {
+    if (pos + 9 > len(buf)) { _mpGrow(buf, pos + 9); }
+    buf[pos] = 202;
+    if (Math.IsNaN(f)) { Buffer.WriteU32At(buf, pos + 1, 2143289344, true); return pos + 5; }   // 7fc00000
+    Buffer.WriteFloat32At(buf, pos + 1, f, true);
+    let back: float = Buffer.ReadFloat32At(buf, pos + 1, true);
+    if (back >= f && back <= f) { return pos + 5; }           // exact equality, without the float == warning
+    buf[pos] = 203;
+    Buffer.WriteFloat64At(buf, pos + 1, f, true);
+    return pos + 9;
+}
+
+// A block, by its bytes, as bin (extType -129) or as an ext of type extType.
+fn _mpBytes(buf: block, pos: int, v: block, extType: int): int {
+    let raw = Buffer.Create(0, 1);
+    Buffer.Append(raw, v);                    // its bytes, whatever the element size
+    let n: int = len(raw);
+    var p: int = pos;
+    if (extType < -128) {
+        p = _mpHead(buf, pos, n, 0, 0, 196, 197);
+    } else {
+        if (n == 1 || n == 2 || n == 4 || n == 8 || n == 16) {
+            if (pos + 2 > len(buf)) { _mpGrow(buf, pos + 2); }
+            buf[pos] = (n == 1) ? 212 : ((n == 2) ? 213 : ((n == 4) ? 214 : ((n == 8) ? 215 : 216)));
+            p = pos + 1;
+        } else {
+            p = _mpHead(buf, pos, n, 0, 0, 199, 200);
+        }
+        if (p + 1 > len(buf)) { _mpGrow(buf, p + 1); }
+        buf[p] = extType & 255;
+        p++;
+    }
+    if (p + n > len(buf)) { _mpGrow(buf, p + n); }
+    Buffer.Copy(raw, 0, buf, p, n);
+    return p + n;
+}
+
+fn _mpEnc(v, buf: block, pos: int, depth: int): int {
+    let t = type(v);
+    if (t == Type.Int) { return _mpInt(buf, pos, v); }
+    if (t == Type.String) { return _mpStr(buf, pos, v); }
+    if (t == Type.Float) { return _mpFloat(buf, pos, v); }
+    if (v == nil || t == Type.Bool) {
+        if (pos + 1 > len(buf)) { _mpGrow(buf, pos + 1); }
+        buf[pos] = (v == nil) ? 192 : ((v == true) ? 195 : 194);
+        return pos + 1;
+    }
+    if (t == Type.Block) { return _mpBytes(buf, pos, v, -129); }
+    if (t != Type.Array && t != Type.Object) { return -1; }
+    var p: int = pos;
+    if (t == Type.Array) {
+        if (depth >= _MP_MAX_DEPTH) { return -1; }
+        let n: int = len(v);
+        p = _mpHead(buf, p, n, 144, 16, -1, 220);
+        iter (i from 0 to n) {
+            if (p < 0) { return -1; }
+            p = _mpEnc(v[i], buf, p, depth + 1);
+        }
+        return p;
+    }
+    let keys = Object.Keys(v);
+    let n: int = len(keys);
+    if (n == 2 && Object.HasKey(v, "ext") && Object.HasKey(v, "data") && type(v.ext) == Type.Int
+        && v.ext >= -128 && v.ext <= 127 && type(v.data) == Type.Block) {
+        return _mpBytes(buf, p, v.data, v.ext);
+    }
+    if (depth >= _MP_MAX_DEPTH) { return -1; }    // after the ext test: an ext is a leaf, as Decode counts it
+    p = _mpHead(buf, p, n, 128, 16, -1, 222);
+    iter (i from 0 to n) {
+        if (p < 0) { return -1; }
+        let k = keys[i];
+        p = _mpStr(buf, p, k);
+        p = _mpEnc(v[k], buf, p, depth + 1);
+    }
+    return p;
+}
+
+// =============================================================================
+// Decoder - recursive descent over a byte block, depth capped (see the header).
+// Any failure sets st[_ERR] and returns nil; every caller checks the flag after
+// each child.
+// =============================================================================
+
+// A w-byte (1, 2 or 4) big-endian length; sets the error flag when it is truncated.
+fn _mpLen(b: block, st: [int], w: int): int {
+    let pos: int = st[_P];
+    if (w > st[_END] - pos) { st[_ERR] = 1; return 0; }
+    st[_P] = pos + w;
+    if (w == 1) { return b[pos]; }
+    if (w == 2) { return Buffer.ReadU16At(b, pos, true); }
+    return Buffer.ReadU32At(b, pos, true);
+}
+
+// The ints and floats c a..d3: w bytes after the format byte.
+fn _mpNum(b: block, st: [int], ib: int) {
+    let pos: int = st[_P];
+    var w: int = 1 << ((ib - 204) & 3);              // cc..cf / d0..d3: 1, 2, 4, 8
+    if (ib < 204) { w = (ib == 202) ? 4 : 8; }       // ca, cb
+    if (w > st[_END] - pos) { st[_ERR] = 1; return nil; }
+    st[_P] = pos + w;
+    if (ib == 202) { return Buffer.ReadFloat32At(b, pos, true); }
+    if (ib == 203) { return Buffer.ReadFloat64At(b, pos, true); }
+    if (ib == 204) { return b[pos]; }
+    if (ib == 205) { return Buffer.ReadU16At(b, pos, true); }
+    if (ib == 206) { return Buffer.ReadU32At(b, pos, true); }
+    if (ib == 208) { return Buffer.ReadI8At(b, pos); }
+    if (ib == 209) { return Buffer.ReadI16At(b, pos, true); }
+    if (ib == 210) { return Buffer.ReadI32At(b, pos, true); }
+    let hi: int = Buffer.ReadI32At(b, pos, true);    // cf, d3: two halves
+    if (ib == 207 && hi < 0) { st[_ERR] = 1; return nil; }    // a uint 64 past int64
+    return (hi << 32) | Buffer.ReadU32At(b, pos + 4, true);
+}
+
+// Array or map of n entries.
+fn _mpList(b: block, st: [int], depth: int, isMap: bool, n: int) {
+    if (depth >= st[_DEPTH]) { st[_ERR] = 1; return nil; }
+    if (n > (st[_END] - st[_P]) / (isMap ? 2 : 1)) { st[_ERR] = 1; return nil; }   // each item takes a byte
+    if (!isMap) {
+        let arr = [];
+        iter (i from 0 to n) {
+            let v = _mpItem(b, st, depth + 1);
+            if (st[_ERR] != 0) { return nil; }
+            arr.Append(v);
+        }
+        return arr;
+    }
+    let obj = {};
+    iter (i from 0 to n) {
+        let k = _mpItem(b, st, depth + 1);
+        if (st[_ERR] != 0) { return nil; }
+        let v = _mpItem(b, st, depth + 1);
+        if (st[_ERR] != 0) { return nil; }
+        var key = k;
+        if (type(k) == Type.Int) { key = str(k); }
+        else if (type(k) != Type.String) { st[_ERR] = 1; return nil; }
+        if (Object.HasKey(obj, key)) { st[_ERR] = 1; return nil; }
+        obj[key] = v;
+    }
+    return obj;
+}
+
+// str (major 0) or bin (1) of n bytes, or the data of an ext (2) of n bytes after its type byte.
+fn _mpBlob(b: block, st: [int], kind: int, n: int) {
+    var p: int = st[_P];
+    var et: int = 0;
+    if (kind == 2) {
+        if (p >= st[_END]) { st[_ERR] = 1; return nil; }
+        et = Buffer.ReadI8At(b, p);
+        p++;
+    }
+    if (n > st[_END] - p) { st[_ERR] = 1; return nil; }
+    st[_P] = p + n;
+    if (kind == 0) { return Buffer.ToString(b, p, n); }
+    if (kind == 1) { return Buffer.Slice(b, p, n); }
+    return { ext: et, data: Buffer.Slice(b, p, n) };
+}
+
+fn _mpItem(b: block, st: [int], depth: int) {
+    let pos: int = st[_P];
+    if (pos >= st[_END] || st[_ITEMS] <= 0) { st[_ERR] = 1; return nil; }
+    st[_ITEMS] = st[_ITEMS] - 1;
+    let ib: int = b[pos];
+    st[_P] = pos + 1;
+    if (ib < 128) { return ib; }                                   // positive fixint
+    if (ib >= 224) { return ib - 256; }                            // negative fixint
+    if (ib < 144) { return _mpList(b, st, depth, true, ib & 15); }       // fixmap
+    if (ib < 160) { return _mpList(b, st, depth, false, ib & 15); }      // fixarray
+    if (ib < 192) { return _mpBlob(b, st, 0, ib & 31); }                 // fixstr
+    if (ib == 192) { return nil; }
+    if (ib == 194) { return false; }
+    if (ib == 195) { return true; }
+    if (ib >= 202 && ib <= 211) { return _mpNum(b, st, ib); }
+    if (ib >= 212 && ib <= 216) { return _mpBlob(b, st, 2, 1 << (ib - 212)); }   // fixext 1..16
+    var n: int = 0;
+    if (ib >= 196 && ib <= 201) {                                  // bin 8/16/32, ext 8/16/32
+        let k: int = (ib - 196) % 3;
+        n = _mpLen(b, st, 1 << k);
+        if (st[_ERR] != 0) { return nil; }
+        return _mpBlob(b, st, (ib < 199) ? 1 : 2, n);
+    }
+    if (ib >= 217 && ib <= 219) {                                  // str 8/16/32
+        n = _mpLen(b, st, 1 << (ib - 217));
+        if (st[_ERR] != 0) { return nil; }
+        return _mpBlob(b, st, 0, n);
+    }
+    if (ib >= 220) {                                               // array 16/32, map 16/32
+        n = _mpLen(b, st, ((ib & 1) == 0) ? 2 : 4);
+        if (st[_ERR] != 0) { return nil; }
+        return _mpList(b, st, depth, ib >= 222, n);
+    }
+    st[_ERR] = 1;                                                  // c1, never used
+    return nil;
+}
+
+// Validate the options, normalise data to a byte block and walk it; nil on any failure.
+fn _mpRun(data, opts) {
+    var depth = _MP_MAX_DEPTH;
+    var items = 1000000;
+    var bytes = 67108864;
+    if (opts != nil) {
+        if (type(opts) != Type.Object) { return nil; }
+        depth = Object.TryGet(opts, "maxDepth", nil) ?? depth;     // a nil value counts as missing
+        items = Object.TryGet(opts, "maxItems", nil) ?? items;
+        bytes = Object.TryGet(opts, "maxBytes", nil) ?? bytes;
+        if (type(depth) != Type.Int || type(items) != Type.Int || type(bytes) != Type.Int) { return nil; }
+        if (depth < 0 || items < 0 || bytes < 0) { return nil; }
+    }
+    if (depth > _MP_MAX_DEPTH) { depth = _MP_MAX_DEPTH; }
+    if (items > _MP_MAX_ITEMS) { items = _MP_MAX_ITEMS; }
+    if (bytes > _MP_MAX_BYTES) { bytes = _MP_MAX_BYTES; }
+    let b = _mpBytesOf(data, bytes);
+    if (b == nil) { return nil; }
+    let st: [int] = [0, len(b), items, depth, 0];
+    let v = _mpItem(b, st, 0);
+    if (st[_ERR] != 0 || st[_P] != st[_END]) { return nil; }
+    return v;
+}
+
+// A string or block as a byte block of at most max bytes, else nil.
+fn _mpBytesOf(data, max: int) {
+    let t = type(data);
+    if ((t != Type.String && t != Type.Block) || len(data) > max) { return nil; }
+    if (t == Type.String) { return Buffer.FromString(data); }
+    let b = Buffer.Create(0, 1);
+    Buffer.Append(b, data);                  // byte elements, whatever the block's element size
+    if (len(b) > max) { return nil; }
+    return b;
+}
+
+class MsgPack {
+
+    // Encode(value) -> block | nil
+    fn static Encode(value) {
+        let buf = Buffer.Create(64, 1);
+        let end: int = _mpEnc(value, buf, 0, 0);
+        if (end < 0) { return nil; }
+        return Buffer.Slice(buf, 0, end);
+    }
+
+    // Decode(data) -> value | nil  (data: block or string)
+    fn static Decode(data) { return _mpRun(data, nil); }
+
+    // DecodeWith(data, { maxDepth, maxItems, maxBytes }) -> value | nil
+    fn static DecodeWith(data, opts) { return _mpRun(data, opts); }
+
+    // Ext(type, data) -> { ext: type, data: block } | nil
+    fn static Ext(t, data) {
+        if (type(t) != Type.Int || t < -128 || t > 127) { return nil; }
+        let b = _mpBytesOf(data, _MP_MAX_BYTES);
+        if (b == nil) { return nil; }
+        return { ext: t, data: b };
+    }
+
+    // Timestamp(seconds, nanoseconds) -> ext -1 | nil  (spec: "Timestamp extension type")
+    fn static Timestamp(sec, nsec) {
+        if (type(sec) != Type.Int || type(nsec) != Type.Int || nsec < 0 || nsec > 999999999) { return nil; }
+        var d = nil;
+        if (sec >= 0 && sec < 17179869184) {                      // seconds fit 34 bits
+            if (nsec == 0 && sec < 4294967296) {
+                d = Buffer.Create(4, 1);
+                Buffer.WriteU32At(d, 0, sec, true);
+            } else {
+                d = Buffer.Create(8, 1);
+                Buffer.WriteU32At(d, 0, (nsec << 2) | (sec >> 32), true);
+                Buffer.WriteU32At(d, 4, sec & 4294967295, true);
+            }
+        } else {
+            d = Buffer.Create(12, 1);
+            Buffer.WriteU32At(d, 0, nsec, true);
+            Buffer.WriteU32At(d, 4, (sec >> 32) & 4294967295, true);
+            Buffer.WriteU32At(d, 8, sec & 4294967295, true);
+        }
+        return { ext: -1, data: d };
+    }
+
+    // TimestampOf(ext) -> { seconds, nanoseconds } | nil
+    fn static TimestampOf(e) {
+        if (type(e) != Type.Object) { return nil; }
+        let t = Object.TryGet(e, "ext", nil);
+        let raw = Object.TryGet(e, "data", nil);
+        if (type(t) != Type.Int || t != -1 || type(raw) != Type.Block) { return nil; }
+        let d = _mpBytesOf(raw, 12);
+        if (d == nil) { return nil; }
+        let n: int = len(d);
+        var sec: int = 0;
+        var nsec: int = 0;
+        if (n == 4) {
+            sec = Buffer.ReadU32At(d, 0, true);
+        } else if (n == 8) {
+            let hi: int = Buffer.ReadU32At(d, 0, true);
+            nsec = hi >> 2;
+            sec = ((hi & 3) << 32) | Buffer.ReadU32At(d, 4, true);
+        } else if (n == 12) {
+            nsec = Buffer.ReadU32At(d, 0, true);
+            sec = (Buffer.ReadI32At(d, 4, true) << 32) | Buffer.ReadU32At(d, 8, true);
+        } else {
+            return nil;
+        }
+        if (nsec > 999999999) { return nil; }
+        return { seconds: sec, nanoseconds: nsec };
+    }
+}
+
+export { MsgPack };
